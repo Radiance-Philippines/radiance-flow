@@ -13,7 +13,6 @@ workspace = true
 [dependencies]
 radiance-flow-proto.workspace = true
 radiance-flow-pipelines.workspace = true
-radiance-flow-events.workspace = true
 rusqlite.workspace = true
 tokio.workspace = true
 parking_lot.workspace = true
@@ -27,6 +26,7 @@ chrono-tz.workspace = true
 tracing.workspace = true
 bytes.workspace = true
 regex.workspace = true
+prost.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

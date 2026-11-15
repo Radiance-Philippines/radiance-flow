@@ -1,0 +1,838 @@
+//! Leases: how jobs go out to runners and how attempts end. Every attempt is saved (with its fence and lease secret)
+//! before its job is sent. A later attempt always has a larger fence, so a late answer from an older attempt is
+//! refused ("fenced"). An attempt ends when its runner answers, when its lease runs out (no heartbeat within the TTL:
+//! a crashed worker, a dropped connection), or at the job's timeout; then the job retries after its backoff or goes
+//! to Failed after its last try.
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
+
+use radiance_flow_proto::v1::{self as pb, AttemptState, JobState, ServerMessage, server_message::Msg};
+use rusqlite::params;
+use tokio::sync::{mpsc, oneshot};
+
+use crate::engine::{ConnMem, Engine, LeaseMem, Notice, RunnerMem, State, Waiter};
+use crate::error::{Error, Result};
+use crate::id::Id;
+
+/// How an attempt ended.
+#[derive(Debug, Clone)]
+pub enum End {
+    Ok { outputs: BTreeMap<String, String> },
+    Failed { error: String, no_retry: bool },
+    Lost,
+    TimedOut,
+    /// Removed by the owner while running (Cancel) or its runner was removed.
+    Cancelled,
+}
+
+/// Where a job goes after a pick.
+enum Target {
+    Conn(mpsc::Sender<ServerMessage>),
+    Waiter(usize),
+}
+
+struct Pick {
+    job: Id,
+    fence: u64,
+    lease: String,
+    attempt: Id,
+    number: i32,
+    runner: String,
+    runner_kind: i32,
+    started: i64,
+    deadline: i64,
+    first_wait: Option<i64>,
+    target: Target,
+}
+
+fn matches(r: &RunnerMem, allow: &[String], job: &crate::engine::JobMem) -> bool {
+    let name = &job.spec.name;
+    let kind_machine = r.kind == pb::RunnerKind::Machine as i32;
+    if kind_machine && allow.is_empty() {
+        return false;
+    }
+    (r.job_names.is_empty() || r.job_names.iter().any(|n| n == name))
+        && (allow.is_empty() || allow.iter().any(|n| n == name))
+        && job.spec.runs_on.iter().all(|l| r.labels.iter().any(|x| x == l))
+        && (!job.spec.heavy || r.heavy == 0)
+}
+
+/// The first ready job, in the runner's queue order, that the runner may run.
+fn pick_for(st: &mut State, runner: Id, queues: &[String], allow: &[String], now: i64) -> Option<Id> {
+    for qname in queues {
+        let Some(q) = st.queues.get_mut(qname) else { continue };
+        if q.ready_len == 0 || !q.has_room() || !q.rate_ok(now) {
+            continue;
+        }
+        let mut found: Option<(i32, usize, Id)> = None;
+        let mut stale: Vec<(i32, usize)> = Vec::new();
+        let mut scanned = 0;
+        'outer: for (prio, dq) in &q.ready {
+            for (i, (seq, id)) in dq.iter().enumerate() {
+                scanned += 1;
+                if scanned > 512 {
+                    break 'outer;
+                }
+                let Some(job) = st.jobs.get(id) else {
+                    stale.push((*prio, i));
+                    continue;
+                };
+                if job.ready_seq != *seq {
+                    stale.push((*prio, i));
+                    continue;
+                }
+                let Some(r) = st.runners.get(&runner) else { return None };
+                if matches(r, allow, job) {
+                    found = Some((*prio, i, *id));
+                    break 'outer;
+                }
+            }
+        }
+        // drop stale entries (highest index first so positions stay valid)
+        let q = st.queues.get_mut(qname)?;
+        let mut drop_at = stale;
+        if let Some((p, i, _)) = found {
+            drop_at.push((p, i));
+        }
+        drop_at.sort_by(|a, b| b.1.cmp(&a.1));
+        for (p, i) in drop_at {
+            if let Some(dq) = q.ready.get_mut(&p) {
+                dq.remove(i);
+                if dq.is_empty() {
+                    q.ready.remove(&p);
+                }
+            }
+        }
+        if let Some((_, _, id)) = found {
+            return Some(id);
+        }
+    }
+    None
+}
+
+impl Engine {
+    /// Hands ready jobs to runners with free slots until nothing more fits. Only the dispatcher task calls this.
+    pub(crate) async fn pump(self: &Arc<Self>) {
+        loop {
+            let picks = {
+                let now = self.now();
+                let mut st = self.st.lock();
+                self.select(&mut st, now)
+            };
+            if picks.is_empty() {
+                return;
+            }
+            let rows: Vec<(Id, Id, u64, i32, String, i32, String, i64, i64, Option<i64>)> = picks
+                .iter()
+                .map(|p| {
+                    (
+                        p.attempt,
+                        p.job,
+                        p.fence,
+                        p.number,
+                        p.runner.clone(),
+                        p.runner_kind,
+                        p.lease.clone(),
+                        p.started,
+                        p.deadline,
+                        p.first_wait,
+                    )
+                })
+                .collect();
+            let saved = self
+                .store
+                .write(move |c| {
+                    let mut ins = c.prepare_cached(
+                        "INSERT INTO attempts(id, job_id, fence, number, runner, runner_kind, lease, started_at, deadline, state)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1)",
+                    )?;
+                    let mut upd = c.prepare_cached(
+                        "UPDATE jobs SET state = 2, attempts = ?2, runner = ?3, updated_at = ?4,
+                           wait_ms = CASE WHEN ?5 IS NOT NULL AND wait_ms < 0 THEN ?5 ELSE wait_ms END
+                         WHERE id = ?1 RETURNING checkpoint",
+                    )?;
+                    let mut cps = Vec::with_capacity(rows.len());
+                    for (aid, jid, fence, number, runner, kind, lease, started, deadline, wait) in &rows {
+                        ins.execute(params![
+                            aid.to_bytes(),
+                            jid.to_bytes(),
+                            *fence as i64,
+                            number,
+                            runner,
+                            kind,
+                            lease,
+                            started,
+                            deadline
+                        ])?;
+                        let cp: Option<Vec<u8>> =
+                            upd.query_row(params![jid.to_bytes(), number, runner, started, wait], |r| r.get(0))?;
+                        cps.push(cp.unwrap_or_default());
+                    }
+                    Ok(cps)
+                })
+                .await;
+            match saved {
+                Ok(cps) => self.send_picks(picks, cps),
+                Err(e) => {
+                    tracing::error!("lease write failed, jobs go back to ready: {e}");
+                    let now = self.now();
+                    let mut st = self.st.lock();
+                    for p in picks {
+                        undo_pick(&mut st, &p, now);
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    fn select(&self, st: &mut State, now: i64) -> Vec<Pick> {
+        let mut picks = Vec::new();
+        if self.is_stopping() {
+            return picks;
+        }
+        // pull waiters first (they are blocked in a request), then stream runners, round-robin
+        let mut wi = 0;
+        while wi < st.waiters.len() {
+            let (runner, queues, names, max) = {
+                let w = &st.waiters[wi];
+                (w.runner, w.queues.clone(), w.job_names.clone(), w.max)
+            };
+            let mut got = 0;
+            while got < max {
+                let ok = st.runners.get(&runner).is_some_and(|r| {
+                    r.admin == pb::RunnerState::Online as i32 && r.free() > 0
+                });
+                if !ok {
+                    break;
+                }
+                let Some(job) = pick_for(st, runner, &queues, &names, now) else { break };
+                if let Some(p) = self.lease_job(st, job, runner, Target::Waiter(wi), now) {
+                    picks.push(p);
+                    got += 1;
+                }
+            }
+            wi += 1;
+        }
+        let mut ids: Vec<Id> = st.runners.iter().filter(|(_, r)| r.takes_new() && r.free() > 0).map(|(id, _)| *id).collect();
+        ids.sort();
+        if !ids.is_empty() {
+            st.rr = (st.rr + 1) % ids.len();
+            ids.rotate_left(st.rr);
+        }
+        let mut progress = true;
+        while progress {
+            progress = false;
+            for rid in &ids {
+                let Some(r) = st.runners.get(rid) else { continue };
+                if !r.takes_new() || r.free() == 0 {
+                    continue;
+                }
+                let queues = r.queues.clone();
+                let allow = r.conn.as_ref().map(|c| c.allow.clone()).unwrap_or_default();
+                let Some(tx) = r.conn.as_ref().map(|c| c.tx.clone()) else { continue };
+                if let Some(job) = pick_for(st, *rid, &queues, &allow, now)
+                    && let Some(p) = self.lease_job(st, job, *rid, Target::Conn(tx), now)
+                {
+                    picks.push(p);
+                    progress = true;
+                }
+            }
+        }
+        picks
+    }
+
+    /// Marks a picked job as running under a new lease (memory only; the caller saves it before sending).
+    fn lease_job(&self, st: &mut State, id: Id, runner: Id, target: Target, now: i64) -> Option<Pick> {
+        let fence = self.next_fence();
+        let token = self.ids.secret_hex(16);
+        let attempt = self.ids.next(now);
+        let ttl = self.cfg.lease_ttl_ms;
+        let (rname, rkind, conn) = {
+            let r = st.runners.get(&runner)?;
+            (r.name.clone(), r.kind, r.conn.as_ref().map_or(0, |c| c.id))
+        };
+        let job = st.jobs.get_mut(&id)?;
+        let timeout = if job.spec.timeout_s > 0 { job.spec.timeout_s } else { self.cfg.default_timeout_s };
+        let deadline = now + i64::from(timeout) * 1000;
+        job.ready_seq = 0;
+        job.state = JobState::Running;
+        job.attempts += 1;
+        let first_wait = if job.waited {
+            None
+        } else {
+            job.waited = true;
+            Some((now - job.ready_at).max(0))
+        };
+        let number = job.attempts;
+        let https = rkind == pb::RunnerKind::Https as i32;
+        job.lease = Some(LeaseMem {
+            fence,
+            token: token.clone(),
+            attempt,
+            number,
+            runner,
+            runner_name: rname.clone(),
+            runner_kind: rkind,
+            conn: if matches!(target, Target::Conn(_)) { conn } else { 0 },
+            started: now,
+            deadline,
+            // an HTTPS attempt is held by its open request; the caller heartbeats it
+            expires: if https { deadline } else { now + ttl },
+            outputs: BTreeMap::new(),
+            log: VecDeque::new(),
+            log_dirty: false,
+        });
+        let heavy = job.spec.heavy;
+        let qname = job.spec.queue.clone();
+        let wait_for_metrics = first_wait;
+        let jname = job.spec.name.clone();
+        let q = st.queue(&qname);
+        q.ready_len = q.ready_len.saturating_sub(1);
+        q.running += 1;
+        q.take_token();
+        if let Some(r) = st.runners.get_mut(&runner) {
+            r.running.insert(id);
+            if heavy {
+                r.heavy += 1;
+            }
+        }
+        st.leases.push(Reverse(((now + ttl).min(deadline), id, fence)));
+        if let Some(w) = wait_for_metrics {
+            self.metrics.lock().wait(&qname, &jname, w, now);
+        }
+        Some(Pick {
+            job: id,
+            fence,
+            lease: token,
+            attempt,
+            number,
+            runner: rname,
+            runner_kind: rkind,
+            started: now,
+            deadline,
+            first_wait,
+            target,
+        })
+    }
+
+    fn send_picks(self: &Arc<Self>, picks: Vec<Pick>, checkpoints: Vec<Vec<u8>>) {
+        let mut waiter_out: BTreeMap<usize, Vec<pb::Assignment>> = BTreeMap::new();
+        let mut events = Vec::new();
+        {
+            let st = self.st.lock();
+            for (p, cp) in picks.into_iter().zip(checkpoints) {
+                let Some(job) = st.jobs.get(&p.job) else { continue };
+                let mut j = self.job_proto(job);
+                j.checkpoint = cp;
+                events.push(serde_json::json!({"id": p.job.to_string(), "name": job.spec.name, "queue": job.spec.queue,
+                    "state": "running", "attempt": p.number, "runner": p.runner}));
+                let a = pb::Assignment { job: Some(j), fence: p.fence, lease: p.lease, attempt: p.number, deadline: p.deadline };
+                match p.target {
+                    Target::Conn(tx) => {
+                        // a full or closed line: the lease runs out and the job retries
+                        if tx.try_send(ServerMessage { msg: Some(Msg::Assign(a)) }).is_err() {
+                            tracing::warn!("runner {} did not take job {}", p.runner, p.job);
+                        }
+                    }
+                    Target::Waiter(i) => waiter_out.entry(i).or_default().push(a),
+                }
+            }
+        }
+        for e in events {
+            self.emit("flow.jobs", "running", e);
+        }
+        if !waiter_out.is_empty() {
+            let mut st = self.st.lock();
+            let mut keep = Vec::new();
+            let mut answer = Vec::new();
+            for (i, w) in std::mem::take(&mut st.waiters).into_iter().enumerate() {
+                if let Some(list) = waiter_out.remove(&i) {
+                    answer.push((w, list));
+                } else {
+                    keep.push(w);
+                }
+            }
+            st.waiters = keep;
+            drop(st);
+            for (w, list) in answer {
+                let _ = w.tx.send(list);
+            }
+        }
+    }
+
+    // ---- stream runners -------------------------------------------------------------------------------------
+
+    /// A runner's Work stream opened. Leases it still holds (after a reconnect or a Flow restart) are re-attached.
+    pub fn connect_runner(
+        self: &Arc<Self>,
+        runner: Id,
+        hello: &pb::Hello,
+        tx: mpsc::Sender<ServerMessage>,
+        ip: &str,
+    ) -> Result<(u64, pb::Welcome)> {
+        let now = self.now();
+        let conn_id = self.conn_seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        let mut st = self.st.lock();
+        let r = st.runners.get_mut(&runner).ok_or_else(|| Error::Denied("unknown runner".into()))?;
+        if r.admin == pb::RunnerState::Rejected as i32 {
+            return Err(Error::Denied("runner rejected".into()));
+        }
+        r.conn = Some(ConnMem { id: conn_id, tx, allow: hello.job_names.clone(), since: now });
+        r.version.clone_from(&hello.version);
+        r.host.clone_from(&hello.host);
+        if hello.capacity > 0 && r.kind != pb::RunnerKind::Https as i32 {
+            r.capacity = hello.capacity.min(r.capacity.max(1).max(hello.capacity));
+        }
+        r.stats.clone_from(&hello.stats);
+        r.last_seen = now;
+        r.token_last_ip = ip.to_string();
+        r.offline_since = 0;
+        r.offline_alerted = false;
+        let welcome = pb::Welcome {
+            runner_id: runner.to_string(),
+            name: r.name.clone(),
+            state: r.shown_state() as i32,
+            heartbeat_ms: self.cfg.heartbeat_ms as i32,
+            lease_ttl_ms: self.cfg.lease_ttl_ms as i32,
+        };
+        let (name, admin) = (r.name.clone(), r.admin);
+        let ttl = self.cfg.lease_ttl_ms;
+        for h in &hello.held {
+            let Some(jid) = Id::parse(&h.job_id) else { continue };
+            if let Some(job) = st.jobs.get_mut(&jid)
+                && let Some(l) = job.lease.as_mut()
+                && l.token == h.lease
+                && l.runner == runner
+            {
+                l.conn = conn_id;
+                l.expires = (now + ttl).min(l.deadline);
+            }
+        }
+        drop(st);
+        self.persist_runner_seen(runner, now, ip);
+        self.emit("flow.runners", "connected", serde_json::json!({"id": runner.to_string(), "name": name, "admin": admin}));
+        self.kick();
+        Ok((conn_id, welcome))
+    }
+
+    /// The stream closed. Its leases are NOT ended now: the runner may reconnect within the lease TTL.
+    pub fn disconnect_runner(&self, runner: Id, conn_id: u64) {
+        let now = self.now();
+        let mut st = self.st.lock();
+        let Some(r) = st.runners.get_mut(&runner) else { return };
+        if r.conn.as_ref().is_some_and(|c| c.id == conn_id) {
+            r.conn = None;
+            r.offline_since = now;
+            let name = r.name.clone();
+            drop(st);
+            self.emit("flow.runners", "disconnected", serde_json::json!({"id": runner.to_string(), "name": name}));
+        }
+    }
+
+    /// Extends the leases a runner still holds; returns the ones Flow no longer honours.
+    pub fn heartbeat(&self, runner: Id, held: &[pb::LeaseRef], stats: Option<pb::HostStats>) -> Vec<pb::LeaseRef> {
+        let now = self.now();
+        let ttl = self.cfg.lease_ttl_ms;
+        let mut lost = Vec::new();
+        let mut st = self.st.lock();
+        for h in held {
+            let ok = Id::parse(&h.job_id).and_then(|jid| st.jobs.get_mut(&jid)).and_then(|j| j.lease.as_mut()).is_some_and(
+                |l| {
+                    if l.token == h.lease && l.runner == runner {
+                        if l.runner_kind != pb::RunnerKind::Https as i32 {
+                            l.expires = (now + ttl).min(l.deadline);
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                },
+            );
+            if !ok {
+                lost.push(h.clone());
+            }
+        }
+        if let Some(r) = st.runners.get_mut(&runner) {
+            r.last_seen = now;
+            if stats.is_some() {
+                r.stats = stats;
+            }
+        }
+        lost
+    }
+
+    /// Keeps an HTTPS attempt alive while its request is open (the open request is the lease).
+    pub fn hold(&self, job: Id, lease: &str) -> bool {
+        let now = self.now();
+        let mut st = self.st.lock();
+        st.jobs.get_mut(&job).and_then(|j| j.lease.as_mut()).is_some_and(|l| {
+            if l.token == lease {
+                l.expires = l.deadline;
+                let _ = now;
+                true
+            } else {
+                false
+            }
+        })
+    }
+
+    /// An HTTPS call dropped before its result: the PHP side may still finish and report through `complete`, so the
+    /// lease stays until the job's deadline (a per-job lock on the PHP side stops a second copy).
+    pub fn detach(&self, job: Id, lease: &str) {
+        let mut st = self.st.lock();
+        if let Some(l) = st.jobs.get_mut(&job).and_then(|j| j.lease.as_mut())
+            && l.token == lease
+        {
+            l.conn = 0;
+            l.expires = l.deadline;
+        }
+    }
+
+    fn lease_ok<'a>(st: &'a mut State, job: &str, lease: &str) -> Result<(Id, &'a mut LeaseMem)> {
+        let jid = Id::parse(job).ok_or_else(|| Error::Invalid("job id".into()))?;
+        let l = st
+            .jobs
+            .get_mut(&jid)
+            .and_then(|j| j.lease.as_mut())
+            .filter(|l| l.token == lease)
+            .ok_or_else(|| Error::Precondition("fenced: this lease is no longer the job's".into()))?;
+        Ok((jid, l))
+    }
+
+    /// A log chunk; the last 64 KB of each attempt are kept (saved every few seconds and at the end).
+    pub fn log(&self, job: &str, lease: &str, data: &[u8]) -> Result<()> {
+        let cap = self.cfg.log_tail_bytes;
+        let (jid, text) = {
+            let mut st = self.st.lock();
+            let (jid, l) = Self::lease_ok(&mut st, job, lease)?;
+            l.log.extend(data.iter().copied());
+            while l.log.len() > cap {
+                l.log.pop_front();
+            }
+            l.log_dirty = true;
+            (jid, String::from_utf8_lossy(data).into_owned())
+        };
+        self.emit(&format!("flow.logs:{jid}"), "log", serde_json::json!({"id": jid.to_string(), "text": text}));
+        Ok(())
+    }
+
+    /// Outputs set while running (merged; the final result's outputs win).
+    pub fn output(&self, job: &str, lease: &str, outputs: &std::collections::HashMap<String, String>) -> Result<()> {
+        let mut st = self.st.lock();
+        let (_, l) = Self::lease_ok(&mut st, job, lease)?;
+        for (k, v) in outputs {
+            l.outputs.insert(k.clone(), v.clone());
+        }
+        Ok(())
+    }
+
+    /// Saves a checkpoint (at most 64 KB) the next attempt gets back, so a retry resumes where this one stopped.
+    pub async fn checkpoint(&self, job: &str, lease: &str, data: Vec<u8>) -> Result<()> {
+        if data.len() > self.cfg.max_checkpoint_bytes {
+            return Err(Error::Invalid("checkpoint over 64 KB".into()));
+        }
+        let jid = {
+            let mut st = self.st.lock();
+            Self::lease_ok(&mut st, job, lease)?.0
+        };
+        self.store
+            .write(move |c| c.execute("UPDATE jobs SET checkpoint = ?2 WHERE id = ?1", params![jid.to_bytes(), data]).map(|_| ()))
+            .await
+    }
+
+    /// A runner's result. Refused ("fenced") when the lease is not the job's current one.
+    pub async fn complete(self: &Arc<Self>, req: &pb::CompleteRequest) -> Result<pb::CompleteResponse> {
+        let Some(jid) = Id::parse(&req.job_id) else {
+            return Err(Error::Invalid("job id".into()));
+        };
+        let fence = {
+            let st = self.st.lock();
+            st.jobs.get(&jid).and_then(|j| j.lease.as_ref()).filter(|l| l.token == req.lease).map(|l| l.fence)
+        };
+        let Some(fence) = fence else {
+            return Ok(pb::CompleteResponse { job_id: req.job_id.clone(), accepted: false, reason: "fenced".into() });
+        };
+        let end = if req.ok {
+            End::Ok { outputs: req.outputs.iter().map(|(k, v)| (k.clone(), v.clone())).collect() }
+        } else {
+            End::Failed { error: req.error.clone(), no_retry: req.no_retry }
+        };
+        let tail = if req.output_tail.is_empty() { None } else { Some(req.output_tail.clone()) };
+        let accepted = self.end_attempt(jid, Some(fence), end, tail).await?;
+        Ok(pb::CompleteResponse {
+            job_id: req.job_id.clone(),
+            accepted,
+            reason: if accepted { String::new() } else { "fenced".into() },
+        })
+    }
+
+    /// Ends the current attempt of a job (when `fence` still matches) and moves the job on: Completed, Retrying (after
+    /// its backoff), Failed or Cancelled. Saved before it returns. Returns false when the fence no longer matched.
+    pub(crate) async fn end_attempt(
+        self: &Arc<Self>,
+        jid: Id,
+        fence: Option<u64>,
+        end: End,
+        tail: Option<Vec<u8>>,
+    ) -> Result<bool> {
+        let now = self.now();
+        let cfg = &self.cfg;
+        let mut cancel_msg: Option<(mpsc::Sender<ServerMessage>, pb::CancelJob)> = None;
+        let (write, notice, watch) = {
+            let mut st = self.st.lock();
+            let Some(job) = st.jobs.get_mut(&jid) else { return Ok(false) };
+            let Some(lease) = job.lease.take() else { return Ok(false) };
+            if fence.is_some_and(|f| f != lease.fence) {
+                job.lease = Some(lease);
+                return Ok(false);
+            }
+            let runtime = now - lease.started;
+            let (astate, error, mut outputs) = match &end {
+                End::Ok { outputs } => (AttemptState::Succeeded, String::new(), outputs.clone()),
+                End::Failed { error, .. } => (AttemptState::Failed, error.clone(), BTreeMap::new()),
+                End::Lost => (AttemptState::Lost, "lease lost: no answer from the runner in time".into(), BTreeMap::new()),
+                End::TimedOut => (AttemptState::TimedOut, format!("timed out after {} s", runtime / 1000), BTreeMap::new()),
+                End::Cancelled => (AttemptState::Cancelled, "cancelled".into(), BTreeMap::new()),
+            };
+            // outputs set while running, then the result's (which win), capped at 64 KB in all
+            let mut merged = lease.outputs.clone();
+            merged.append(&mut outputs);
+            let mut size = 0usize;
+            merged.retain(|k, v| {
+                size += k.len() + v.len();
+                size <= cfg.max_outputs_bytes
+            });
+            let no_retry = matches!(end, End::Failed { no_retry: true, .. });
+            let new_state = if matches!(end, End::Ok { .. }) {
+                if job.cancel_requested { JobState::Cancelled } else { JobState::Completed }
+            } else if job.cancel_requested || matches!(end, End::Cancelled) {
+                JobState::Cancelled
+            } else if no_retry || job.attempts >= job.max_attempts {
+                JobState::Failed
+            } else {
+                JobState::Retrying
+            };
+            let backoff = if job.spec.backoff_s.is_empty() { &cfg.default_backoff_s } else { &job.spec.backoff_s };
+            let step = (job.attempts - 1).max(0) as usize;
+            let delay_s = backoff.get(step.min(backoff.len().saturating_sub(1))).copied().unwrap_or(10).max(0);
+            let next_try = if new_state == JobState::Retrying { now + i64::from(delay_s) * 1000 } else { 0 };
+            job.state = new_state;
+            job.next_try_at = next_try;
+            if !error.is_empty() {
+                job.last_error.clone_from(&error);
+            }
+            if matches!(end, End::Lost | End::TimedOut | End::Cancelled) {
+                // tell a still-connected runner to stop it
+                let rid = lease.runner;
+                if let Some(c) = st.runners.get(&rid).and_then(|r| r.conn.as_ref())
+                    && (lease.conn == c.id || lease.conn == 0)
+                {
+                    cancel_msg = Some((
+                        c.tx.clone(),
+                        pb::CancelJob { job_id: jid.to_string(), lease: lease.token.clone(), reason: error.clone() },
+                    ));
+                }
+            }
+            let job = st.jobs.get(&jid).ok_or_else(|| Error::Internal("job vanished".into()))?;
+            let (qname, jname, heavy) = (job.spec.queue.clone(), job.spec.name.clone(), job.spec.heavy);
+            let terminal = matches!(new_state, JobState::Completed | JobState::Failed | JobState::Cancelled);
+            let unique = if terminal { job.unique_key.clone() } else { None };
+            let (batch, run) = (job.batch, job.run);
+            let attempts = job.attempts;
+            let last_error = job.last_error.clone();
+            let ok = new_state == JobState::Completed;
+            {
+                let q = st.queue(&qname);
+                q.running = q.running.saturating_sub(1);
+            }
+            if let Some(r) = st.runners.get_mut(&lease.runner) {
+                r.running.remove(&jid);
+                if heavy {
+                    r.heavy = r.heavy.saturating_sub(1);
+                }
+                let day = now / 86_400_000;
+                if r.day != day {
+                    r.day = day;
+                    r.done_today = 0;
+                    r.failed_today = 0;
+                    r.runtime_today_ms = 0;
+                }
+                if ok {
+                    r.done_today += 1;
+                } else {
+                    r.failed_today += 1;
+                }
+                r.runtime_today_ms += runtime;
+            }
+            if let Some(k) = unique
+                && st.unique.get(&k) == Some(&jid)
+            {
+                st.unique.remove(&k);
+            }
+            if new_state == JobState::Retrying {
+                st.delay(jid, next_try);
+            }
+            if terminal {
+                st.jobs.remove(&jid);
+            }
+            self.metrics.lock().finished(&qname, &jname, &lease.runner_name, runtime, !ok, now);
+            let mut log: Vec<u8> = lease.log.iter().copied().collect();
+            if let Some(t) = tail {
+                log = t;
+                if log.len() > cfg.log_tail_bytes {
+                    log.drain(..log.len() - cfg.log_tail_bytes);
+                }
+            }
+            let outputs_json = serde_json::to_vec(&merged).unwrap_or_default();
+            let write = (
+                lease.attempt,
+                astate as i32,
+                error,
+                log,
+                new_state as i32,
+                attempts,
+                last_error,
+                next_try,
+                if terminal { now } else { 0 },
+                outputs_json,
+                terminal,
+            );
+            let watch = serde_json::json!({"id": jid.to_string(), "name": jname, "queue": qname,
+                "state": state_name(new_state), "attempt": lease.number, "runner": lease.runner_name, "runtime_ms": runtime});
+            (write, if terminal { Some((new_state, batch, run)) } else { None }, watch)
+        };
+        if let Some((tx, c)) = cancel_msg {
+            let _ = tx.try_send(ServerMessage { msg: Some(Msg::Cancel(c)) });
+        }
+        let (aid, astate, error, log, jstate, attempts, last_error, next_try, finished, outputs, terminal) = write;
+        self.store
+            .write(move |c| {
+                c.execute(
+                    "UPDATE attempts SET ended_at = ?2, state = ?3, error = ?4, output_tail = ?5 WHERE id = ?1",
+                    params![aid.to_bytes(), now, astate, error, log],
+                )?;
+                c.execute(
+                    "UPDATE jobs SET state = ?2, attempts = ?3, last_error = ?4, next_try_at = ?5, finished_at = ?6,
+                       updated_at = ?7, outputs = ?8, unique_key = CASE WHEN ?9 THEN NULL ELSE unique_key END
+                     WHERE id = ?1",
+                    params![jid.to_bytes(), jstate, attempts, last_error, next_try, finished, now, outputs, terminal],
+                )?;
+                Ok(())
+            })
+            .await?;
+        let kind = watch.get("state").and_then(|s| s.as_str()).unwrap_or("").to_string();
+        self.emit("flow.jobs", &kind, watch);
+        if let Some((state, batch, run)) = notice {
+            if state == JobState::Failed {
+                self.on_job_failed(jid).await;
+            }
+            let _ = self.notices.send(Notice::JobDone { id: jid, state, batch, run });
+            self.outbound_job_event(jid, state);
+        }
+        self.kick();
+        self.wake.notify_one();
+        Ok(true)
+    }
+
+    // ---- pull ---------------------------------------------------------------------------------------------------
+
+    /// Unary Lease for simple clients: waits up to `wait_ms` (≤ 30 s) for up to `max` jobs.
+    pub async fn lease_pull(self: &Arc<Self>, runner: Id, req: &pb::LeaseRequest) -> Result<pb::LeaseResponse> {
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut st = self.st.lock();
+            let r = st.runners.get(&runner).ok_or_else(|| Error::Denied("unknown runner".into()))?;
+            if r.admin != pb::RunnerState::Online as i32 {
+                return Ok(pb::LeaseResponse { jobs: Vec::new() });
+            }
+            let queues = if req.queues.is_empty() {
+                r.queues.clone()
+            } else {
+                req.queues.iter().filter(|q| r.queues.contains(q)).cloned().collect()
+            };
+            st.waiters.push(Waiter {
+                runner,
+                queues,
+                job_names: req.job_names.clone(),
+                max: req.max.clamp(1, 32) as usize,
+                tx,
+            });
+        }
+        self.kick();
+        let wait = u64::try_from(req.wait_ms.clamp(0, 30_000)).unwrap_or(0);
+        let out = tokio::time::timeout(std::time::Duration::from_millis(wait.max(1)), rx).await;
+        match out {
+            Ok(Ok(jobs)) => Ok(pb::LeaseResponse { jobs }),
+            _ => {
+                // timed out: drop our waiter (it may have been answered just now; then the answer is in the channel)
+                let mut st = self.st.lock();
+                st.waiters.retain(|w| !w.tx.is_closed());
+                Ok(pb::LeaseResponse { jobs: Vec::new() })
+            }
+        }
+    }
+
+    /// Saves dirty log tails of running attempts (every few seconds).
+    pub(crate) fn flush_logs(&self) {
+        let mut rows = Vec::new();
+        {
+            let mut st = self.st.lock();
+            for j in st.jobs.values_mut() {
+                if let Some(l) = j.lease.as_mut()
+                    && l.log_dirty
+                {
+                    l.log_dirty = false;
+                    rows.push((l.attempt, l.log.iter().copied().collect::<Vec<u8>>()));
+                }
+            }
+        }
+        if rows.is_empty() {
+            return;
+        }
+        self.store.write_nowait(move |c| {
+            let mut s = c.prepare_cached("UPDATE attempts SET output_tail = ?2 WHERE id = ?1")?;
+            for (id, log) in &rows {
+                s.execute(params![id.to_bytes(), log])?;
+            }
+            Ok(())
+        });
+    }
+}
+
+fn undo_pick(st: &mut State, p: &Pick, now: i64) {
+    let mut queue = None;
+    if let Some(job) = st.jobs.get_mut(&p.job)
+        && job.lease.as_ref().is_some_and(|l| l.fence == p.fence)
+    {
+        job.lease = None;
+        job.attempts -= 1;
+        if p.first_wait.is_some() {
+            job.waited = false;
+        }
+        queue = Some((job.spec.queue.clone(), job.spec.heavy));
+    }
+    if let Some((q, heavy)) = queue {
+        let qm = st.queue(&q);
+        qm.running = qm.running.saturating_sub(1);
+        for r in st.runners.values_mut() {
+            if r.running.remove(&p.job) && heavy {
+                r.heavy = r.heavy.saturating_sub(1);
+            }
+        }
+        st.enqueue(p.job, now);
+    }
+}
+
+pub fn state_name(s: JobState) -> &'static str {
+    match s {
+        JobState::Pending => "pending",
+        JobState::Running => "running",
+        JobState::Retrying => "retrying",
+        JobState::Completed => "completed",
+        JobState::Failed => "failed",
+        JobState::Cancelled => "cancelled",
+        JobState::Unspecified => "unknown",
+    }
+}
