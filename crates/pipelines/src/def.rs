@@ -1,0 +1,415 @@
+//! The pipeline document model and the YAML parser.
+
+use std::collections::HashMap;
+use std::fmt;
+
+use indexmap::IndexMap;
+use serde::de::{self, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
+
+use crate::error::Error;
+
+/// The most children one matrix step may expand into.
+pub const MAX_MATRIX: usize = 256;
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PipelineDef {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub on: OnDef,
+    #[serde(default)]
+    pub params: IndexMap<String, ParamDef>,
+    pub steps: IndexMap<String, StepDef>,
+    #[serde(default, deserialize_with = "text_map")]
+    pub outputs: IndexMap<String, String>,
+    #[serde(skip)]
+    pub(crate) lines: Lines,
+}
+
+/// When a pipeline runs by itself. Manual runs are on unless `manual: false`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct OnDef {
+    #[serde(default)]
+    pub push: Option<PushDef>,
+    #[serde(default = "yes")]
+    pub manual: bool,
+}
+
+impl Default for OnDef {
+    fn default() -> Self {
+        Self { push: None, manual: true }
+    }
+}
+
+impl OnDef {
+    /// Does a push to `git_ref` (`main` or `refs/heads/main`) start this pipeline?
+    pub fn matches_push(&self, git_ref: &str) -> bool {
+        let branch = git_ref.strip_prefix("refs/heads/").unwrap_or(git_ref);
+        self.push.as_ref().is_some_and(|p| p.branches.iter().any(|b| glob_match(b, branch)))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PushDef {
+    #[serde(default, deserialize_with = "text_list")]
+    pub branches: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ParamType {
+    #[default]
+    String,
+    Int,
+    Bool,
+    Choice,
+}
+
+impl fmt::Display for ParamType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::String => "string",
+            Self::Int => "int",
+            Self::Bool => "bool",
+            Self::Choice => "choice",
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ParamDef {
+    #[serde(rename = "type", default)]
+    pub kind: ParamType,
+    #[serde(default, deserialize_with = "text_opt")]
+    pub default: Option<String>,
+    #[serde(default, deserialize_with = "text_list")]
+    pub choices: Vec<String>,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default)]
+    pub pattern: Option<String>,
+    #[serde(default)]
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum When {
+    #[default]
+    Success,
+    Failure,
+    Always,
+}
+
+impl fmt::Display for When {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Success => "success",
+            Self::Failure => "failure",
+            Self::Always => "always",
+        })
+    }
+}
+
+/// One matrix dimension: a literal list of scalars, or one `${{ ... }}` template that renders to a JSON array.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum MatrixSource {
+    Literal(Vec<String>),
+    Template(String),
+}
+
+impl<'de> Deserialize<'de> for MatrixSource {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            List(Vec<Text>),
+            One(Text),
+        }
+        Ok(match Raw::deserialize(d)? {
+            Raw::List(l) => Self::Literal(l.into_iter().map(|t| t.0).collect()),
+            Raw::One(t) => Self::Template(t.0),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct StepDef {
+    #[serde(default)]
+    pub needs: Vec<String>,
+    #[serde(default)]
+    pub job: String,
+    #[serde(default)]
+    pub queue: Option<String>,
+    #[serde(default)]
+    pub runs_on: Vec<String>,
+    #[serde(default)]
+    pub matrix: IndexMap<String, MatrixSource>,
+    #[serde(default, deserialize_with = "text_map")]
+    pub with: IndexMap<String, String>,
+    #[serde(default)]
+    pub payload: Option<serde_json::Value>,
+    /// Extra attempts. Absent means "the engine default"; `max_attempts` is `retries + 1`.
+    #[serde(default)]
+    pub retries: Option<i64>,
+    /// Seconds.
+    #[serde(default)]
+    pub timeout: Option<i64>,
+    #[serde(default, deserialize_with = "text_opt")]
+    pub unique: Option<String>,
+    #[serde(default)]
+    pub heavy: bool,
+    #[serde(default)]
+    pub priority: Option<i64>,
+    #[serde(default)]
+    pub when: When,
+    #[serde(default)]
+    pub continue_on_error: bool,
+    #[serde(default)]
+    pub approval: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+// ---- scalars: `default: false`, `limit: 10` and `default: "10"` are all accepted as text ----
+
+struct Text(String);
+
+impl<'de> Deserialize<'de> for Text {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl Visitor<'_> for V {
+            type Value = Text;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a string, number or bool")
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Text, E> {
+                Ok(Text(v.to_owned()))
+            }
+            fn visit_bool<E: de::Error>(self, v: bool) -> Result<Text, E> {
+                Ok(Text(v.to_string()))
+            }
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Text, E> {
+                Ok(Text(v.to_string()))
+            }
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Text, E> {
+                Ok(Text(v.to_string()))
+            }
+            fn visit_f64<E: de::Error>(self, v: f64) -> Result<Text, E> {
+                Ok(Text(v.to_string()))
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Text, E> {
+                Ok(Text(String::new()))
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Text, E> {
+                Ok(Text(String::new()))
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+fn text_opt<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(Option::<Text>::deserialize(d)?.map(|t| t.0))
+}
+
+fn text_list<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    Ok(Vec::<Text>::deserialize(d)?.into_iter().map(|t| t.0).collect())
+}
+
+fn text_map<'de, D: Deserializer<'de>>(d: D) -> Result<IndexMap<String, String>, D::Error> {
+    Ok(IndexMap::<String, Text>::deserialize(d)?.into_iter().map(|(k, v)| (k, v.0)).collect())
+}
+
+// ---- line numbers: a cheap scan of the YAML text for the keys we report on ----
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Lines {
+    top: HashMap<String, u32>,
+    child: HashMap<(String, String), u32>,
+}
+
+impl Lines {
+    fn scan(yaml: &str) -> Self {
+        let mut out = Self::default();
+        let mut top = String::new();
+        let mut child_indent: Option<usize> = None;
+        for (i, raw) in yaml.lines().enumerate() {
+            let line = u32::try_from(i + 1).unwrap_or(u32::MAX);
+            let trimmed = raw.trim_start();
+            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('-') {
+                continue;
+            }
+            let indent = raw.len() - trimmed.len();
+            let Some(key) = key_of(trimmed) else { continue };
+            if indent == 0 {
+                out.top.entry(key.clone()).or_insert(line);
+                top = key;
+                child_indent = None;
+            } else {
+                let ci = *child_indent.get_or_insert(indent);
+                if indent == ci {
+                    out.child.entry((top.clone(), key)).or_insert(line);
+                }
+            }
+        }
+        out
+    }
+
+    pub(crate) fn top(&self, key: &str) -> Option<u32> {
+        self.top.get(key).copied()
+    }
+
+    pub(crate) fn child(&self, parent: &str, key: &str) -> Option<u32> {
+        self.child.get(&(parent.to_owned(), key.to_owned())).copied().or_else(|| self.top(parent))
+    }
+}
+
+fn key_of(line: &str) -> Option<String> {
+    let bytes = line.as_bytes();
+    let mut quote: Option<u8> = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        match (quote, b) {
+            (None, b'"' | b'\'') if i == 0 => quote = Some(b),
+            (Some(q), c) if c == q => quote = None,
+            (None, b':') if bytes.get(i + 1).is_none_or(u8::is_ascii_whitespace) => {
+                let key = line[..i].trim().trim_matches(|c| c == '"' || c == '\'');
+                return (!key.is_empty()).then(|| key.to_owned());
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Parse a pipeline document. Unknown fields are errors. Run [`crate::validate`] on the result.
+pub fn parse(yaml: &str) -> Result<PipelineDef, Vec<Error>> {
+    // strict booleans: only `true`/`false` are bools, so choices like `[y, n]` or `yes` stay text
+    let mut options = serde_saphyr::Options::default();
+    options.strict_booleans = true;
+    let mut def: PipelineDef = serde_saphyr::from_str_with_options(yaml, options).map_err(|e| {
+        let line = e.location().and_then(|l| u32::try_from(l.line()).ok());
+        let text = e.to_string();
+        let message = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("invalid YAML").trim().to_owned();
+        vec![Error::at(line, message)]
+    })?;
+    def.lines = Lines::scan(yaml);
+    Ok(def)
+}
+
+impl PipelineDef {
+    pub(crate) fn step_line(&self, id: &str) -> Option<u32> {
+        self.lines.child("steps", id)
+    }
+
+    pub(crate) fn param_line(&self, name: &str) -> Option<u32> {
+        self.lines.child("params", name)
+    }
+}
+
+/// `*` matches any run of characters (including `/`); everything else matches itself.
+pub fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == '*' {
+            star = Some((pi, ti));
+            pi += 1;
+        } else if pi < p.len() && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
+        } else if let Some((sp, st)) = star {
+            pi = sp + 1;
+            ti = st + 1;
+            star = Some((sp, st + 1));
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scalars_parse_as_text() {
+        let def = parse(
+            "name: a\nparams:\n  n: { type: int, default: 10 }\n  b: { type: bool, default: false }\n  s: { default: \"7\" }\nsteps:\n  x:\n    job: j\n    with: { k: 3, t: true }\n",
+        )
+        .unwrap();
+        assert_eq!(def.params["n"].default.as_deref(), Some("10"));
+        assert_eq!(def.params["b"].default.as_deref(), Some("false"));
+        assert_eq!(def.params["s"].default.as_deref(), Some("7"));
+        assert_eq!(def.steps["x"].with["k"], "3");
+        assert_eq!(def.steps["x"].with["t"], "true");
+    }
+
+    #[test]
+    fn on_key_is_a_string_not_a_bool() {
+        let def = parse("name: a\non:\n  push: { branches: [main] }\nsteps:\n  x: { job: j }\n").unwrap();
+        assert!(def.on.manual);
+        assert!(def.on.matches_push("refs/heads/main"));
+        assert!(!def.on.matches_push("dev"));
+    }
+
+    #[test]
+    fn unknown_field_is_an_error_with_a_line() {
+        let errs = parse("name: a\nsteps:\n  x:\n    job: j\n    jobb: oops\n").unwrap_err();
+        assert_eq!(errs.len(), 1);
+        assert_eq!(errs[0].line, Some(5), "{:?}", errs[0]);
+    }
+
+    #[test]
+    fn payload_and_matrix_forms() {
+        let def = parse(
+            "name: a\nsteps:\n  x:\n    job: j\n    matrix:\n      a: [1, two]\n      b: ${{ params.p }}\n    payload: { n: 1, l: [a, { z: true }] }\n",
+        )
+        .unwrap();
+        let x = &def.steps["x"];
+        assert_eq!(x.matrix["a"], MatrixSource::Literal(vec!["1".into(), "two".into()]));
+        assert_eq!(x.matrix["b"], MatrixSource::Template("${{ params.p }}".into()));
+        assert_eq!(x.payload.as_ref().unwrap()["l"][1]["z"], serde_json::json!(true));
+    }
+
+    #[test]
+    fn yes_and_y_stay_text() {
+        let def = parse("name: a\nparams:\n  c: { type: choice, choices: [y, n, yes, on], default: y }\nsteps:\n  x: { job: j }\n").unwrap();
+        assert_eq!(def.params["c"].choices, ["y", "n", "yes", "on"]);
+        assert_eq!(def.params["c"].default.as_deref(), Some("y"));
+    }
+
+    #[test]
+    fn glob() {
+        assert!(glob_match("main", "main"));
+        assert!(glob_match("release/*", "release/1.2"));
+        assert!(glob_match("*", "a/b"));
+        assert!(glob_match("a*c*e", "abcde"));
+        assert!(!glob_match("release/*", "main"));
+        assert!(!glob_match("main", "main2"));
+    }
+
+    #[test]
+    fn lines_are_found() {
+        let def = parse("name: a\nparams:\n  p: { default: x }\nsteps:\n  one:\n    job: j\n  two:\n    job: k\n").unwrap();
+        assert_eq!(def.step_line("two"), Some(7));
+        assert_eq!(def.param_line("p"), Some(3));
+    }
+}
