@@ -1,0 +1,43 @@
+[Unit]
+Description=Radiance Flow worker (runs only the jobs in worker.toml)
+Documentation=https://github.com/Radiance-Philippines/radiance-flow
+After=network-online.target tailscaled.service
+Wants=network-online.target
+ConditionPathExists=/etc/radiance-flow/worker.toml
+
+[Service]
+Type=simple
+# Root only so the worker can switch each job to its own user with setpriv; jobs never run as root.
+User=root
+ExecStart=/opt/radiance-flow/radiance-flow worker run --config /etc/radiance-flow/worker.toml
+# SIGTERM = drain: no new jobs, running ones get 60 s (worker.toml `drain`), then they are cancelled.
+KillSignal=SIGTERM
+TimeoutStopSec=120
+Restart=always
+RestartSec=5
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+Environment=RUST_LOG=info
+# /run/radiance-flow-worker holds the per-job private directories: 0711 here, 0700 and owned by the job user inside.
+RuntimeDirectory=radiance-flow-worker
+RuntimeDirectoryMode=0711
+
+# Hardening. The jobs are children of this service and inherit these limits, so only what no job should need is
+# closed: no kernel, module, clock or hostname changes, only unix/IPv4/IPv6 sockets, /usr, /boot and /etc read-only.
+# NoNewPrivileges stays off: an allowed job may call sudo or a setuid helper.
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_KILL
+ProtectSystem=full
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictRealtime=true
+LockPersonality=true
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

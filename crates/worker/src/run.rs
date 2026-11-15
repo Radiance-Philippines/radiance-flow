@@ -1,0 +1,65 @@
+//! `radiance-flow worker run`: connects, runs the jobs, reconnects forever, stops cleanly on SIGTERM.
+
+use std::future::Future;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use parking_lot::Mutex;
+use radiance_flow_client::{Client, Runner, RunnerOptions};
+use tokio::signal::unix::{SignalKind, signal};
+
+use crate::config::{Config, read_token};
+use crate::exec::Worker;
+use crate::passwd::Passwd;
+use crate::stats::HostSampler;
+use crate::{Result, err};
+
+pub(crate) fn hostname() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .map(|h| h.trim().to_string())
+        .ok()
+        .filter(|h| !h.is_empty())
+        .unwrap_or_else(|| "unknown".into())
+}
+
+/// Loads `worker.toml` and runs until SIGTERM (or SIGINT): no new jobs, running ones get `drain` seconds (60 by
+/// default), then they are cancelled.
+pub async fn run(config: &Path) -> Result<()> {
+    let cfg = Config::load(config)?;
+    let mut term = signal(SignalKind::terminate()).map_err(|e| err(format!("cannot listen for SIGTERM: {e}")))?;
+    let mut int = signal(SignalKind::interrupt()).map_err(|e| err(format!("cannot listen for SIGINT: {e}")))?;
+    let shutdown = async move {
+        tokio::select! {
+            _ = term.recv() => tracing::info!("SIGTERM"),
+            _ = int.recv() => tracing::info!("SIGINT"),
+        }
+    };
+    let token = read_token(&cfg.token_file)?;
+    run_config(cfg, token, shutdown).await
+}
+
+/// The same with a parsed config, the token and your own shutdown trigger.
+pub async fn run_config<S>(cfg: Config, token: String, shutdown: S) -> Result<()>
+where
+    S: Future<Output = ()> + Send + 'static,
+{
+    let passwd = Passwd::load()?;
+    let users = cfg.resolve_users(&passwd)?;
+    let worker = Arc::new(Worker::new(cfg.clone(), users)?);
+    let client = Client::connect_lazy(&cfg.url, Some(token))?;
+    let sampler = Arc::new(Mutex::new(HostSampler::new()));
+    let opts = RunnerOptions {
+        job_names: cfg.job_names(),
+        capacity: cfg.capacity,
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        host: hostname(),
+        stats: Some(Arc::new(move || sampler.lock().sample())),
+        // the worker's own kill (TERM, then KILL after kill_grace) needs to finish before the runner gives up
+        cancel_grace: Duration::from_secs(cfg.kill_grace + 5),
+    };
+    tracing::info!(url = %cfg.url, jobs = ?opts.job_names, capacity = opts.capacity, "worker starting");
+    Runner::new(client, opts).run_until(worker.handler(), shutdown, Duration::from_secs(cfg.drain)).await;
+    tracing::info!("worker stopped");
+    Ok(())
+}

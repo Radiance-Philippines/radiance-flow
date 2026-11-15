@@ -10,6 +10,11 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# https:// endpoints (tonic's rustls with the webpki roots). Off for apps that only talk h2c or a unix socket.
+default = ["tls"]
+tls = ["tonic/tls-ring", "tonic/tls-webpki-roots"]
+
 [dependencies]
 radiance-flow-proto.workspace = true
 tonic.workspace = true
@@ -19,3 +24,8 @@ hyper-util.workspace = true
 tower.workspace = true
 futures-util.workspace = true
 tracing.workspace = true
+parking_lot.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

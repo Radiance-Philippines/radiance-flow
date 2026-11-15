@@ -1,0 +1,647 @@
+//! Running one job: refusals, the private directory, the command (never a shell, never root), logs, checkpoint,
+//! outputs, cancel and timeout.
+
+use std::collections::{HashMap, VecDeque};
+use std::io::Read;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
+use std::process::{ExitStatus, Stdio};
+use std::sync::Arc;
+use std::time::Duration;
+
+use radiance_flow_client::{Handler, JobCtx, JobResult};
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::process::Command;
+use tokio::sync::mpsc;
+use tokio::time::{Instant, MissedTickBehavior};
+
+use crate::config::{Config, JobConfig};
+use crate::outputs::{OUTPUTS_MAX, outputs_size, parse_outputs};
+use crate::params::{Param, validate_params};
+use crate::passwd::{User, current_ids};
+use crate::{Result, err};
+
+/// Logs go out every 500 ms or 8 KB.
+const LOG_CHUNK: usize = 8 * 1024;
+const LOG_EVERY: Duration = Duration::from_millis(500);
+/// The result keeps the last 64 KB of the log.
+const TAIL_MAX: usize = 64 * 1024;
+/// Checkpoints are limited to 64 KB.
+const CHECKPOINT_MAX: usize = 64 * 1024;
+const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+/// What a command's exit means.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    Ok,
+    /// Failed; Flow may retry.
+    Retry(String),
+    /// Failed for good (sysexits 64..=78 except 75).
+    Fail(String),
+}
+
+/// 0 is ok; 75 (`EX_TEMPFAIL`) and signals are retryable; the other sysexits (64..=78) are not; anything else retries.
+pub fn classify_exit(code: Option<i32>, signal: Option<i32>) -> Outcome {
+    match (code, signal) {
+        (Some(0), _) => Outcome::Ok,
+        (Some(75), _) => Outcome::Retry("exited with code 75 (temporary failure)".into()),
+        (Some(c @ 64..=78), _) => Outcome::Fail(format!("exited with code {c}")),
+        (Some(c), _) => Outcome::Retry(format!("exited with code {c}")),
+        (None, Some(s)) => Outcome::Retry(format!("killed by signal {s}")),
+        (None, None) => Outcome::Retry("ended without an exit status".into()),
+    }
+}
+
+/// The identity of one attempt, for the `FLOW_*` variables.
+#[derive(Debug, Clone)]
+pub struct JobMeta {
+    pub id: String,
+    pub name: String,
+    pub attempt: i32,
+    pub fence: u64,
+}
+
+/// The files in the job's private directory.
+#[derive(Debug, Clone)]
+pub struct JobFiles {
+    pub dir: PathBuf,
+    pub payload: PathBuf,
+    pub output: PathBuf,
+    pub checkpoint: PathBuf,
+}
+
+impl JobFiles {
+    pub fn in_dir(dir: &Path) -> Self {
+        Self {
+            dir: dir.to_path_buf(),
+            payload: dir.join("payload"),
+            output: dir.join("output"),
+            checkpoint: dir.join("checkpoint"),
+        }
+    }
+}
+
+/// Exactly what will be spawned. Nothing from the parameters is in `args`.
+#[derive(Debug, Clone)]
+pub struct Prepared {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    /// The whole environment (the child starts empty).
+    pub env: Vec<(String, String)>,
+    pub cwd: PathBuf,
+}
+
+/// Builds the command. With `setpriv` it is `setpriv --reuid --regid --init-groups -- <argv…>` (the worker runs as
+/// root and the job as its user); without, `argv` runs directly. The parameters only go in the environment.
+pub fn build_plan(
+    job: &JobConfig,
+    user: &User,
+    params: &[Param],
+    files: &JobFiles,
+    meta: &JobMeta,
+    setpriv: Option<&Path>,
+    lang: &str,
+) -> Prepared {
+    let (program, args) = match setpriv {
+        Some(sp) => {
+            let mut a = vec![
+                format!("--reuid={}", user.uid),
+                format!("--regid={}", user.gid),
+                "--init-groups".to_string(),
+                "--".to_string(),
+            ];
+            a.extend(job.command.iter().cloned());
+            (sp.to_path_buf(), a)
+        }
+        None => (PathBuf::from(&job.command[0]), job.command[1..].to_vec()),
+    };
+    let mut env: Vec<(String, String)> = vec![
+        ("PATH".into(), PATH.into()),
+        ("HOME".into(), user.home.clone()),
+        ("LANG".into(), lang.to_string()),
+    ];
+    env.extend(job.env.iter().map(|(k, v)| (k.clone(), v.clone())));
+    env.push(("FLOW_JOB_ID".into(), meta.id.clone()));
+    env.push(("FLOW_JOB_NAME".into(), meta.name.clone()));
+    env.push(("FLOW_ATTEMPT".into(), meta.attempt.to_string()));
+    env.push(("FLOW_FENCE".into(), meta.fence.to_string()));
+    let mut json = serde_json::Map::new();
+    for p in params {
+        env.push((format!("FLOW_PARAM_{}", p.name.to_ascii_uppercase()), p.value.clone()));
+        json.insert(p.name.clone(), p.json.clone());
+    }
+    env.push(("FLOW_PARAMS".into(), serde_json::Value::Object(json).to_string()));
+    env.push(("FLOW_PAYLOAD_FILE".into(), files.payload.display().to_string()));
+    env.push(("FLOW_OUTPUT".into(), files.output.display().to_string()));
+    env.push(("FLOW_CHECKPOINT".into(), files.checkpoint.display().to_string()));
+    let cwd = job.workdir.clone().unwrap_or_else(|| files.dir.clone());
+    Prepared { program, args, env, cwd }
+}
+
+fn first_existing(paths: &[&str]) -> Option<PathBuf> {
+    paths.iter().map(Path::new).find(|p| p.exists()).map(Path::to_path_buf)
+}
+
+fn refused(why: impl std::fmt::Display) -> JobResult {
+    JobResult::Fail(format!("refused: {why}"), true)
+}
+
+/// Reads a file the job user controls: no symlinks, no FIFOs, at most `max` bytes (`None` when larger).
+fn read_untrusted(path: &Path, max: usize) -> std::io::Result<Option<Vec<u8>>> {
+    let f = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)?;
+    if !f.metadata()?.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    let mut buf = Vec::new();
+    f.take(max as u64 + 1).read_to_end(&mut buf)?;
+    Ok((buf.len() <= max).then_some(buf))
+}
+
+/// Runs the jobs of one `worker.toml`.
+pub struct Worker {
+    cfg: Config,
+    users: HashMap<String, User>,
+    uid: u32,
+    state_dir: PathBuf,
+    setpriv: Option<PathBuf>,
+    chown: Option<PathBuf>,
+    kill: PathBuf,
+    lang: String,
+}
+
+impl Worker {
+    pub fn new(cfg: Config, users: HashMap<String, User>) -> Result<Self> {
+        let (uid, _) = current_ids()?;
+        let as_root = uid == 0;
+        let setpriv = first_existing(&["/usr/bin/setpriv", "/bin/setpriv"]);
+        if as_root && setpriv.is_none() {
+            return Err(err("running as root needs /usr/bin/setpriv (util-linux) to switch to the job users"));
+        }
+        let kill = first_existing(&["/bin/kill", "/usr/bin/kill"]).ok_or_else(|| err("/bin/kill not found"))?;
+        let state_dir = cfg.state_dir.clone().unwrap_or_else(|| {
+            if as_root {
+                PathBuf::from("/run/radiance-flow-worker")
+            } else {
+                std::env::temp_dir().join(format!("radiance-flow-worker-{uid}"))
+            }
+        });
+        let lang = std::env::var("LANG").ok().filter(|l| !l.is_empty()).unwrap_or_else(|| "C.UTF-8".into());
+        Ok(Self {
+            cfg,
+            users,
+            uid,
+            state_dir,
+            setpriv: as_root.then_some(setpriv).flatten(),
+            chown: first_existing(&["/usr/bin/chown", "/bin/chown"]),
+            kill,
+            lang,
+        })
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.cfg
+    }
+
+    /// The handler for `radiance_flow_client::Runner`.
+    pub fn handler(self: &Arc<Self>) -> Handler {
+        let me = Arc::clone(self);
+        Arc::new(move |ctx| {
+            let me = Arc::clone(&me);
+            Box::pin(async move { me.run_job(&ctx).await })
+        })
+    }
+
+    /// Runs one attempt to its result.
+    pub async fn run_job(&self, ctx: &JobCtx) -> JobResult {
+        let Some(spec) = ctx.job().spec.as_ref() else {
+            return refused("the job has no spec");
+        };
+        let Some(job) = self.cfg.job(&spec.name) else {
+            return refused(format!("job {:?} is not in this worker's worker.toml", spec.name));
+        };
+        let params = match validate_params(job, &spec.params) {
+            Ok(p) => p,
+            Err(e) => return refused(e),
+        };
+        let Some(user) = self.users.get(&job.user) else {
+            return refused(format!("user {:?} is not resolved", job.user));
+        };
+        if self.setpriv.is_none() && user.uid != self.uid {
+            return refused(format!(
+                "the job's user {:?} is not the user this worker runs as; run the worker as root to switch users",
+                job.user
+            ));
+        }
+        if user.uid == 0 {
+            return refused("jobs never run as root");
+        }
+        let job_id = ctx.job().id.clone();
+        if job_id.is_empty() || !job_id.chars().all(|c| c.is_ascii_alphanumeric()) {
+            return refused("the job id is not a plain ULID");
+        }
+        let meta = JobMeta { id: job_id.clone(), name: spec.name.clone(), attempt: ctx.attempt(), fence: ctx.fence() };
+        let dir = self.state_dir.join(format!("{job_id}-{}", ctx.fence()));
+        let files = JobFiles::in_dir(&dir);
+        if let Err(e) = self.prepare_dir(&files, user, &spec.payload, ctx.checkpoint()).await {
+            tracing::error!(job = %job_id, "cannot prepare the job directory: {e}");
+            let _ = std::fs::remove_dir_all(&dir);
+            return JobResult::Retry(format!("cannot prepare the job directory: {e}"));
+        }
+        let plan = build_plan(job, user, &params, &files, &meta, self.setpriv.as_deref(), &self.lang);
+        let result = self.supervise(ctx, job, plan, &files).await;
+        if let Err(e) = std::fs::remove_dir_all(&dir) {
+            tracing::warn!(job = %job_id, "cannot remove {}: {e}", dir.display());
+        }
+        result
+    }
+
+    async fn prepare_dir(&self, files: &JobFiles, user: &User, payload: &[u8], checkpoint: &[u8]) -> Result<()> {
+        let as_root = self.setpriv.is_some();
+        // The parent must let the job user in (0711) but not list it; as the job's own user 0700 is enough.
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(if as_root { 0o711 } else { 0o700 })
+            .create(&self.state_dir)?;
+        if files.dir.exists() {
+            std::fs::remove_dir_all(&files.dir)?;
+        }
+        std::fs::DirBuilder::new().mode(0o700).create(&files.dir)?;
+        for (path, data) in [(&files.payload, payload), (&files.output, &[][..]), (&files.checkpoint, checkpoint)] {
+            let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
+            std::io::Write::write_all(&mut f, data)?;
+        }
+        if as_root {
+            let chown = self.chown.as_ref().ok_or_else(|| err("chown not found"))?;
+            let status = Command::new(chown)
+                .arg("-R")
+                .arg(format!("{}:{}", user.uid, user.gid))
+                .arg(&files.dir)
+                .stdin(Stdio::null())
+                .status()
+                .await?;
+            if !status.success() {
+                return Err(err("chown of the job directory failed"));
+            }
+        }
+        Ok(())
+    }
+
+    /// `kill -<sig> -- -<pgid>`: no libc, no unsafe.
+    async fn signal_group(&self, sig: &str, pgid: u32) {
+        let r = Command::new(&self.kill)
+            .arg(format!("-{sig}"))
+            .arg("--")
+            .arg(format!("-{pgid}"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+        match r {
+            Ok(s) if s.success() => {}
+            Ok(_) => tracing::debug!(pgid, sig, "kill found no process in the group"),
+            Err(e) => tracing::warn!(pgid, sig, "cannot run kill: {e}"),
+        }
+    }
+
+    async fn supervise(&self, ctx: &JobCtx, job: &JobConfig, plan: Prepared, files: &JobFiles) -> JobResult {
+        let mut cmd = Command::new(&plan.program);
+        cmd.args(&plan.args)
+            .env_clear()
+            .envs(plan.env.iter().map(|(k, v)| (k, v)))
+            .current_dir(&plan.cwd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .kill_on_drop(true);
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::error!(job = %ctx.job().id, "cannot start {}: {e}", plan.program.display());
+                return JobResult::Retry(format!("cannot start the command: {e}"));
+            }
+        };
+        let Some(pgid) = child.id() else {
+            return JobResult::Retry("the command ended before it could be watched".into());
+        };
+        let (log_tx, mut log_rx) = mpsc::channel::<Vec<u8>>(64);
+        if let Some(o) = child.stdout.take() {
+            spawn_reader(o, log_tx.clone());
+        }
+        if let Some(e) = child.stderr.take() {
+            spawn_reader(e, log_tx.clone());
+        }
+        drop(log_tx);
+
+        let mut limit = Duration::from_secs(job.timeout);
+        if ctx.deadline_ms() > 0 {
+            let left = u64::try_from(ctx.deadline_ms()).unwrap_or(0).saturating_sub(now_ms());
+            limit = limit.min(Duration::from_millis(left.max(1)));
+        }
+        let timeout = tokio::time::sleep(limit);
+        let escalate = tokio::time::sleep(Duration::from_secs(365 * 86_400));
+        let cancelled = ctx.cancelled();
+        tokio::pin!(timeout, escalate, cancelled);
+        let mut flush_tick = tokio::time::interval(LOG_EVERY);
+        flush_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let beat = ctx.heartbeat_interval().clamp(Duration::from_millis(100), Duration::from_secs(30));
+        let mut cp_tick = tokio::time::interval(beat);
+        cp_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+
+        let mut pending: Vec<u8> = Vec::new();
+        let mut tail: VecDeque<u8> = VecDeque::new();
+        let mut cp = CpState { sent: ctx.checkpoint().to_vec(), seen: ctx.checkpoint().to_vec(), warned: false };
+        let mut stop: Option<Stop> = None;
+        let mut killed = false;
+        let mut readers_done = false;
+
+        let status: std::io::Result<ExitStatus> = loop {
+            tokio::select! {
+                s = child.wait() => break s,
+                chunk = log_rx.recv(), if !readers_done => match chunk {
+                    Some(c) => {
+                        tail.extend(&c);
+                        let over = tail.len().saturating_sub(TAIL_MAX);
+                        tail.drain(..over);
+                        pending.extend_from_slice(&c);
+                        flush(ctx, &mut pending, false).await;
+                    }
+                    None => readers_done = true,
+                },
+                _ = flush_tick.tick() => flush(ctx, &mut pending, true).await,
+                _ = cp_tick.tick() => sync_checkpoint(ctx, &files.checkpoint, &mut cp, false).await,
+                () = &mut cancelled, if stop.is_none() => {
+                    tracing::info!(job = %ctx.job().id, "cancelled: SIGTERM to the process group");
+                    stop = Some(Stop::Cancel);
+                    self.signal_group("TERM", pgid).await;
+                    escalate.as_mut().reset(Instant::now() + Duration::from_secs(self.cfg.kill_grace));
+                }
+                () = &mut timeout, if stop.is_none() => {
+                    tracing::warn!(job = %ctx.job().id, ?limit, "timed out: SIGTERM to the process group");
+                    stop = Some(Stop::Timeout(limit));
+                    self.signal_group("TERM", pgid).await;
+                    escalate.as_mut().reset(Instant::now() + Duration::from_secs(self.cfg.kill_grace));
+                }
+                () = &mut escalate, if stop.is_some() && !killed => {
+                    killed = true;
+                    self.signal_group("KILL", pgid).await;
+                }
+            }
+        };
+
+        // The command is gone. Collect what it wrote; a grandchild that keeps the pipes open is killed.
+        let mut lingering = false;
+        while !readers_done {
+            match tokio::time::timeout(Duration::from_secs(2), log_rx.recv()).await {
+                Ok(Some(c)) => {
+                    tail.extend(&c);
+                    let over = tail.len().saturating_sub(TAIL_MAX);
+                    tail.drain(..over);
+                    pending.extend_from_slice(&c);
+                    flush(ctx, &mut pending, false).await;
+                }
+                Ok(None) => readers_done = true,
+                Err(_) => {
+                    lingering = true;
+                    break;
+                }
+            }
+        }
+        if lingering || stop.is_some() {
+            self.signal_group("KILL", pgid).await;
+        }
+        while let Ok(c) = log_rx.try_recv() {
+            tail.extend(&c);
+            let over = tail.len().saturating_sub(TAIL_MAX);
+            tail.drain(..over);
+            pending.extend_from_slice(&c);
+        }
+        flush(ctx, &mut pending, true).await;
+        sync_checkpoint(ctx, &files.checkpoint, &mut cp, true).await;
+        ctx.set_output_tail(tail.into_iter().collect());
+
+        match (stop, status) {
+            (Some(Stop::Timeout(d)), _) => JobResult::Retry(format!("timed out after {}s", d.as_secs())),
+            (Some(Stop::Cancel), _) => JobResult::Fail("cancelled".into(), true),
+            (None, Err(e)) => JobResult::Retry(format!("cannot wait for the command: {e}")),
+            (None, Ok(s)) => match classify_exit(s.code(), s.signal()) {
+                Outcome::Ok => collect_outputs(&files.output),
+                Outcome::Retry(e) => JobResult::Retry(e),
+                Outcome::Fail(e) => JobResult::Fail(e, true),
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Stop {
+    Cancel,
+    Timeout(Duration),
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+fn spawn_reader<R: AsyncRead + Unpin + Send + 'static>(mut r: R, tx: mpsc::Sender<Vec<u8>>) {
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; LOG_CHUNK];
+        loop {
+            match r.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if tx.send(buf[..n].to_vec()).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// Sends full 8 KB chunks; with `all`, whatever is pending too.
+async fn flush(ctx: &JobCtx, pending: &mut Vec<u8>, all: bool) {
+    while pending.len() >= LOG_CHUNK || (all && !pending.is_empty()) {
+        let n = pending.len().min(LOG_CHUNK);
+        let chunk: Vec<u8> = pending.drain(..n).collect();
+        if ctx.write_log(&chunk).await.is_err() {
+            // no stream: the tail still carries it
+            pending.clear();
+            return;
+        }
+    }
+}
+
+/// Sends the checkpoint file when it differs from what Flow has. A change must be seen twice in a row (one tick
+/// apart) so a half-written file (truncated, not yet filled) is not sent; the final call sends at once.
+async fn sync_checkpoint(ctx: &JobCtx, path: &Path, st: &mut CpState, last: bool) {
+    match read_untrusted(path, CHECKPOINT_MAX) {
+        Ok(Some(data)) => {
+            if data != st.sent && (last || data == st.seen) && ctx.set_checkpoint(data.clone()).await.is_ok() {
+                st.sent.clone_from(&data);
+            }
+            st.seen = data;
+        }
+        Ok(None) => {
+            if !st.warned {
+                st.warned = true;
+                ctx.log("worker: FLOW_CHECKPOINT is over 64 KB; it was not saved");
+            }
+        }
+        Err(e) => tracing::debug!("checkpoint file not readable: {e}"),
+    }
+}
+
+/// What the checkpoint watcher remembers.
+struct CpState {
+    /// What Flow has.
+    sent: Vec<u8>,
+    /// The previous read.
+    seen: Vec<u8>,
+    warned: bool,
+}
+
+fn collect_outputs(path: &Path) -> JobResult {
+    match read_untrusted(path, OUTPUTS_MAX * 4) {
+        Ok(Some(bytes)) => {
+            let map = parse_outputs(&String::from_utf8_lossy(&bytes));
+            if outputs_size(&map) > OUTPUTS_MAX {
+                return JobResult::Fail("outputs are over 64 KB".into(), true);
+            }
+            JobResult::Ok(map.into_iter().collect())
+        }
+        Ok(None) => JobResult::Fail("outputs are over 64 KB".into(), true),
+        Err(e) => {
+            tracing::warn!("FLOW_OUTPUT not readable: {e}");
+            JobResult::Ok(HashMap::new())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg() -> (JobConfig, User) {
+        let c = Config::parse(
+            r#"
+url = "http://h:1"
+token_file = "/t"
+[[job]]
+name = "ribs.backup"
+command = ["/usr/local/bin/ribs-backup", "--quiet"]
+user = "radmin"
+workdir = "/srv/build"
+env = { NICE = "19" }
+[job.params.day]
+type = "string"
+pattern = '.*'
+[job.params.level]
+type = "int"
+"#,
+        )
+        .unwrap();
+        (c.jobs[0].clone(), User { name: "radmin".into(), uid: 1001, gid: 1002, home: "/home/radmin".into() })
+    }
+
+    fn params() -> Vec<Param> {
+        let (job, _) = cfg();
+        validate_params(
+            &job,
+            &HashMap::from([("day".into(), "2026-11-16 $(reboot); `x`".into()), ("level".into(), "3".into())]),
+        )
+        .unwrap()
+    }
+
+    fn meta() -> JobMeta {
+        JobMeta { id: "01JOB".into(), name: "ribs.backup".into(), attempt: 2, fence: 99 }
+    }
+
+    #[test]
+    fn exit_codes() {
+        assert_eq!(classify_exit(Some(0), None), Outcome::Ok);
+        assert!(matches!(classify_exit(Some(75), None), Outcome::Retry(_)));
+        for c in (64..=78).filter(|c| *c != 75) {
+            assert!(matches!(classify_exit(Some(c), None), Outcome::Fail(_)), "{c}");
+        }
+        for c in [1, 2, 63, 79, 127, 255] {
+            assert!(matches!(classify_exit(Some(c), None), Outcome::Retry(_)), "{c}");
+        }
+        assert_eq!(classify_exit(None, Some(9)), Outcome::Retry("killed by signal 9".into()));
+        assert!(matches!(classify_exit(None, None), Outcome::Retry(_)));
+    }
+
+    #[test]
+    fn no_param_value_is_ever_in_argv() {
+        let (job, user) = cfg();
+        let files = JobFiles::in_dir(Path::new("/run/x/job"));
+        let secret = "2026-11-16 $(reboot); `x`";
+        for setpriv in [None, Some(Path::new("/usr/bin/setpriv"))] {
+            let p = build_plan(&job, &user, &params(), &files, &meta(), setpriv, "C.UTF-8");
+            let argv: Vec<&str> = std::iter::once(p.program.to_str().unwrap()).chain(p.args.iter().map(String::as_str)).collect();
+            for a in &argv {
+                assert!(!a.contains(secret) && !a.contains("2026-11-16"), "{a}");
+                assert_ne!(*a, "3");
+            }
+            let get = |k: &str| p.env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+            assert_eq!(get("FLOW_PARAM_DAY").as_deref(), Some(secret));
+            assert_eq!(get("FLOW_PARAM_LEVEL").as_deref(), Some("3"));
+            let json: serde_json::Value = serde_json::from_str(&get("FLOW_PARAMS").unwrap()).unwrap();
+            assert_eq!(json["level"], 3);
+            assert_eq!(json["day"], secret);
+        }
+    }
+
+    #[test]
+    fn user_switch_is_setpriv_without_a_shell() {
+        let (job, user) = cfg();
+        let files = JobFiles::in_dir(Path::new("/run/x/job"));
+        let p = build_plan(&job, &user, &params(), &files, &meta(), Some(Path::new("/usr/bin/setpriv")), "C.UTF-8");
+        assert_eq!(p.program, Path::new("/usr/bin/setpriv"));
+        assert_eq!(
+            p.args,
+            ["--reuid=1001", "--regid=1002", "--init-groups", "--", "/usr/local/bin/ribs-backup", "--quiet"]
+        );
+        assert!(!p.args.iter().any(|a| a == "-c" || a.ends_with("sh")));
+        let direct = build_plan(&job, &user, &params(), &files, &meta(), None, "C.UTF-8");
+        assert_eq!(direct.program, Path::new("/usr/local/bin/ribs-backup"));
+        assert_eq!(direct.args, ["--quiet"]);
+    }
+
+    #[test]
+    fn environment_is_explicit() {
+        let (job, user) = cfg();
+        let files = JobFiles::in_dir(Path::new("/run/x/job"));
+        let p = build_plan(&job, &user, &params(), &files, &meta(), None, "en_US.UTF-8");
+        let get = |k: &str| p.env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("PATH"), Some("/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"));
+        assert_eq!(get("HOME"), Some("/home/radmin"));
+        assert_eq!(get("LANG"), Some("en_US.UTF-8"));
+        assert_eq!(get("NICE"), Some("19"));
+        assert_eq!(get("FLOW_JOB_ID"), Some("01JOB"));
+        assert_eq!(get("FLOW_JOB_NAME"), Some("ribs.backup"));
+        assert_eq!(get("FLOW_ATTEMPT"), Some("2"));
+        assert_eq!(get("FLOW_FENCE"), Some("99"));
+        assert_eq!(get("FLOW_PAYLOAD_FILE"), Some("/run/x/job/payload"));
+        assert_eq!(get("FLOW_OUTPUT"), Some("/run/x/job/output"));
+        assert_eq!(get("FLOW_CHECKPOINT"), Some("/run/x/job/checkpoint"));
+        assert_eq!(p.cwd, Path::new("/srv/build"));
+        let names: Vec<&str> = p.env.iter().map(|(k, _)| k.as_str()).collect();
+        assert!(names.iter().all(|n| matches!(*n, "PATH" | "HOME" | "LANG" | "NICE") || n.starts_with("FLOW_")), "{names:?}");
+    }
+
+    #[test]
+    fn untrusted_file_reads() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("f");
+        std::fs::write(&f, "hello").unwrap();
+        assert_eq!(read_untrusted(&f, 10).unwrap().unwrap(), b"hello");
+        assert_eq!(read_untrusted(&f, 4).unwrap(), None);
+        let link = d.path().join("l");
+        std::os::unix::fs::symlink(&f, &link).unwrap();
+        assert!(read_untrusted(&link, 10).is_err(), "symlinks are not followed");
+        assert!(read_untrusted(d.path(), 10).is_err());
+    }
+}
