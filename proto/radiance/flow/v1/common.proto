@@ -1,0 +1,96 @@
+// Radiance Flow, the shared contract (owner, 2026-11-16). Every app speaks this: gRPC (binary protobuf over HTTP/2),
+// Connect unary (POST /radiance.flow.v1.<Service>/<Method>, proto3 JSON or binary) for PHP on Hostinger, and the
+// WebSocket frames in live.proto for browsers. Times are unix milliseconds (int64) so PHP needs no well-known types.
+// Every record id is a ULID (owner, 2026-11-16: "ULIDs for both").
+syntax = "proto3";
+
+package radiance.flow.v1;
+
+message Empty {}
+
+// A job's state. pending → running → completed | retrying → failed | cancelled.
+enum JobState {
+  JOB_STATE_UNSPECIFIED = 0;
+  JOB_STATE_PENDING = 1;   // ready, or waiting for its run_at
+  JOB_STATE_RUNNING = 2;   // an attempt holds the lease
+  JOB_STATE_RETRYING = 3;  // an attempt failed or was lost; waiting for the backoff
+  JOB_STATE_COMPLETED = 4;
+  JOB_STATE_FAILED = 5;    // the last try failed: Retry / Delete in the admin
+  JOB_STATE_CANCELLED = 6;
+}
+
+enum AttemptState {
+  ATTEMPT_STATE_UNSPECIFIED = 0;
+  ATTEMPT_STATE_RUNNING = 1;
+  ATTEMPT_STATE_SUCCEEDED = 2;
+  ATTEMPT_STATE_FAILED = 3;     // the handler said so
+  ATTEMPT_STATE_LOST = 4;       // the lease ran out: worker crash, request killed, connection gone
+  ATTEMPT_STATE_TIMED_OUT = 5;  // the job's timeout passed
+  ATTEMPT_STATE_CANCELLED = 6;
+}
+
+// What a job runs and how (the part a schedule, a hook, a pipeline step or an event subscription keeps as a template).
+message JobSpec {
+  string name = 1;                 // the handler, e.g. "posv3.shops" or "ribs.backup"
+  string queue = 2;                // default "default"
+  bytes payload = 3;
+  string content_type = 4;         // default "application/json"
+  repeated string tags = 5;        // searchable; "monitored" tags keep completed jobs 7 days
+  int32 priority = 6;              // higher runs first; default 0
+  int64 run_at = 7;                // unix ms; 0 = now
+  int32 max_attempts = 8;          // default 5 (one try + 4 retries)
+  repeated int32 backoff_s = 9;    // default 10, 60, 300, 900; the last repeats
+  int32 timeout_s = 10;            // hard limit of one attempt; default 300
+  string unique_key = 11;          // at most one pending/running job per key; a second Dispatch returns the first
+  repeated string runs_on = 12;    // runner labels the job needs, e.g. ["ribs02"]
+  bool heavy = 13;                 // at most one heavy job per runner at once
+  map<string, string> params = 14; // typed parameters (machine runners pass them as env FLOW_PARAM_<NAME>)
+}
+
+message Attempt {
+  uint64 fence = 1;          // global, increasing: a later attempt always has a larger fence
+  int32 number = 2;          // 1, 2, 3 …
+  string runner = 3;
+  int64 started_at = 4;
+  int64 ended_at = 5;
+  AttemptState state = 6;
+  string error = 7;
+  bytes output_tail = 8;     // the last 64 KB of the attempt's log
+  string id = 9;             // ULID
+}
+
+message Job {
+  string id = 1;             // ULID (26 characters; time-ordered)
+  JobSpec spec = 2;
+  JobState state = 3;
+  int32 attempts = 4;
+  int64 created_at = 5;
+  int64 updated_at = 6;
+  int64 finished_at = 7;
+  string last_error = 8;
+  map<string, string> outputs = 9;  // at most 64 KB in all; feeds the next pipeline steps
+  string batch_id = 10;
+  string pipeline_run = 11;
+  string pipeline_step = 12;
+  string app = 13;            // the token's app that dispatched it
+  string request_id = 14;
+  bytes checkpoint = 15;
+  string runner = 16;         // the runner of the current or last attempt
+  int64 next_try_at = 17;     // retrying: when
+  int64 wait_ms = 18;         // time from ready to first start
+}
+
+message JobDetail {
+  Job job = 1;
+  repeated Attempt attempts = 2;
+}
+
+message Page {
+  int32 size = 1;     // default 50, at most 500
+  string after = 2;   // opaque cursor from the previous page
+}
+
+message PageInfo {
+  string next = 1;    // empty = last page
+  int64 total = 2;    // when cheap to count, else -1
+}

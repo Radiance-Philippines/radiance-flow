@@ -1,0 +1,34 @@
+[package]
+name = "radiance-flow-core"
+description = "The Radiance Flow engine: jobs, leases, retries, batches, schedules, runners, pipelines, durable events, metrics, on SQLite WAL"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+radiance-flow-proto.workspace = true
+radiance-flow-pipelines.workspace = true
+radiance-flow-events.workspace = true
+rusqlite.workspace = true
+tokio.workspace = true
+parking_lot.workspace = true
+ring.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+croner.workspace = true
+chrono.workspace = true
+chrono-tz.workspace = true
+tracing.workspace = true
+bytes.workspace = true
+regex.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+proptest.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

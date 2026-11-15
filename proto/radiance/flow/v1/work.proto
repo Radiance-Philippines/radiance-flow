@@ -1,0 +1,174 @@
+// Work: how runners take jobs. Every attempt runs on a lease; a later attempt's larger fence refuses a late answer from
+// an older one. Machine and app runners hold the two-way Stream; HTTPS runners (Hostinger PHP) are called by Flow at
+// POST <url>/_flow/run and, when that request dropped, report through the unary Complete with their lease.
+syntax = "proto3";
+
+package radiance.flow.v1;
+
+import "radiance/flow/v1/common.proto";
+
+service Work {
+  // The runner's token goes in the "authorization: Bearer <token>" metadata.
+  rpc Stream(stream WorkerMessage) returns (stream ServerMessage);
+  // Pull for simple clients: waits up to wait_ms for a job.
+  rpc Lease(LeaseRequest) returns (LeaseResponse);
+  rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
+  rpc Log(LogRequest) returns (Empty);
+  rpc Checkpoint(CheckpointRequest) returns (Empty);
+  rpc Complete(CompleteRequest) returns (CompleteResponse);
+  // `radiance-flow worker setup`: a one-time registration code (from the admin's Register a runner) for a long-lived
+  // runner token. The runner then waits until the owner approves it.
+  rpc Register(RegisterRequest) returns (RegisterResponse);
+}
+
+message LeaseRef {
+  string job_id = 1;
+  string lease = 2;
+}
+
+message HostStats {
+  double cpu_pct = 1;
+  uint64 mem_used = 2;
+  uint64 mem_total = 3;
+  repeated double load = 4;
+  int32 cpus = 5;
+}
+
+message WorkerMessage {
+  oneof msg {
+    Hello hello = 1;
+    WorkerHeartbeat heartbeat = 2;
+    LogRequest log = 3;
+    CheckpointRequest checkpoint = 4;
+    OutputRequest output = 5;
+    CompleteRequest result = 6;
+  }
+}
+
+message Hello {
+  string version = 1;
+  string host = 2;
+  repeated string job_names = 3;   // the local allow-list (worker.toml); Flow sends nothing else
+  int32 capacity = 4;
+  repeated LeaseRef held = 5;      // jobs still running here after a reconnect: their leases carry on
+  HostStats stats = 6;
+}
+
+message WorkerHeartbeat {
+  repeated LeaseRef held = 1;
+  HostStats stats = 2;
+}
+
+message ServerMessage {
+  oneof msg {
+    Welcome welcome = 1;
+    Assignment assign = 2;
+    CancelJob cancel = 3;
+    CompleteResponse ack = 4;
+    RunnerControl control = 5;
+  }
+}
+
+enum RunnerState {
+  RUNNER_STATE_UNSPECIFIED = 0;
+  RUNNER_STATE_ONLINE = 1;      // connected, idle
+  RUNNER_STATE_BUSY = 2;        // connected, at capacity
+  RUNNER_STATE_OFFLINE = 3;
+  RUNNER_STATE_PAUSED = 4;      // takes no new job
+  RUNNER_STATE_DRAINING = 5;    // finishes its current jobs, takes no new one
+  RUNNER_STATE_PENDING = 6;     // registered, waiting for the owner's approval
+  RUNNER_STATE_REJECTED = 7;
+}
+
+message Welcome {
+  string runner_id = 1;
+  string name = 2;
+  RunnerState state = 3;
+  int32 heartbeat_ms = 4;
+  int32 lease_ttl_ms = 5;
+}
+
+message Assignment {
+  Job job = 1;
+  uint64 fence = 2;
+  string lease = 3;
+  int32 attempt = 4;
+  int64 deadline = 5;   // unix ms: the job's timeout
+}
+
+message CancelJob {
+  string job_id = 1;
+  string lease = 2;
+  string reason = 3;
+}
+
+message RunnerControl {
+  RunnerState state = 1;
+}
+
+message LeaseRequest {
+  repeated string queues = 1;
+  repeated string job_names = 2;
+  int32 max = 3;        // default 1
+  int32 wait_ms = 4;    // at most 30000
+}
+
+message LeaseResponse {
+  repeated Assignment jobs = 1;
+}
+
+message HeartbeatRequest {
+  repeated LeaseRef held = 1;
+}
+
+message HeartbeatResponse {
+  repeated LeaseRef lost = 1;   // leases Flow no longer honours: stop those jobs
+}
+
+message LogRequest {
+  string job_id = 1;
+  string lease = 2;
+  bytes data = 3;
+}
+
+message CheckpointRequest {
+  string job_id = 1;
+  string lease = 2;
+  bytes data = 3;       // at most 64 KB; the next attempt gets it back
+}
+
+message OutputRequest {
+  string job_id = 1;
+  string lease = 2;
+  map<string, string> outputs = 3;
+}
+
+message CompleteRequest {
+  string job_id = 1;
+  string lease = 2;
+  bool ok = 3;
+  string error = 4;
+  map<string, string> outputs = 5;
+  bool no_retry = 6;     // fail for good now (bad input), skip the remaining tries
+  bytes output_tail = 7; // optional: the attempt's log tail when it was not streamed
+}
+
+message CompleteResponse {
+  string job_id = 1;
+  bool accepted = 2;
+  string reason = 3;     // "fenced" when an older attempt answers late
+}
+
+message RegisterRequest {
+  string code = 1;
+  string host = 2;
+  string version = 3;
+  repeated string job_names = 4;
+}
+
+message RegisterResponse {
+  string runner_id = 1;
+  string name = 2;
+  string token = 3;      // shown once; Flow keeps its SHA-256
+  RunnerState state = 4;
+}

@@ -1,0 +1,21 @@
+[package]
+name = "radiance-flow-client"
+description = "The Rust client for Radiance Flow (store-loco, the fleet binary, Radiance Music)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+radiance-flow-proto.workspace = true
+tonic.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+hyper-util.workspace = true
+tower.workspace = true
+futures-util.workspace = true
+tracing.workspace = true

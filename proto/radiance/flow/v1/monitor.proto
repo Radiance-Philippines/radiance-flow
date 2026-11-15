@@ -1,0 +1,178 @@
+// Monitor: what the admin's Flow page shows (read only; any token with the monitor scope).
+syntax = "proto3";
+
+package radiance.flow.v1;
+
+import "radiance/flow/v1/common.proto";
+import "radiance/flow/v1/work.proto";
+
+service Monitor {
+  rpc Overview(Empty) returns (OverviewResponse);
+  rpc Metrics(MetricsRequest) returns (MetricsResponse);
+  rpc Queues(Empty) returns (QueuesResponse);
+  rpc Runners(ListRunnersRequest) returns (ListRunnersResponse);
+  rpc Runner(RunnerRef) returns (RunnerDetail);
+  rpc LiveLines(Empty) returns (LiveLinesResponse);
+  rpc Alerts(AlertsRequest) returns (AlertsResponse);
+  rpc Watch(WatchRequest) returns (stream WatchEvent);
+}
+
+message OverviewResponse {
+  string status = 1;              // running | paused
+  string version = 2;
+  int64 up_s = 3;
+  double jobs_per_minute = 4;
+  int64 pending = 5;
+  int64 running = 6;
+  int64 failed_7d = 7;
+  int64 completed_1h = 8;
+  repeated QueueStat queues = 9;
+  int32 runners_online = 10;
+  int32 runners_total = 11;
+  int32 live_lines = 12;
+  int64 rss = 13;
+  double cpu_pct = 14;
+  int32 alerts_open = 15;
+}
+
+message QueueStat {
+  string name = 1;
+  int64 pending = 2;
+  int64 running = 3;
+  int64 delayed = 4;
+  int64 longest_wait_ms = 5;      // the oldest ready job's wait
+  bool paused = 6;
+  int32 concurrency = 7;
+  int32 rate_per_min = 8;
+  int32 wait_alert_s = 9;
+}
+
+message QueuesResponse {
+  repeated QueueStat queues = 1;
+}
+
+message MetricsRequest {
+  string kind = 1;     // queue | job | topic | runner
+  string name = 2;     // empty = all of that kind
+  int64 from = 3;      // unix ms; default 1 h ago
+  int64 to = 4;
+}
+
+message MetricPoint {
+  int64 at = 1;        // the minute
+  string kind = 2;
+  string name = 3;
+  int64 count = 4;     // jobs finished / events published
+  int64 failed = 5;
+  double runtime_avg_ms = 6;
+  double runtime_p95_ms = 7;
+  double wait_avg_ms = 8;
+  int64 wait_max_ms = 9;
+  int64 bytes = 10;    // topics
+  int64 lag = 11;      // topics: the largest subscriber lag
+}
+
+message MetricsResponse {
+  repeated MetricPoint points = 1;
+}
+
+enum RunnerKind {
+  RUNNER_KIND_UNSPECIFIED = 0;
+  RUNNER_KIND_MACHINE = 1;   // radiance-flow worker on ribs02 or store-vps
+  RUNNER_KIND_STREAM = 2;    // an app on the Work stream (store-loco)
+  RUNNER_KIND_HTTPS = 3;     // a Hostinger site Flow calls at <url>/_flow/run
+}
+
+message Runner {
+  string id = 1;
+  string name = 2;
+  RunnerKind kind = 3;
+  repeated string labels = 4;
+  repeated string queues = 5;
+  repeated string job_names = 6;
+  int32 capacity = 7;
+  string version = 8;
+  string host = 9;
+  RunnerState state = 10;
+  int64 last_heartbeat = 11;
+  repeated string current_jobs = 12;
+  int64 done_today = 13;
+  int64 failed_today = 14;
+  double avg_runtime_ms = 15;
+  string url = 16;               // HTTPS runners
+  HostStats stats = 17;
+  int64 created_at = 18;
+  int64 token_last_used = 19;
+  string token_last_ip = 20;
+  int32 offline_alert_s = 21;
+  int64 connected_at = 22;
+}
+
+message ListRunnersRequest {
+  string search = 1;   // name or label
+  Page page = 2;
+}
+
+message ListRunnersResponse {
+  repeated Runner runners = 1;
+  PageInfo page = 2;
+}
+
+message RunnerRef {
+  string id = 1;
+}
+
+message RunnerDetail {
+  Runner runner = 1;
+  repeated Job recent = 2;
+  repeated MetricPoint load = 3;  // per minute: jobs, runtime
+  int64 uptime_s = 4;
+}
+
+message LiveLine {
+  string app = 1;
+  string topic = 2;
+  string key = 3;         // the shop
+  int32 lines = 4;
+  int32 people = 5;
+  int32 buffered = 6;
+  uint64 last_offset = 7;
+  int64 last_at = 8;
+}
+
+message LiveLinesResponse {
+  repeated LiveLine lines = 1;
+  int32 total = 2;
+  int32 cap = 3;
+}
+
+message Alert {
+  string id = 1;
+  string kind = 2;        // job.failed | queue.wait | runner.offline | schedule.missed | approval.waiting
+  string subject = 3;
+  string message = 4;
+  int64 at = 5;
+  bool open = 6;
+  int64 closed_at = 7;
+}
+
+message AlertsRequest {
+  bool open_only = 1;
+  Page page = 2;
+}
+
+message AlertsResponse {
+  repeated Alert alerts = 1;
+  PageInfo page = 2;
+}
+
+message WatchRequest {
+  repeated string topics = 1;   // flow.jobs, flow.runners, flow.runs, flow.alerts, flow.logs:<job id>
+}
+
+message WatchEvent {
+  string topic = 1;
+  string type = 2;
+  bytes payload = 3;      // JSON
+  int64 at = 4;
+}

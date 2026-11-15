@@ -1,0 +1,107 @@
+// Webhooks. Inbound: POST /hooks/{id} starts exactly one job or one pipeline (owner: "webhooks to a specific
+// job/specific pipeline"), or, for a repo hook, loads the repo's .flow/*.yml at the pushed commit and runs the
+// pipelines whose `on.push` matches. Outbound: Flow tells a URL when a job, pipeline, batch or event changes; signed
+// like Radiance Store's (X-Radiance-Signature / X-Radiance-Timestamp) and delivered as queued jobs, so they retry.
+syntax = "proto3";
+
+package radiance.flow.v1;
+
+import "radiance/flow/v1/common.proto";
+
+service Hooks {
+  rpc Put(Hook) returns (HookSecret);           // a new hook's secret is shown once
+  rpc Get(HookRef) returns (Hook);
+  rpc List(ListHooksRequest) returns (ListHooksResponse);
+  rpc Delete(HookRef) returns (Empty);
+  rpc RotateSecret(HookRef) returns (HookSecret);
+  rpc Deliveries(DeliveriesRequest) returns (DeliveriesResponse);
+  rpc PutOutbound(OutboundWebhook) returns (HookSecret);
+  rpc ListOutbound(ListHooksRequest) returns (ListOutboundResponse);
+  rpc DeleteOutbound(HookRef) returns (Empty);
+}
+
+enum HookAuth {
+  HOOK_AUTH_UNSPECIFIED = 0;   // = github
+  HOOK_AUTH_GITHUB = 1;        // X-Hub-Signature-256: sha256=<hex HMAC of the raw body>, X-GitHub-Delivery once
+  HOOK_AUTH_RADIANCE = 2;      // X-Radiance-Signature: sha256=<hex HMAC of "<timestamp>.<body>">, ±5 min, nonce once
+  HOOK_AUTH_BEARER = 3;        // Authorization: Bearer <secret>
+}
+
+message HookFilter {
+  string field = 1;     // a dotted path in the body (ref, repository.full_name) or header:<name>
+  string equals = 2;
+  string matches = 3;   // a regex, when equals is empty
+}
+
+message Hook {
+  string id = 1;
+  string name = 2;
+  oneof target {
+    JobSpec job = 3;
+    string pipeline = 4;
+    string repo = 5;            // owner/name: sync .flow/*.yml at the pushed sha, then run matching pipelines
+  }
+  HookAuth auth = 6;
+  repeated HookFilter filters = 7;
+  map<string, string> param_map = 8;  // parameter → dotted path in the body, e.g. sha → after
+  int32 rate_per_min = 9;             // default 30
+  bool enabled = 10;
+  string url = 11;                    // read only: https://…/hooks/<id>
+  int64 last_at = 12;
+  string last_status = 13;
+}
+
+message HookRef {
+  string id = 1;
+}
+
+message HookSecret {
+  string id = 1;
+  string secret = 2;    // shown once
+  string url = 3;
+}
+
+message ListHooksRequest {
+  Page page = 1;
+}
+
+message ListHooksResponse {
+  repeated Hook hooks = 1;
+  PageInfo page = 2;
+}
+
+message Delivery {
+  string id = 1;
+  string hook_id = 2;
+  int64 at = 3;
+  int32 status = 4;       // the HTTP status Flow answered (inbound) or got (outbound)
+  string outcome = 5;     // started | filtered | refused:<why> | replay | rate-limited | delivered | failed
+  string ref = 6;         // job id or run id it started
+  string delivery = 7;    // X-GitHub-Delivery or nonce
+}
+
+message DeliveriesRequest {
+  string hook_id = 1;
+  bool outbound = 2;
+  Page page = 3;
+}
+
+message DeliveriesResponse {
+  repeated Delivery deliveries = 1;
+  PageInfo page = 2;
+}
+
+message OutboundWebhook {
+  string id = 1;
+  string url = 2;
+  // what to send: job.failed, job.completed, pipeline.succeeded, pipeline.failed, batch.finished, event:<topic>,
+  // runner.offline, alert …; a trailing * matches a prefix
+  repeated string on = 3;
+  bool enabled = 4;
+  string description = 5;
+}
+
+message ListOutboundResponse {
+  repeated OutboundWebhook webhooks = 1;
+  PageInfo page = 2;
+}

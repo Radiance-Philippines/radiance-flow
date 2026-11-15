@@ -1,0 +1,50 @@
+[package]
+name = "radiance-flow-server"
+description = "gRPC, Connect, WebSocket, webhooks, the HTTPS job caller and the live hub compat routes"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+radiance-flow-proto.workspace = true
+radiance-flow-core.workspace = true
+radiance-flow-events.workspace = true
+radiance-flow-pipelines.workspace = true
+tonic.workspace = true
+tonic-prost.workspace = true
+prost.workspace = true
+pbjson.workspace = true
+axum.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http.workspace = true
+http-body.workspace = true
+http-body-util.workspace = true
+tower.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tokio-rustls.workspace = true
+rustls.workspace = true
+rustls-pemfile.workspace = true
+reqwest.workspace = true
+futures-util.workspace = true
+bytes.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+ring.workspace = true
+hex.workspace = true
+base64.workspace = true
+parking_lot.workspace = true
+tracing.workspace = true
+regex.workspace = true
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

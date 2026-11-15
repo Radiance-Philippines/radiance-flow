@@ -1,0 +1,117 @@
+// Events: pub/sub between apps (owner: "pano mag send ng events ang bawat apps sa isat isa"). Publish writes the event
+// first, then delivers it to live subscribers (WebSocket, gRPC stream), as a queued job for each app subscribed to the
+// topic, and as the trigger of pipelines set to start on it. At least once: the event id lets a repeat be ignored.
+//
+// Durable topics live in Flow's database with offsets (kept 7 days by default). Live topics (POS screens) are memory
+// only: per key (shop), the last 2,000 events or 15 minutes; their text never reaches the disk.
+syntax = "proto3";
+
+package radiance.flow.v1;
+
+import "radiance/flow/v1/common.proto";
+
+service Events {
+  rpc Publish(PublishRequest) returns (PublishResponse);
+  rpc PublishBatch(PublishBatchRequest) returns (PublishBatchResponse);
+  rpc Subscribe(SubscribeRequest) returns (stream Event);
+  rpc ListTopics(ListTopicsRequest) returns (ListTopicsResponse);
+  rpc PutTopic(Topic) returns (Topic);
+  rpc PutSubscription(Subscription) returns (Subscription);
+  rpc ListSubscriptions(ListSubscriptionsRequest) returns (ListSubscriptionsResponse);
+  rpc DeleteSubscription(SubscriptionRef) returns (Empty);
+}
+
+message Event {
+  string topic = 1;
+  string key = 2;            // a partition such as the shop; live lines subscribe per key
+  uint64 offset = 3;         // per topic (durable) or per key (live; the publisher's own increasing id)
+  string type = 4;
+  bytes payload = 5;
+  string content_type = 6;   // default application/json
+  int64 at = 7;
+  string id = 8;             // ULID, given by Flow
+  string audience = 9;       // live: only subscribers whose ticket names this audience (a person); empty = all
+  string app = 10;
+  string dedupe = 11;        // the publisher's own event id: a repeat within the retention is ignored
+}
+
+message PublishRequest {
+  Event event = 1;
+}
+
+message PublishResponse {
+  uint64 offset = 1;
+  bool duplicate = 2;
+}
+
+message PublishBatchRequest {
+  repeated Event events = 1;
+}
+
+message PublishBatchResponse {
+  int32 taken = 1;           // events accepted (live: older offsets than the key's last are dropped)
+  repeated uint64 offsets = 2;
+}
+
+message SubscribeRequest {
+  string topic = 1;
+  string key = 2;            // empty = every key (durable topics)
+  uint64 after = 3;          // resume after this offset
+  string audience = 4;
+}
+
+enum TopicKind {
+  TOPIC_KIND_UNSPECIFIED = 0;  // = durable
+  TOPIC_KIND_DURABLE = 1;
+  TOPIC_KIND_LIVE = 2;
+}
+
+message Topic {
+  string name = 1;
+  TopicKind kind = 2;
+  int32 retention_s = 3;     // durable: default 7 days; live: default 15 minutes
+  int32 keep_events = 4;     // live: per key, default 2000
+  // read only
+  uint64 last_offset = 5;
+  int64 events_1h = 6;
+  int64 bytes_1h = 7;
+  int32 subscribers = 8;
+  int64 lag = 9;             // the largest subscriber lag (events)
+}
+
+message ListTopicsRequest {
+  Page page = 1;
+}
+
+message ListTopicsResponse {
+  repeated Topic topics = 1;
+  PageInfo page = 2;
+}
+
+message Subscription {
+  string id = 1;
+  string topic = 2;
+  string key = 3;                  // empty = every key
+  string type = 4;                 // empty = every type
+  oneof target {
+    JobSpec job = 5;               // the event becomes this job's payload (unless the spec has one)
+    string pipeline = 6;           // trigger.body = the event
+  }
+  map<string, string> params = 7;
+  bool enabled = 8;
+  string app = 9;
+}
+
+message SubscriptionRef {
+  string id = 1;
+}
+
+message ListSubscriptionsRequest {
+  string topic = 1;
+  Page page = 2;
+}
+
+message ListSubscriptionsResponse {
+  repeated Subscription subscriptions = 1;
+  PageInfo page = 2;
+}

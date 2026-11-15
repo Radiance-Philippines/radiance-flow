@@ -1,0 +1,86 @@
+// Jobs: dispatch, look up, retry, cancel. A job is done by exactly one runner at a time, at least once.
+syntax = "proto3";
+
+package radiance.flow.v1;
+
+import "radiance/flow/v1/common.proto";
+
+service Jobs {
+  // Answered only after the job is on disk. The same request_id from the same app returns the first job.
+  rpc Dispatch(DispatchRequest) returns (DispatchResponse);
+  rpc CreateBatch(CreateBatchRequest) returns (Batch);
+  rpc Get(JobRef) returns (JobDetail);
+  rpc List(ListJobsRequest) returns (ListJobsResponse);
+  rpc Retry(JobRef) returns (Job);   // a failed or cancelled job runs again (attempt count starts over)
+  rpc Cancel(JobRef) returns (Job);  // a pending job is dropped; a running one is told to stop
+  rpc Delete(JobRef) returns (Empty);
+  rpc GetBatch(BatchRef) returns (Batch);
+  rpc ListBatches(ListBatchesRequest) returns (ListBatchesResponse);
+}
+
+message JobRef {
+  string id = 1;
+}
+
+message DispatchRequest {
+  JobSpec spec = 1;
+  string request_id = 2;  // makes Dispatch safe to repeat (kept 24 h)
+}
+
+message DispatchResponse {
+  Job job = 1;
+  bool deduplicated = 2;  // unique_key or request_id matched a job that already exists
+}
+
+message ListJobsRequest {
+  JobState state = 1;     // 0 = recent (all states, newest first)
+  string queue = 2;
+  string name = 3;
+  string tag = 4;
+  string search = 5;      // name or tag contains
+  bool silenced = 6;      // only completed jobs whose name is silenced
+  string pipeline_run = 7;
+  string batch_id = 8;
+  string runner = 9;
+  Page page = 10;
+}
+
+message ListJobsResponse {
+  repeated Job jobs = 1;
+  PageInfo page = 2;
+}
+
+message BatchRef {
+  string id = 1;
+}
+
+message CreateBatchRequest {
+  string name = 1;
+  repeated JobSpec jobs = 2;
+  JobSpec then = 3;       // all jobs completed
+  JobSpec catch = 4;      // the first job failed for good
+  JobSpec finally = 5;    // every job finished, either way
+  string request_id = 6;
+}
+
+message Batch {
+  string id = 1;
+  string name = 2;
+  int32 total = 3;
+  int32 pending = 4;
+  int32 failed = 5;
+  int32 completed = 6;
+  int64 created_at = 7;
+  int64 finished_at = 8;
+  bool cancelled = 9;
+  repeated string job_ids = 10;
+}
+
+message ListBatchesRequest {
+  Page page = 1;
+}
+
+message ListBatchesResponse {
+  repeated Batch batches = 1;
+  PageInfo page = 2;
+}

@@ -1,0 +1,26 @@
+[package]
+name = "radiance-flow-events"
+description = "Live topics (memory only), tickets, and the live hub compat encoding"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ryu-js.workspace = true
+ring.workspace = true
+base64.workspace = true
+hex.workspace = true
+parking_lot.workspace = true
+bytes.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

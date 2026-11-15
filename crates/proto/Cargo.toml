@@ -1,0 +1,23 @@
+[package]
+name = "radiance-flow-proto"
+description = "The Radiance Flow contract: generated protobuf types, gRPC stubs and proto3 JSON (Connect) for every app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+prost.workspace = true
+tonic.workspace = true
+tonic-prost.workspace = true
+pbjson.workspace = true
+serde.workspace = true
+
+[build-dependencies]
+tonic-prost-build.workspace = true
+pbjson-build.workspace = true
+protoc-bin-vendored.workspace = true

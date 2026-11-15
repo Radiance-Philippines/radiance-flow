@@ -1,0 +1,23 @@
+[package]
+name = "radiance-flow-pipelines"
+description = "Pipeline YAML, validation, templating, matrix and the DAG planner (pure, no I/O)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+serde-saphyr.workspace = true
+regex.workspace = true
+ring.workspace = true
+hex.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+proptest.workspace = true

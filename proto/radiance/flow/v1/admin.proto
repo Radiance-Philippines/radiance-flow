@@ -1,0 +1,96 @@
+// Admin: changes, for a token with the admin scope (the admin.radianceph.com Laravel app, after its owner check).
+// Every call is written to the audit log with the actor from the "x-flow-actor" metadata.
+syntax = "proto3";
+
+package radiance.flow.v1;
+
+import "radiance/flow/v1/common.proto";
+import "radiance/flow/v1/work.proto";
+import "radiance/flow/v1/monitor.proto";
+
+service Admin {
+  rpc PutQueue(QueueSettings) returns (QueueSettings);
+  rpc CreateRegistration(CreateRegistrationRequest) returns (Registration);
+  rpc PutHttpsRunner(HttpsRunnerRequest) returns (RunnerSecret);
+  rpc RunnerAction(RunnerActionRequest) returns (RunnerSecret);
+  rpc Audit(AuditRequest) returns (AuditResponse);
+  rpc CloseAlert(AlertRef) returns (Empty);
+}
+
+message QueueSettings {
+  string name = 1;
+  bool paused = 2;
+  int32 concurrency = 3;     // 0 = no cap
+  int32 rate_per_min = 4;    // 0 = no limit
+  int32 wait_alert_s = 5;    // 0 = no alert
+}
+
+message CreateRegistrationRequest {
+  RunnerKind kind = 1;
+  string name = 2;
+  repeated string labels = 3;
+  repeated string queues = 4;
+  repeated string job_names = 5;
+  int32 capacity = 6;
+  int32 offline_alert_s = 7;
+}
+
+message Registration {
+  string code = 1;          // one time, 1 h; Flow keeps its SHA-256
+  int64 expires_at = 2;
+  string command = 3;       // sudo radiance-flow worker setup --url … --name …  (the code is read from stdin)
+  string name = 4;
+}
+
+message HttpsRunnerRequest {
+  string name = 1;
+  string url = 2;           // https://posv3.radianceph.com (Flow calls <url>/_flow/run)
+  repeated string labels = 3;
+  repeated string queues = 4;
+  repeated string job_names = 5;
+  int32 capacity = 6;       // default 3
+  int32 offline_alert_s = 7;
+}
+
+enum RunnerActionKind {
+  RUNNER_ACTION_UNSPECIFIED = 0;
+  RUNNER_ACTION_APPROVE = 1;
+  RUNNER_ACTION_REJECT = 2;
+  RUNNER_ACTION_PAUSE = 3;
+  RUNNER_ACTION_DRAIN = 4;
+  RUNNER_ACTION_RESUME = 5;
+  RUNNER_ACTION_ROTATE_TOKEN = 6;
+  RUNNER_ACTION_REMOVE = 7;
+}
+
+message RunnerActionRequest {
+  string id = 1;
+  RunnerActionKind action = 2;
+}
+
+message RunnerSecret {
+  Runner runner = 1;
+  string secret = 2;        // a rotated token or an HTTPS runner's signing secret: shown once
+}
+
+message AuditEntry {
+  int64 at = 1;
+  string actor = 2;
+  string app = 3;
+  string action = 4;
+  string target = 5;
+  string detail = 6;
+}
+
+message AuditRequest {
+  Page page = 1;
+}
+
+message AuditResponse {
+  repeated AuditEntry entries = 1;
+  PageInfo page = 2;
+}
+
+message AlertRef {
+  string id = 1;
+}

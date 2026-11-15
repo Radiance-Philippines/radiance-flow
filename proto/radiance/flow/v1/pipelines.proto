@@ -1,0 +1,169 @@
+// Pipelines: Jenkins-style runs whose steps pass outputs to the next ones (owner: "parang jenkins pero pede mag output
+// parameters pra sa next jobs"). A pipeline is YAML, kept either in Flow (edited in the admin) or as .flow/*.yml in an
+// app's repo (a push runs it; an online edit commits back to the repo; owner dialogs 2026-11-16).
+syntax = "proto3";
+
+package radiance.flow.v1;
+
+import "radiance/flow/v1/common.proto";
+
+service Pipelines {
+  rpc Put(PutPipelineRequest) returns (Pipeline);         // checks the YAML first
+  rpc Validate(ValidateRequest) returns (ValidateResponse);
+  rpc Get(PipelineRef) returns (Pipeline);
+  rpc List(ListPipelinesRequest) returns (ListPipelinesResponse);
+  rpc Delete(PipelineRef) returns (Empty);
+  rpc Run(RunPipelineRequest) returns (PipelineRun);
+  rpc GetRun(RunRef) returns (PipelineRun);
+  rpc ListRuns(ListRunsRequest) returns (ListRunsResponse);
+  rpc Approve(ApproveRequest) returns (PipelineRun);      // owner only; tied to the run and its parameters' hash
+  rpc RerunFailed(RunRef) returns (PipelineRun);          // keeps the outputs of the steps that passed
+  rpc Cancel(RunRef) returns (PipelineRun);
+}
+
+enum PipelineSource {
+  PIPELINE_SOURCE_UNSPECIFIED = 0;
+  PIPELINE_SOURCE_FLOW = 1;   // saved in Flow, edited in the admin
+  PIPELINE_SOURCE_REPO = 2;   // .flow/<name>.yml in a repo, at a commit
+}
+
+message Pipeline {
+  string name = 1;
+  string yaml = 2;
+  PipelineSource source = 3;
+  string repo = 4;       // owner/name, for PIPELINE_SOURCE_REPO
+  string path = 5;       // .flow/<file>.yml
+  string sha = 6;        // the commit it was loaded at
+  string ref = 7;        // the branch, e.g. refs/heads/main
+  int64 updated_at = 8;
+  string updated_by = 9;
+  string description = 10;
+  repeated ParamSpec params = 11;
+  repeated string steps = 12;
+}
+
+message ParamSpec {
+  string name = 1;
+  string type = 2;       // string | int | bool | choice
+  string default = 3;
+  repeated string choices = 4;
+  bool required = 5;
+  string pattern = 6;    // a regex a string value must match
+  string description = 7;
+}
+
+message PutPipelineRequest {
+  string yaml = 1;
+  PipelineSource source = 2;
+  string repo = 3;
+  string path = 4;
+  string sha = 5;
+  string ref = 6;
+  bool commit = 7;       // a repo pipeline edited online: Flow commits the YAML back to the repo first
+  string message = 8;    // the commit message
+}
+
+message ValidateRequest {
+  string yaml = 1;
+}
+
+message ValidateResponse {
+  bool ok = 1;
+  repeated string errors = 2;   // "line 12: step deploy needs unknown step bild"
+  Pipeline parsed = 3;
+}
+
+message PipelineRef {
+  string name = 1;
+}
+
+message ListPipelinesRequest {
+  Page page = 1;
+  string search = 2;
+}
+
+message ListPipelinesResponse {
+  repeated Pipeline pipelines = 1;
+  PageInfo page = 2;
+}
+
+enum RunState {
+  RUN_STATE_UNSPECIFIED = 0;
+  RUN_STATE_QUEUED = 1;
+  RUN_STATE_RUNNING = 2;
+  RUN_STATE_WAITING_APPROVAL = 3;
+  RUN_STATE_SUCCEEDED = 4;
+  RUN_STATE_FAILED = 5;
+  RUN_STATE_CANCELLED = 6;
+}
+
+enum StepState {
+  STEP_STATE_UNSPECIFIED = 0;
+  STEP_STATE_WAITING = 1;          // its needs are not done
+  STEP_STATE_RUNNING = 2;          // its job is pending or running
+  STEP_STATE_WAITING_APPROVAL = 3;
+  STEP_STATE_SUCCEEDED = 4;
+  STEP_STATE_FAILED = 5;
+  STEP_STATE_SKIPPED = 6;          // its `when` did not hold
+  STEP_STATE_CANCELLED = 7;
+}
+
+message StepRun {
+  string key = 1;                  // step id, or id[matrix values] for a matrix step
+  string step = 2;
+  map<string, string> matrix = 3;
+  StepState state = 4;
+  string job_id = 5;
+  map<string, string> outputs = 6;
+  int64 started_at = 7;
+  int64 finished_at = 8;
+  string error = 9;
+  bool continue_on_error = 10;
+  repeated string needs = 11;
+  string approved_by = 12;
+}
+
+message PipelineRun {
+  string id = 1;
+  string pipeline = 2;
+  int64 number = 3;                // 1, 2, 3 … per pipeline
+  RunState state = 4;
+  map<string, string> params = 5;
+  string params_hash = 6;
+  string trigger = 7;              // manual | schedule:<name> | hook:<id> | event:<topic> | api | repo:<sha>
+  string trigger_body = 8;         // the inbound webhook body (JSON), at most 1 MB
+  repeated StepRun steps = 9;
+  int64 created_at = 10;
+  int64 finished_at = 11;
+  string started_by = 12;
+  string sha = 13;                 // the pipeline's commit for repo pipelines
+  map<string, string> outputs = 14;
+}
+
+message RunPipelineRequest {
+  string pipeline = 1;
+  map<string, string> params = 2;
+  string request_id = 3;
+}
+
+message RunRef {
+  string id = 1;
+}
+
+message ListRunsRequest {
+  string pipeline = 1;
+  RunState state = 2;
+  Page page = 3;
+}
+
+message ListRunsResponse {
+  repeated PipelineRun runs = 1;
+  PageInfo page = 2;
+}
+
+message ApproveRequest {
+  string run_id = 1;
+  string step = 2;          // the step key
+  string params_hash = 3;   // must equal the run's: an approval never carries over to other parameters
+  bool reject = 4;
+}

@@ -1,0 +1,89 @@
+// Schedules: cron, but every run is a Flow job or pipeline run with a record (owner: "from cron gagawen nating siyang
+// radiance job / record"). Cron expressions are read in Asia/Manila unless a schedule says otherwise.
+syntax = "proto3";
+
+package radiance.flow.v1;
+
+import "radiance/flow/v1/common.proto";
+
+service Schedules {
+  rpc Put(Schedule) returns (Schedule);
+  rpc Get(ScheduleRef) returns (Schedule);
+  rpc List(ListSchedulesRequest) returns (ListSchedulesResponse);
+  rpc Delete(ScheduleRef) returns (Empty);
+  rpc SetEnabled(SetEnabledRequest) returns (Schedule);
+  rpc RunNow(ScheduleRef) returns (ScheduleFire);
+  rpc History(HistoryRequest) returns (HistoryResponse);
+}
+
+enum Overlap {
+  OVERLAP_UNSPECIFIED = 0;   // = skip
+  OVERLAP_SKIP = 1;          // a run still pending or running (a lost lease counts) → this one is skipped
+  OVERLAP_QUEUE = 2;         // one run may wait behind the running one
+  OVERLAP_ALLOW = 3;
+}
+
+enum CatchUp {
+  CATCH_UP_UNSPECIFIED = 0;  // = none
+  CATCH_UP_NONE = 1;
+  CATCH_UP_ONCE = 2;         // a missed run fires once, only within catch_up_window_s of its time
+}
+
+message Schedule {
+  string name = 1;
+  string cron = 2;                 // 5 or 6 fields; "@hourly" etc.
+  string timezone = 3;             // default Asia/Manila
+  oneof target {
+    JobSpec job = 4;
+    string pipeline = 5;
+  }
+  map<string, string> params = 6;  // pipeline parameters
+  Overlap overlap = 7;
+  CatchUp catch_up = 8;
+  int32 catch_up_window_s = 9;
+  int32 jitter_s = 10;
+  bool enabled = 11;
+  string description = 12;
+  int64 next_at = 13;              // read only
+  int64 last_at = 14;
+  string last_status = 15;         // dispatched | skipped | completed | failed …
+  string last_ref = 16;            // the job id or run id of the last fire
+  string human = 17;               // "Every day at 2:00 AM"
+}
+
+message ScheduleRef {
+  string name = 1;
+}
+
+message ListSchedulesRequest {
+  Page page = 1;
+}
+
+message ListSchedulesResponse {
+  repeated Schedule schedules = 1;
+  PageInfo page = 2;
+}
+
+message SetEnabledRequest {
+  string name = 1;
+  bool enabled = 2;
+}
+
+message ScheduleFire {
+  string schedule = 1;
+  int64 due_at = 2;
+  int64 fired_at = 3;
+  string outcome = 4;     // dispatched | skipped-overlap | caught-up | missed | manual
+  string ref = 5;         // job id or pipeline run id
+  string state = 6;       // the job's or run's state now
+}
+
+message HistoryRequest {
+  string name = 1;
+  Page page = 2;
+}
+
+message HistoryResponse {
+  repeated ScheduleFire fires = 1;
+  PageInfo page = 2;
+}
