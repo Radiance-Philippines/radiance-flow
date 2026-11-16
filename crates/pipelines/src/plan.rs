@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::def::{MAX_MATRIX, MatrixSource, PipelineDef, StepDef, When};
 use crate::template::{Acc, Ctx};
@@ -333,18 +333,43 @@ fn build_job(
     let ctx = Ctx { def, state: st, secrets, matrix: &r.matrix, matrix_tainted: &mt };
     let mut acc = Acc::default();
     let mut params = BTreeMap::new();
-    for (k, t) in &sd.with {
-        params.insert(k.clone(), ctx.render(t, &mut acc).map_err(|e| format!("with.{k}: {e}"))?);
-    }
-    let payload = sd
-        .payload
-        .as_ref()
-        .map(|p| ctx.render_value(p, &mut acc))
-        .transpose()
-        .map_err(|e| format!("payload: {e}"))?;
+    let mut name = sd.job.clone();
+    let payload = if let Some(script) = &sd.run {
+        name = "flow.run".to_owned();
+        let env = render_map(&ctx, &mut acc, "env", &sd.env)?;
+        Some(json!({
+            "kind": "run",
+            "shell": sd.shell.as_deref().unwrap_or("bash"),
+            "script": script,
+            "network": sd.network.unwrap_or(false),
+            "env": env,
+            "run_id": st.run_id,
+        }))
+    } else if let Some(step) = &sd.uses {
+        name = "flow.uses".to_owned();
+        let with = render_map(&ctx, &mut acc, "with", &sd.with)?;
+        let env = render_map(&ctx, &mut acc, "env", &sd.env)?;
+        Some(json!({
+            "kind": "uses",
+            "step": step,
+            "with": with,
+            "network": sd.network.unwrap_or(false),
+            "env": env,
+            "run_id": st.run_id,
+        }))
+    } else {
+        for (k, t) in &sd.with {
+            params.insert(k.clone(), ctx.render(t, &mut acc).map_err(|e| format!("with.{k}: {e}"))?);
+        }
+        sd.payload
+            .as_ref()
+            .map(|p| ctx.render_value(p, &mut acc))
+            .transpose()
+            .map_err(|e| format!("payload: {e}"))?
+    };
     let unique_key = sd.unique.as_ref().map(|u| ctx.render(u, &mut acc)).transpose().map_err(|e| format!("unique: {e}"))?;
     Ok(RenderedJob {
-        name: sd.job.clone(),
+        name,
         queue: sd.queue.clone().unwrap_or_else(|| "default".to_owned()),
         runs_on: sd.runs_on.clone(),
         params,
@@ -357,6 +382,20 @@ fn build_job(
         tainted: acc.tainted,
         secrets_used: acc.secrets.into_iter().collect(),
     })
+}
+
+/// Render a `with` / `env` map to a JSON object (keys in YAML order).
+fn render_map(
+    ctx: &Ctx<'_>,
+    acc: &mut Acc,
+    field: &str,
+    map: &indexmap::IndexMap<String, String>,
+) -> Result<serde_json::Map<String, Value>, String> {
+    let mut out = serde_json::Map::new();
+    for (k, t) in map {
+        out.insert(k.clone(), Value::String(ctx.render(t, acc).map_err(|e| format!("{field}.{k}: {e}"))?));
+    }
+    Ok(out)
 }
 
 /// Matrix keys whose template reads a trigger or an untrusted output.
@@ -993,5 +1032,68 @@ mod tests {
         r.steps[0].outputs.insert("list".into(), r#"["q"]"#.into());
         let acts = plan(&d, &r, &no_secrets());
         assert_eq!(kinds(&acts)[..3], ["expand m x1", "skip m uf=false", "dispatch m[a=q]"]);
+    }
+
+    #[test]
+    fn run_step_renders_flow_run() {
+        let d = def_of(
+            "name: p\nparams:\n  site: { default: x }\nsteps:\n  b:\n    run: |\n      npm ci\n    shell: deno\n    runs_on: [ribs02]\n    network: true\n    timeout: 90\n    env: { SITE: '${{ params.site }}', TOK: '${{ secrets.tok }}' }\n",
+        );
+        let mut s = st(vec![]);
+        s.run_id = "01RUN".into();
+        s.params.insert("site".into(), "radianceph".into());
+        let secrets: BTreeMap<String, String> = [("tok".to_owned(), "S3".to_owned())].into();
+        let acts = plan(&d, &s, &secrets);
+        let Action::Dispatch { job, .. } = &acts[1] else { panic!("{acts:?}") };
+        assert_eq!(job.name, "flow.run");
+        assert!(job.params.is_empty());
+        assert_eq!(job.runs_on, ["ribs02"]);
+        assert_eq!(job.timeout_s, Some(90));
+        assert_eq!(
+            job.payload,
+            Some(json!({
+                "kind": "run", "shell": "deno", "script": "npm ci\n", "network": true,
+                "env": {"SITE": "radianceph", "TOK": "S3"}, "run_id": "01RUN"
+            }))
+        );
+        assert_eq!(job.secrets_used, ["S3"]);
+        assert!(!job.tainted);
+    }
+
+    #[test]
+    fn run_step_defaults_to_bash_without_network() {
+        let d = def_of("name: p\nsteps:\n  b: { run: echo hi }\n");
+        let mut s = st(vec![]);
+        s.run_id = "R".into();
+        let acts = plan(&d, &s, &no_secrets());
+        let Action::Dispatch { job, .. } = &acts[1] else { panic!("{acts:?}") };
+        assert_eq!(
+            job.payload,
+            Some(json!({"kind": "run", "shell": "bash", "script": "echo hi", "network": false, "env": {}, "run_id": "R"}))
+        );
+    }
+
+    #[test]
+    fn uses_step_renders_flow_uses() {
+        let d = def_of(
+            "name: p\nsteps:\n  c:\n    uses: checkout\n    queue: ribs\n    runs_on: [ribs02]\n    network: true\n    with: { repo: '${{ source.repo }}', sha: '${{ source.sha }}' }\n    env: { GITHUB_TOKEN: '${{ secrets.github }}' }\n",
+        );
+        let mut s = st(vec![]);
+        s.run_id = "01RUN".into();
+        s.source = Source { repo: "o/r".into(), git_ref: "refs/heads/main".into(), sha: "a".repeat(40) };
+        let secrets: BTreeMap<String, String> = [("github".to_owned(), "ghp_x".to_owned())].into();
+        let acts = plan(&d, &s, &secrets);
+        let Action::Dispatch { job, .. } = &acts[1] else { panic!("{acts:?}") };
+        assert_eq!(job.name, "flow.uses");
+        assert_eq!(job.queue, "ribs");
+        assert!(job.params.is_empty());
+        assert_eq!(
+            job.payload,
+            Some(json!({
+                "kind": "uses", "step": "checkout", "with": {"repo": "o/r", "sha": "a".repeat(40)},
+                "network": true, "env": {"GITHUB_TOKEN": "ghp_x"}, "run_id": "01RUN"
+            }))
+        );
+        assert_eq!(job.secrets_used, ["ghp_x"]);
     }
 }

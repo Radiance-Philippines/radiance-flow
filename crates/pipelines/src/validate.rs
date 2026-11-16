@@ -16,6 +16,8 @@ pub struct ValidateOptions {
     pub machine_labels: Vec<String>,
 }
 
+/// The longest `run` script, in bytes.
+const MAX_SCRIPT: usize = 1 << 20;
 const MAX_PATH_GLOBS: usize = 50;
 const MAX_PATH_GLOB_LEN: usize = 200;
 
@@ -232,11 +234,7 @@ fn find_cycles(def: &PipelineDef) -> Vec<Vec<String>> {
 
 fn validate_step(v: &mut V<'_>, id: &str, sd: &StepDef, opts: &ValidateOptions, anc: Option<&HashSet<&str>>) {
     let line = v.def.step_line(id);
-    if sd.job.is_empty() {
-        v.err(line, format!("step `{id}` needs a `job`"));
-    } else if !bare_word(&sd.job) {
-        v.err(line, format!("step `{id}`: bad job name `{}`", sd.job));
-    }
+    validate_kind(v, id, sd, line);
     if let Some(q) = &sd.queue
         && !bare_word(q)
     {
@@ -313,6 +311,9 @@ fn validate_step(v: &mut V<'_>, id: &str, sd: &StepDef, opts: &ValidateOptions, 
     for (k, t) in &sd.with {
         texts.push((format!("with.{k}"), t, false));
     }
+    for (k, t) in &sd.env {
+        texts.push((format!("env.{k}"), t, false));
+    }
     if let Some(u) = &sd.unique {
         texts.push(("unique".into(), u, false));
     }
@@ -368,6 +369,90 @@ fn validate_step(v: &mut V<'_>, id: &str, sd: &StepDef, opts: &ValidateOptions, 
                     );
                 }
                 _ => {}
+            }
+        }
+    }
+}
+
+fn valid_env_key(s: &str) -> bool {
+    let mut chars = s.chars();
+    s.len() <= 64
+        && chars.next().is_some_and(|c| c.is_ascii_uppercase() || c == '_')
+        && chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+}
+
+fn valid_uses_name(s: &str) -> bool {
+    let mut chars = s.chars();
+    s.len() <= 41 && chars.next().is_some_and(|c| c.is_ascii_lowercase()) && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+/// A step is exactly one of `job`, `run` or `uses`, and the fields that go with each.
+fn validate_kind(v: &mut V<'_>, id: &str, sd: &StepDef, line: Option<u32>) {
+    let kinds = usize::from(!sd.job.is_empty()) + usize::from(sd.run.is_some()) + usize::from(sd.uses.is_some());
+    if kinds == 0 {
+        v.err(line, format!("step `{id}` needs a `job`, `run` or `uses`"));
+    } else if kinds > 1 {
+        v.err(line, format!("step `{id}` must have exactly one of `job`, `run` and `uses`"));
+    }
+    if !sd.job.is_empty() && !bare_word(&sd.job) {
+        v.err(line, format!("step `{id}`: bad job name `{}`", sd.job));
+    }
+    let scripted = sd.run.is_some() || sd.uses.is_some();
+    if let Some(run) = &sd.run {
+        if run.trim().is_empty() {
+            v.err(line, format!("step `{id}`: `run` is empty"));
+        }
+        if contains_template(run) {
+            v.err(
+                line,
+                format!("step `{id}`: `run` is literal text and can't contain `${{{{`; pass values through `env`"),
+            );
+        }
+        if run.len() > MAX_SCRIPT {
+            v.err(line, format!("step `{id}`: `run` is longer than {MAX_SCRIPT} bytes"));
+        }
+    }
+    if let Some(u) = &sd.uses
+        && !valid_uses_name(u)
+    {
+        v.err(line, format!("step `{id}`: `uses` name `{u}` must match ^[a-z][a-z0-9-]{{0,40}}$"));
+    }
+    if let Some(sh) = &sd.shell {
+        if sd.run.is_none() {
+            v.err(line, format!("step `{id}`: `shell` only goes with `run`"));
+        } else if !matches!(sh.as_str(), "bash" | "deno" | "lua") {
+            v.err(line, format!("step `{id}`: shell `{sh}` must be bash, deno or lua"));
+        }
+    }
+    if !scripted {
+        if sd.network.is_some() {
+            v.err(line, format!("step `{id}`: `network` only goes with `run` or `uses`"));
+        }
+        if !sd.env.is_empty() {
+            v.err(line, format!("step `{id}`: `env` only goes with `run` or `uses`"));
+        }
+    }
+    if sd.run.is_some() && !sd.with.is_empty() {
+        v.err(line, format!("step `{id}`: `with` doesn't go with `run`; pass values through `env`"));
+    }
+    if scripted && sd.payload.is_some() {
+        v.err(line, format!("step `{id}`: `payload` only goes with `job`"));
+    }
+    for (k, t) in &sd.env {
+        if !valid_env_key(k) {
+            v.err(line, format!("step `{id}`: `env` key `{k}` must match ^[A-Z_][A-Z0-9_]{{0,63}}$"));
+        } else if k.starts_with("FLOW_") {
+            v.err(line, format!("step `{id}`: `env` key `{k}` can't start with FLOW_"));
+        }
+        if t.contains('\0') {
+            v.err(line, format!("step `{id}`: `env.{k}` contains a NUL byte"));
+        }
+    }
+    if sd.uses.is_some() {
+        let mut upper = HashSet::new();
+        for k in sd.with.keys() {
+            if !upper.insert(k.to_ascii_uppercase()) {
+                v.err(line, format!("step `{id}`: `with` key `{k}` collides with another key (they become FLOW_WITH_<KEY>)"));
             }
         }
     }
@@ -619,5 +704,73 @@ mod tests {
         assert!(has(&errs("name: ok\nsteps:\n  a: { job: 'has space' }\n"), "bad job name"));
         assert!(has(&errs("name: ok\nsteps:\n  a: { job: j, queue: 'a b' }\n"), "bad queue"));
         assert!(has(&errs("name: ok\nsteps:\n  a: { job: j, runs_on: [''] }\n"), "runs_on"));
+    }
+
+    fn step(body: &str) -> Vec<Error> {
+        let indented: String = body.lines().map(|l| ["    ", l, "\n"].concat()).collect();
+        errs(&format!("name: ok\nparams:\n  p: {{ default: x }}\nsteps:\n  a:\n{indented}"))
+    }
+
+    #[test]
+    fn exactly_one_of_job_run_uses() {
+        assert!(has(&step("queue: q"), "needs a `job`, `run` or `uses`"));
+        assert!(has(&step("job: j\nrun: echo"), "exactly one"));
+        assert!(has(&step("run: echo\nuses: tar"), "exactly one"));
+        assert!(has(&step("job: j\nuses: tar"), "exactly one"));
+        assert!(step("run: echo hi").is_empty());
+        assert!(step("uses: tar").is_empty());
+        assert!(has(&step("run: ''"), "`run` is empty"));
+    }
+
+    #[test]
+    fn run_is_literal() {
+        assert!(has(&step("run: echo ${{ params.p }}"), "can't contain"));
+        assert!(has(&step("run: |\n  echo\n  echo ${{ secrets.t }}"), "can't contain"));
+        assert!(step("run: echo \"$SITE\"\nenv: { SITE: '${{ params.p }}' }").is_empty());
+    }
+
+    #[test]
+    fn shell_env_network_uses_names() {
+        for sh in ["bash", "deno", "lua"] {
+            assert!(step(&format!("run: x\nshell: {sh}")).is_empty());
+        }
+        assert!(has(&step("run: x\nshell: python"), "must be bash, deno or lua"));
+        assert!(has(&step("uses: tar\nshell: bash"), "only goes with `run`"));
+        assert!(has(&step("job: j\nshell: bash"), "only goes with `run`"));
+        assert!(has(&step("job: j\nnetwork: true"), "`network` only goes with"));
+        assert!(has(&step("job: j\nenv: { A: b }"), "`env` only goes with"));
+        assert!(step("run: x\nnetwork: true\nenv: { A_1: b, _X: c }").is_empty());
+        for bad in ["Tar", "1tar", "ta_r", &format!("a{}", "b".repeat(41))] {
+            assert!(has(&step(&format!("uses: '{bad}'")), "`uses` name"), "{bad}");
+        }
+        assert!(step(&format!("uses: a{}", "b".repeat(40))).is_empty());
+    }
+
+    #[test]
+    fn env_keys() {
+        for bad in ["a", "A-B", "1A", "FLOW_X", &"A".repeat(65)] {
+            assert!(!step(&format!("run: x\nenv: {{ '{bad}': v }}")).is_empty(), "{bad}");
+        }
+        assert!(has(&step("run: x\nenv: { FLOW_X: v }"), "FLOW_"));
+        assert!(step(&format!("run: x\nenv: {{ {}: v }}", "A".repeat(64))).is_empty());
+        assert!(has(&step("run: x\nenv: { A: '${{ params.nope }}' }"), "unknown param"));
+    }
+
+    #[test]
+    fn run_and_uses_other_fields() {
+        assert!(has(&step("run: x\nwith: { a: b }"), "`with` doesn't go with `run`"));
+        assert!(has(&step("uses: tar\npayload: { a: b }"), "`payload` only goes with `job`"));
+        assert!(step("uses: tar\nwith: { dir: out }").is_empty());
+        assert!(has(&step("uses: tar\nwith: { dir: a, DIR: b }"), "collides"));
+    }
+
+    #[test]
+    fn machine_rule_covers_env_and_uses_with() {
+        let y = |field: &str| step(&format!("runs_on: [ribs02]\nrun: x\n{field}"));
+        assert!(has(&y("env: { A: '${{ trigger.sha }}' }"), "not allowed in a step that runs on a machine"));
+        assert!(y("env: { A: '${{ source.sha }}' }").is_empty());
+        let u = step("runs_on: [ribs02]\nuses: checkout\nwith: { sha: '${{ trigger.sha }}' }");
+        assert!(has(&u, "not allowed in a step that runs on a machine"));
+        assert!(step("runs_on: [pos]\nrun: x\nenv: { A: '${{ trigger.sha }}' }").is_empty());
     }
 }

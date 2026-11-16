@@ -188,8 +188,24 @@ impl<'de> Deserialize<'de> for MatrixSource {
 pub struct StepDef {
     #[serde(default)]
     pub needs: Vec<String>,
+    /// The job name. A step is exactly one of `job`, `run` or `uses`.
     #[serde(default)]
     pub job: String,
+    /// A script, literal text (a `${{` in it is a validation error). Rendered to a `flow.run` job.
+    #[serde(default)]
+    pub run: Option<String>,
+    /// A compiled common step (`radiance-flow step <name>`). Rendered to a `flow.uses` job.
+    #[serde(default)]
+    pub uses: Option<String>,
+    /// `bash` (default), `deno` or `lua`; only with `run`.
+    #[serde(default)]
+    pub shell: Option<String>,
+    /// Does the sandbox get a network? Default no. Only with `run` or `uses`.
+    #[serde(default)]
+    pub network: Option<bool>,
+    /// The environment of a `run` / `uses` step (templated like `with`).
+    #[serde(default, deserialize_with = "text_map")]
+    pub env: IndexMap<String, String>,
     #[serde(default)]
     pub queue: Option<String>,
     #[serde(default)]

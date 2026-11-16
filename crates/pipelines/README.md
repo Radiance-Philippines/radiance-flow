@@ -59,6 +59,13 @@ outputs:
   sha: ${{ steps.list.outputs.sha }}
 ```
 
+### Script steps (`run` / `uses`, docs/STEPS.md)
+
+A step is exactly one of `job`, `run` or `uses`. `run` is literal text (no `${{`), `shell` is `bash` (default), `deno`
+or `lua`, and values reach it only through `env` (keys `^[A-Z_][A-Z0-9_]{0,63}$`, not `FLOW_*`). `uses` names a compiled
+step (`^[a-z][a-z0-9-]{0,40}$`) and takes `with`. `network: true` opens the sandbox's network (default off). They render
+to the jobs `flow.run` / `flow.uses` with the payload described in STEPS.md §1, which the worker's `[scripts]` runs.
+
 Notes on reading the YAML:
 
 - Unknown fields are errors (a typo is not silently ignored).
