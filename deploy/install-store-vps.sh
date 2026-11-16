@@ -61,7 +61,9 @@ fi
 if [ ! -f apps.toml ]; then
   admin=$(/opt/radiance-flow/radiance-flow token new --app admin --name admin-laravel --scopes admin)
   echo "$admin" | sed -n "/^\[\[token\]\]/,\$p" > apps.toml
-  echo "ADMIN TOKEN (for the admin'"'"'s FLOW_TOKEN; shown once):"; echo "$admin" | sed -n 2p
+  # the token itself stays on this machine (root only) until the admin'"'"'s FLOW_TOKEN is set, by a later dialog
+  ( umask 077; echo "$admin" | sed -n 2p | tr -d " " > /root/radiance-flow-admin.token )
+  echo "admin token kept in /root/radiance-flow-admin.token (600, root)"
 fi
 chown rflow:rflow flow.toml apps.toml && chmod 600 flow.toml apps.toml live-secret'
 
