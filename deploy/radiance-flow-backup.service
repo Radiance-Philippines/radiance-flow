@@ -1,0 +1,15 @@
+# Flow's own database copy (VACUUM INTO), kept 7 deep in /var/lib/radiance-flow/backup; ribs-backup pulls it.
+[Unit]
+Description=Radiance Flow database backup
+
+[Service]
+Type=oneshot
+User=rflow
+Group=rflow
+Nice=19
+IOSchedulingClass=idle
+ExecStart=/opt/radiance-flow/radiance-flow backup --config /etc/radiance-flow/flow.toml --to /var/lib/radiance-flow/backup --keep 7
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/radiance-flow

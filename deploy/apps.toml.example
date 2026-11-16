@@ -1,0 +1,26 @@
+# /etc/radiance-flow/apps.toml (mode 600). Tokens: `radiance-flow token new --app posv3 --scopes ...` prints the
+# token once and the lines below; Flow keeps only the SHA-256.
+# Scopes: dispatch:<queue glob>, publish:<topic glob>, subscribe:<topic glob>, pipelines:<name glob>, monitor, admin
+
+[[token]]
+app = "posv3"
+name = "posv3-jobs"
+sha256 = "<64 hex>"
+scopes = ["dispatch:posv3*", "publish:pos.*", "pipelines:posv3-*"]
+
+[[token]]
+app = "admin"
+name = "admin-laravel"
+sha256 = "<64 hex>"
+scopes = ["admin"]          # Laravel sends x-flow-actor after its own owner check
+
+# browser tickets (signed by the app that serves the page)
+[[ticket]]
+app = "posv3"
+kind = "pos"                # Live_hub ticket {s, p, e} → pos.live, key = shop, audience = person
+secret_file = "/etc/radiance-flow/live-secret"
+
+[[ticket]]
+app = "admin"
+kind = "flow"               # {t: ["flow.*"], e, sub} → the admin's live view (watch only)
+secret_file = "/etc/radiance-flow/admin-ticket"

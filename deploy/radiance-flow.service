@@ -1,0 +1,49 @@
+# Radiance Flow on store-vps (owner, 2026-11-16: "install on store vps"). Radiance Store (store-loco, PostgreSQL) owns
+# this machine, so Flow gets the same caps as the Node live hub it replaces: half of one CPU core, 160 MB before it is
+# slowed and 256 MB at most, 64 tasks, the lowest CPU and disk priority, its own user with no shell, read-only
+# everywhere but its database directory and its socket.
+# Listeners (flow.toml): the unix socket /run/radiance-flow/grpc.sock (store-loco), the tailnet 100.115.18.3:50052
+# (machine runners, admin), and, after the hub swap by the owner's dialog, :8443 with TLS (screens, Hostinger, hooks).
+# Rollback of the hub swap: [public] enabled = false, restart this, `systemctl start live-hub`.
+[Unit]
+Description=Radiance Flow (jobs, pipelines, schedules, events, live lines; capped below Radiance Store)
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+User=rflow
+Group=rflow
+ExecStart=/opt/radiance-flow/radiance-flow serve --config /etc/radiance-flow/flow.toml
+Restart=always
+RestartSec=3
+TimeoutStopSec=30
+Environment=RUST_LOG=info
+RuntimeDirectory=radiance-flow
+RuntimeDirectoryMode=0750
+StateDirectory=radiance-flow
+StateDirectoryMode=0700
+# the caps (as live-hub.service, a little more memory for SQLite's page cache)
+CPUQuota=50%
+MemoryHigh=160M
+MemoryMax=256M
+TasksMax=64
+Nice=19
+CPUSchedulingPolicy=batch
+IOSchedulingClass=idle
+LimitNOFILE=16384
+# the hardening (as live-hub.service)
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+ReadOnlyPaths=/etc/radiance-flow /opt/radiance-flow
+ReadWritePaths=/var/lib/radiance-flow
+
+[Install]
+WantedBy=multi-user.target

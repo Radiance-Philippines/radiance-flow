@@ -1,0 +1,129 @@
+# Radiance Flow: how apps talk to it
+
+The contract is `proto/radiance/flow/v1/*.proto`. It is the same contract over three transports:
+
+| Who | Transport | Where |
+|---|---|---|
+| store-loco, machine runners, Rust apps | gRPC: binary protobuf over HTTP/2 (`crates/client`) | unix socket `/run/radiance-flow/grpc.sock`, or tailnet `100.115.18.3:50052` |
+| PHP on Hostinger (POS v3, the admin) | Connect unary: `POST /radiance.flow.v1.<Service>/<Method>`, proto3 JSON (no protobuf library, no Composer) | `https://live.radianceph.com:8443` after the hub swap |
+| Browsers (POS v3 screens, the admin's Flow page) | WebSocket `/ws`, binary protobuf `ClientFrame` / `ServerFrame` (`live.proto`) | same host |
+
+## 1. Connect JSON from PHP
+
+```
+POST /radiance.flow.v1.Jobs/Dispatch
+Authorization: Bearer <app token>
+Content-Type: application/json
+
+{"spec": {"name": "posv3.shops", "queue": "posv3", "payload": "<base64 of the JSON payload>", "tags": ["shop:demo"]},
+ "requestId": "shops-2026-11-16T02:00"}
+```
+
+- **Field names:** proto3 JSON uses lowerCamelCase (`requestId`, `maxAttempts`, `timeoutS`). snake_case is accepted too.
+- **Value encodings:**
+  - `bytes` fields (`payload`, `data`, `checkpoint`) are base64.
+  - int64 fields come back as strings (`"createdAt": "1763240400000"`) and are accepted as numbers or strings.
+  - Enums are names (`"state": "JOB_STATE_COMPLETED"`) or numbers.
+- **Answer:** HTTP 200 with the response message.
+- **Errors:** HTTP 4xx/5xx with `{"code": "...", "message": "..."}`. The codes are:
+  - `unauthenticated` (401)
+  - `permission_denied` (403)
+  - `invalid_argument` / `failed_precondition` (400)
+  - `not_found` (404)
+  - `already_exists` (409)
+  - `resource_exhausted` (429)
+  - `unavailable` (503)
+  - `internal` (500)
+- **Safe repeats:** `requestId` makes Dispatch safe to repeat for 24 h. A repeat answers `"deduplicated": true` with the first job.
+
+**Live lines from `tools/live-forward.php`.** The key is the shop and the audience is the person. The offset is the shop's own rising `rpos_events.event_id`; an offset at or below the shop's last is dropped, as the Node hub did:
+
+```
+POST /radiance.flow.v1.Events/PublishBatch
+{"events": [{"topic": "pos.live", "key": "demo", "offset": "1234", "type": "notice", "audience": "17",
+             "payload": "<base64 of the JSON>"}]}
+→ {"taken": 1, "offsets": ["1234"]}
+```
+
+## 2. Flow → Hostinger: `POST <site>/_flow/run` (owner's ruling: "the store VPS calls a signed HTTPS URL")
+
+Flow calls the site for every job sent to an HTTPS runner (the admin's Runners → HTTPS runner: URL + signing secret).
+
+**The request:**
+
+```
+POST /_flow/run
+Content-Type: application/json
+Accept: application/x-ndjson
+X-Flow-Time: 1763240400                       unix seconds
+X-Flow-Signature: sha256=<hex HMAC-SHA256(secret, "POST\n/_flow/run\n<X-Flow-Time>\n<hex SHA-256 of the raw body>")>
+X-Flow-Job: <job id>   X-Flow-Lease: <lease>   X-Flow-Attempt: <n>
+
+{"job": {"id": "...", "spec": {"name": "posv3.snapshot", "payload": "<base64>", "params": {"shop": "demo"}, ...},
+         "checkpoint": "<base64 of the last checkpoint, if any>"},
+ "fence": "42", "lease": "<32 hex>", "attempt": 2, "deadline": "1763240700000"}
+```
+
+**What PHP must do before running anything:**
+1. Accept calls only from the store-vps addresses.
+2. Check the time (±120 s).
+3. Check the signature with `hash_equals`.
+4. Use each lease only once (keep the last few hundred, e.g. in `run/flow-leases`).
+5. Run **only** the handler names on its own allow-list. An unknown name → HTTP 404, and Flow fails the job with no retry.
+6. Take the per-job lock (per shop where it applies). A held lock → HTTP 409, and Flow retries after the backoff.
+7. Call `ignore_user_abort(true)` so a dropped connection never kills the run.
+
+**The answer** is `200` with NDJSON, one JSON object per line, flushed as it goes. **The open request is the lease.** Lines:
+
+```
+{"type":"log","data":"snapshot shop demo"}
+{"type":"heartbeat"}                                   (optional; the open request already holds the lease)
+{"type":"checkpoint","data":"<base64, ≤ 64 KB>"}       (a retry gets it back in job.checkpoint)
+{"type":"output","outputs":{"rows":"12"}}
+{"type":"result","ok":true,"outputs":{"done":"yes"}}   (last; or "ok":false,"error":"...","no_retry":false)
+```
+
+Other statuses:
+- 400/401/403/404/422 → failed, no retry.
+- Any other non-2xx → failed, retried after the backoff.
+
+**If the connection drops before `result`:**
+- PHP keeps going and, when it finishes, reports through Connect with its app token and the lease:
+
+  ```
+  POST /radiance.flow.v1.Work/Complete
+  {"jobId": "...", "lease": "...", "ok": true, "outputs": {...}}
+  → {"accepted": true}
+  ```
+- Flow keeps the lease until the job's deadline. A late answer from an older attempt is refused (`"accepted": false, "reason": "fenced"`). PHP should then drop its result; the newer attempt owns the job.
+
+**Limits:**
+- Flow makes at most 3 calls per site at once (the runner's capacity), and runs `heavy` jobs one at a time.
+- Job timeouts stay under Hostinger's web limit (measured in Phase 2). A longer job is split into pipeline steps, for example one per shop.
+
+## 3. WebSocket `/ws` (POS v3 screens)
+
+- **Connect:** `wss://live.radianceph.com:8443/ws`. The Origin must be on `[ws] origins`.
+- **Frames:** every frame is a binary `ClientFrame` or `ServerFrame` (`live.proto`); the browser code comes from protobuf-es.
+
+The exchange:
+1. On connect, the server sends `hello{version, heartbeatMs}`.
+2. The screen sends `subscribe{id, ticket, topic: "pos.live", after: <last event id seen, or 0 for only new>}`. The ticket is the same `Live_hub` ticket posv3 already mints (`b64url({s,p,e}).b64url(HMAC)`, `LIVE_SECRET`). It gives that shop's line and only that person's events.
+3. The server sends `hello{subscribed: id, resumedFrom}`, then `event{sub, event{offset, type, payload (JSON bytes), at}}`.
+4. The screen sends `ping{at}` at least every 90 s; the server answers `pong{at}`.
+
+**When a line closes:**
+- A line that cannot keep up is closed. The screen reconnects with `after` = its last offset and gets what it missed from the last 2,000 events / 15 minutes.
+- Errors arrive as `error{sub, code, message}`: 401 (ticket; mint a new one), 403, 429 (too many lines for this person), 503 (full).
+
+## 4. Webhooks
+
+- **Inbound:** `POST /hooks/<id>` starts one job, one pipeline, or a repo's `.flow/` pipelines. The signature checks:
+  - GitHub: `X-Hub-Signature-256`, with `X-GitHub-Delivery` used once.
+  - Radiance: `X-Radiance-Signature: sha256=hex(HMAC(secret, "<X-Radiance-Timestamp>.<body>"))` within ±5 min, with `X-Radiance-Nonce` used once.
+  - Bearer.
+- **Outbound:** Flow posts `{"event","delivery","at","data"}` with `X-Radiance-Signature` / `X-Radiance-Timestamp` / `X-Radiance-Event` / `X-Radiance-Delivery`, the same scheme as Radiance Store. A failed delivery is retried as a job.
+
+## 5. Machine runners
+
+`sudo radiance-flow worker setup --url http://100.115.18.3:50052 --name ribs02` reads the one-time code (from the admin's **Register a runner**) from stdin, then waits for the owner's approval. `worker.toml` lists the only jobs this machine runs. Commands run directly, never through a shell, never as root. Parameters arrive as `FLOW_PARAM_<NAME>` / `FLOW_PARAMS` (JSON). Outputs are written as `key=value` lines to `$FLOW_OUTPUT`, and checkpoints to `$FLOW_CHECKPOINT`. The full format is in `crates/worker`.

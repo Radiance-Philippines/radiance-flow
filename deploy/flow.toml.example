@@ -1,0 +1,43 @@
+# /etc/radiance-flow/flow.toml (mode 600, owner rflow)
+db = "/var/lib/radiance-flow/flow.sqlite"
+apps = "/etc/radiance-flow/apps.toml"
+public_url = "https://live.radianceph.com:8443"     # hooks' URLs: <public_url>/hooks/<id>
+runner_url = "http://100.115.18.3:50052"            # shown in "Register a runner"
+unix_socket = "/run/radiance-flow/grpc.sock"        # store-loco
+socket_mode = 432                                   # 0o660
+tailnet = "100.115.18.3:50052"                      # runners, admin, apps on the tailnet
+github_token_file = "/etc/radiance-flow/github.token"   # repo pipelines (.flow/*.yml); fine-grained, contents r/w
+
+[public]                     # the hub swap (owner's dialog, at night); rollback = enabled = false
+enabled = false
+listen = "0.0.0.0:8443"
+cert = "/etc/radiance-flow/tls/fullchain.pem"
+key = "/etc/radiance-flow/tls/privkey.pem"
+grpc = false
+
+[compat]                     # live-hub/server.mjs routes at the root, byte for byte
+enabled = true
+secret_file = "/etc/radiance-flow/live-secret"     # = /etc/live-hub/secret (LIVE_SECRET)
+origins = ["https://posv3.radianceph.com"]
+topic = "pos.live"
+max_lines = 1500
+max_per_ip = 60
+
+[ws]
+origins = ["https://posv3.radianceph.com", "https://admin.radianceph.com"]
+
+[engine]
+# lease_ttl_ms = 30000
+# heartbeat_ms = 10000
+# default_timeout_s = 300           # set per job from the measured Hostinger limits (Phase 2)
+# default_max_attempts = 5
+# default_backoff_s = [10, 60, 300, 900]
+monitored_tags = []
+silenced_jobs = []
+
+[https_runner]
+hold_every_s = 10
+path = "/_flow/run"
+
+[secrets]                    # pipeline ${{ secrets.x }}; "file:/path" reads a file
+# deploy_key = "file:/etc/radiance-flow/secrets/deploy_key"

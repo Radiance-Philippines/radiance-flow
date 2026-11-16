@@ -1,0 +1,11 @@
+# 02:45 Manila, after store-loco-backup (02:30); stays on systemd (Flow's own backup must not depend on Flow).
+[Unit]
+Description=Radiance Flow database backup, daily
+
+[Timer]
+OnCalendar=*-*-* 02:45:00 Asia/Manila
+Persistent=true
+RandomizedDelaySec=120
+
+[Install]
+WantedBy=timers.target
