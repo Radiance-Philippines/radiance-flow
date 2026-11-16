@@ -204,3 +204,90 @@ async fn a_pipeline_run_survives_a_crash_without_doubling_its_jobs() {
     assert_eq!(jobs.len(), 1, "{jobs:?}");
     let _ = line.assignments();
 }
+
+const SRC_PIPE: &str = r#"
+name: build-it
+on: { push: { branches: [main] } }
+steps:
+  build:
+    job: ci.build
+    with:
+      repo: "${{ source.repo }}"
+      ref: "${{ source.ref }}"
+      sha: "${{ source.sha }}"
+      pushed: "${{ trigger.sha }}"
+"#;
+
+const SHA1: &str = "0123456789abcdef0123456789abcdef01234567";
+const SHA2: &str = "fedcba9876543210fedcba9876543210fedcba98";
+
+async fn build_params(e: &Arc<radiance_flow_core::Engine>, line: &mut Line) -> std::collections::HashMap<String, String> {
+    e.pump_now().await;
+    let a = line.assignments();
+    assert_eq!(a.len(), 1);
+    let params = a[0].job.as_ref().unwrap().spec.as_ref().unwrap().params.clone();
+    complete(e, &a[0], true).await;
+    e.follow_ups_now().await;
+    params
+}
+
+fn manual(name: &str) -> pb::RunPipelineRequest {
+    pb::RunPipelineRequest { pipeline: name.into(), ..Default::default() }
+}
+
+#[tokio::test]
+async fn source_renders_for_a_push_run_and_a_manual_run_of_a_repo_pipeline() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = clock();
+    let e = open(dir.path(), &c);
+    let mut line = runner(&e, "t", &["default"], 4).await;
+    let files = || vec![(".flow/build.yml".to_string(), SRC_PIPE.to_string())];
+    // a push run: source is the pushed commit
+    let out = e.sync_repo("Acme/app", "refs/heads/main", SHA1, files(), serde_json::json!({"after": "evil"})).await.unwrap();
+    assert!(out[0].1.is_ok());
+    let p = build_params(&e, &mut line).await;
+    assert_eq!(p.get("repo").map(String::as_str), Some("Acme/app"));
+    assert_eq!(p.get("ref").map(String::as_str), Some("refs/heads/main"));
+    assert_eq!(p.get("sha").map(String::as_str), Some(SHA1));
+    // a manual run: the stored definition's commit (the last synced one)
+    e.run_pipeline(manual("build-it"), "owner", "manual").await.unwrap();
+    let p = build_params(&e, &mut line).await;
+    assert_eq!(p.get("repo").map(String::as_str), Some("Acme/app"));
+    assert_eq!(p.get("ref").map(String::as_str), Some("refs/heads/main"));
+    assert_eq!(p.get("sha").map(String::as_str), Some(SHA1));
+    // a later push moves the definition on; the next manual run follows it
+    e.sync_repo("Acme/app", "refs/heads/main", SHA2, files(), serde_json::json!({})).await.unwrap();
+    assert_eq!(build_params(&e, &mut line).await.get("sha").map(String::as_str), Some(SHA2));
+    e.run_pipeline(manual("build-it"), "owner", "manual").await.unwrap();
+    assert_eq!(build_params(&e, &mut line).await.get("sha").map(String::as_str), Some(SHA2));
+}
+
+#[tokio::test]
+async fn source_is_empty_for_a_db_pipeline_and_a_malformed_one_is_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = clock();
+    let e = open(dir.path(), &c);
+    let mut line = runner(&e, "t", &["default"], 4).await;
+    e.put_pipeline(pb::PutPipelineRequest { yaml: SRC_PIPE.into(), ..Default::default() }, "owner").await.unwrap();
+    e.run_pipeline(manual("build-it"), "owner", "manual").await.unwrap();
+    let p = build_params(&e, &mut line).await;
+    for k in ["repo", "ref", "sha"] {
+        assert_eq!(p.get(k).map(String::as_str), Some(""), "{k}");
+    }
+    // a repo pipeline whose stored sha / ref are malformed renders them empty
+    let req = pb::PutPipelineRequest {
+        yaml: SRC_PIPE.replace("build-it", "build-repo"),
+        source: pb::PipelineSource::Repo as i32,
+        repo: "Acme/app".into(),
+        path: ".flow/build.yml".into(),
+        sha: "not-a-sha".into(),
+        r#ref: "refs/tags/v1".into(),
+        ..Default::default()
+    };
+    e.put_pipeline(req, "github").await.unwrap();
+    e.run_pipeline(manual("build-repo"), "owner", "manual").await.unwrap();
+    let p = build_params(&e, &mut line).await;
+    assert_eq!(p.get("repo").map(String::as_str), Some("Acme/app"));
+    assert_eq!(p.get("ref").map(String::as_str), Some(""));
+    assert_eq!(p.get("sha").map(String::as_str), Some(""));
+}

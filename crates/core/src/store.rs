@@ -16,7 +16,7 @@ use tokio::sync::oneshot;
 use crate::error::{Error, Result};
 
 const GROUP_MAX: usize = 512;
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 type Value = Box<dyn Any + Send>;
 type Op = Box<dyn FnOnce(&Connection) -> rusqlite::Result<Value> + Send>;
@@ -272,9 +272,18 @@ fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
     if v < 2 {
         tx.execute_batch(SCHEMA_V2)?;
     }
+    if v < 3 {
+        tx.execute_batch(SCHEMA_V3)?;
+    }
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()
 }
+
+/// v3: a run keeps the repo and ref its pipeline definition was loaded from (with `sha`, they are `source.*`).
+const SCHEMA_V3: &str = r"
+ALTER TABLE pipeline_runs ADD COLUMN src_repo TEXT NOT NULL DEFAULT '';
+ALTER TABLE pipeline_runs ADD COLUMN src_ref TEXT NOT NULL DEFAULT '';
+";
 
 /// v2: sign-ins to Flow's own web app (flow.radianceph.com): sessions (kept as the SHA-256 of their cookie) and the
 /// one-time nonces of the admin's sign-in links. ULID primary keys, as every record.

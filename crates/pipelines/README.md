@@ -80,6 +80,7 @@ Notes on reading the YAML:
 | `matrix.<key>` | this child's matrix value |
 | `trigger.<dotted.path>` | looked up in the trigger JSON (`trigger.body.ref`, `trigger.kind`, `trigger.sha`; numeric segments index arrays). Objects and arrays render as compact JSON. A path that is not there renders as an empty string |
 | `run.id`, `run.number`, `pipeline.name` | |
+| `source.repo`, `source.ref`, `source.sha` | the repo, ref and commit the pipeline DEFINITION was loaded from (`RunState.source`). Flow fetched the YAML from GitHub itself, so these are trusted: allowed on machines, never taint. A push run: the pushed commit. A manual or API run: the stored definition's last synced commit. A pipeline not from a repo: empty strings. Only these three keys exist. The engine drops (renders as empty, and logs) a `sha` that is not 40 lowercase hex digits, a `ref` that is not `refs/heads/<name>` (`name` 1-200 of `A-Za-z0-9._/-`) and a `repo` that is not `owner/name` (`A-Za-z0-9._-`); `Source::checked` does it |
 | `secrets.<name>` | from the caller's `secrets` map; unknown name is a render error |
 
 Rendering never panics; a bad expression is an error. In `plan`, a render error becomes `FailStep`.
@@ -93,6 +94,8 @@ Static checks (`validate`):
 - pipeline `outputs` may not use `secrets.*` or `matrix.*`;
 - **machine rule:** a step whose `runs_on` contains any of `ValidateOptions.machine_labels` may not use `trigger.*`
   anywhere (`with`, `payload`, `unique`, `matrix`). Trigger values never go into a machine command.
+  `source.*` is not covered by it: a machine step builds "the commit this pipeline was loaded from" with
+  `${{ source.sha }}`, never with `trigger.sha`.
 
 Missing step outputs: if the step Succeeded but lacks the key, it is a render error. If the step did not succeed
 (failed, skipped, cancelled) the value is an empty string, so a `when: always` cleanup step can still render.

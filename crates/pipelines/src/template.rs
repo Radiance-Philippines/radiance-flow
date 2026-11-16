@@ -13,10 +13,18 @@ pub(crate) enum Expr {
     StepOutput { step: String, key: String },
     Matrix(String),
     Trigger(Vec<String>),
+    Source(SourceKey),
     RunId,
     RunNumber,
     PipelineName,
     Secret(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SourceKey {
+    Repo,
+    Ref,
+    Sha,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,6 +90,9 @@ fn parse_expr(e: &str) -> Result<Expr, String> {
             }
             Ok(Expr::StepOutput { step: (*step).to_owned(), key })
         }
+        ["source", "repo"] => Ok(Expr::Source(SourceKey::Repo)),
+        ["source", "ref"] => Ok(Expr::Source(SourceKey::Ref)),
+        ["source", "sha"] => Ok(Expr::Source(SourceKey::Sha)),
         ["trigger", path @ ..] if !path.is_empty() && path.iter().all(|s| !s.is_empty()) => {
             Ok(Expr::Trigger(path.iter().map(|s| (*s).to_owned()).collect()))
         }
@@ -157,6 +168,15 @@ impl Ctx<'_> {
             Expr::RunId => Ok(self.state.run_id.clone()),
             Expr::RunNumber => Ok(self.state.number.to_string()),
             Expr::PipelineName => Ok(self.def.name.clone()),
+            Expr::Source(k) => {
+                // Trusted (Flow fetched the definition itself), so no taint; but never render a malformed value.
+                let (s, _) = self.state.source.checked();
+                Ok(match k {
+                    SourceKey::Repo => s.repo,
+                    SourceKey::Ref => s.git_ref,
+                    SourceKey::Sha => s.sha,
+                })
+            }
             Expr::Trigger(path) => {
                 acc.tainted = true;
                 Ok(json_text(lookup(&self.state.trigger, path)))
@@ -281,6 +301,50 @@ mod tests {
         assert!(acc.tainted);
         let (r, _) = render("${{ trigger.body.o.a.1 }}", &[]);
         assert_eq!(r.unwrap(), "2");
+    }
+
+    #[test]
+    fn source_renders_trusted_values_and_never_taints() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let d = def();
+        let mut st = state();
+        st.source = crate::plan::Source { repo: "Acme/app".into(), git_ref: "refs/heads/main".into(), sha: sha.into() };
+        let (secrets, matrix, mt) = (BTreeMap::new(), BTreeMap::new(), BTreeSet::new());
+        let ctx = Ctx { def: &d, state: &st, secrets: &secrets, matrix: &matrix, matrix_tainted: &mt };
+        let mut acc = Acc::default();
+        let r = ctx.render("${{ source.repo }}|${{ source.ref }}|${{ source.sha }}", &mut acc).unwrap();
+        assert_eq!(r, format!("Acme/app|refs/heads/main|{sha}"));
+        assert!(!acc.tainted);
+        // a DB pipeline: all empty
+        let (r, acc) = render("[${{ source.repo }}${{ source.ref }}${{ source.sha }}]", &[]);
+        assert_eq!(r.unwrap(), "[]");
+        assert!(!acc.tainted);
+    }
+
+    #[test]
+    fn source_rejects_unknown_keys_and_drops_malformed_values() {
+        for bad in ["${{ source }}", "${{ source.x }}", "${{ source.sha.y }}", "${{ source.url }}"] {
+            assert!(render(bad, &[]).0.is_err(), "{bad}");
+        }
+        let d = def();
+        let mut st = state();
+        let (secrets, matrix, mt) = (BTreeMap::new(), BTreeMap::new(), BTreeSet::new());
+        for (git_ref, sha) in [
+            ("refs/tags/v1", "0123456789ABCDEF0123456789abcdef01234567"),
+            ("refs/heads/", "0123456789abcdef0123456789abcdef0123456"),
+            ("refs/heads/a b;rm", "0123456789abcdef0123456789abcdef012345678"),
+            ("main", "$(id)"),
+        ] {
+            st.source = crate::plan::Source { repo: "x y".into(), git_ref: git_ref.into(), sha: sha.into() };
+            let ctx = Ctx { def: &d, state: &st, secrets: &secrets, matrix: &matrix, matrix_tainted: &mt };
+            let r = ctx.render("[${{ source.repo }}${{ source.ref }}${{ source.sha }}]", &mut Acc::default()).unwrap();
+            assert_eq!(r, "[]", "{git_ref} {sha}");
+            assert_eq!(st.source.checked().1.len(), 3);
+        }
+        let long = format!("refs/heads/{}", "a".repeat(201));
+        assert!(crate::plan::Source { git_ref: long, ..Default::default() }.checked().0.git_ref.is_empty());
+        let ok = format!("refs/heads/{}", "a/b-c.d_e".repeat(20));
+        assert_eq!(crate::plan::Source { git_ref: ok.clone(), ..Default::default() }.checked().0.git_ref, ok);
     }
 
     #[test]

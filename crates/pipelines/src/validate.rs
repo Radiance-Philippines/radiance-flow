@@ -555,6 +555,20 @@ mod tests {
     }
 
     #[test]
+    fn machine_steps_may_use_source_but_not_trigger_sha() {
+        let y = |runs_on: &str, field: &str| {
+            format!("name: ok\nsteps:\n  a:\n    job: j\n    runs_on: [{runs_on}]\n    {field}\n")
+        };
+        let machine = "not allowed in a step that runs on a machine";
+        assert!(errs(&y("ribs02", "with: { s: '${{ source.sha }}', r: '${{ source.repo }}', f: '${{ source.ref }}' }")).is_empty());
+        assert!(errs(&y("store-vps", "unique: 'x-${{ source.sha }}'")).is_empty());
+        assert!(has(&errs(&y("ribs02", "with: { s: '${{ trigger.sha }}' }")), machine));
+        assert!(has(&errs(&y("ribs02", "with: { s: '${{ source.sha }}-${{ trigger.sha }}' }")), machine));
+        assert!(has(&errs(&y("pos", "with: { s: '${{ source.x }}' }")), "unknown expression"));
+        assert!(has(&errs(&y("ribs02", "with: { s: '${{ source.shaa }}' }")), "unknown expression"));
+    }
+
+    #[test]
     fn outputs_checked() {
         let y = |o: &str| format!("name: ok\nsteps:\n  a: {{ job: j }}\noutputs:\n  {o}\n");
         assert!(errs(&y("sha: '${{ steps.a.outputs.sha }}'")).is_empty());

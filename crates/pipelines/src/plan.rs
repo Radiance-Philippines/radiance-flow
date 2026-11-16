@@ -44,12 +44,58 @@ pub struct StepRun {
     pub skipped_upstream_failed: bool,
 }
 
+/// Where a repo pipeline's DEFINITION was loaded from (Flow fetched the YAML from GitHub at this commit, so these
+/// values are trusted, unlike `trigger.*`). All empty for a pipeline that does not come from a repo.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Source {
+    pub repo: String,
+    pub git_ref: String,
+    pub sha: String,
+}
+
+fn is_name(s: &str, extra: &[char]) -> bool {
+    s.chars().all(|c| c.is_ascii_alphanumeric() || extra.contains(&c))
+}
+
+impl Source {
+    /// The same source with every malformed part replaced by an empty string, and a note for each part dropped.
+    /// A `sha` must be 40 lowercase hex digits, a `ref` `refs/heads/<name>` (`name` is 1-200 of `A-Za-z0-9._/-`),
+    /// a `repo` `owner/name` (`A-Za-z0-9._-`).
+    #[must_use]
+    pub fn checked(&self) -> (Source, Vec<String>) {
+        let mut out = Source::default();
+        let mut problems = Vec::new();
+        let mut keep = |field: &str, value: &str, ok: bool, slot: &mut String| {
+            if value.is_empty() {
+            } else if ok {
+                value.clone_into(slot);
+            } else {
+                problems.push(format!("source.{field} {value:?} is not valid and was dropped"));
+            }
+        };
+        let sha_ok = self.sha.len() == 40 && self.sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        keep("sha", &self.sha, sha_ok, &mut out.sha);
+        let ref_ok = self
+            .git_ref
+            .strip_prefix("refs/heads/")
+            .is_some_and(|n| (1..=200).contains(&n.len()) && is_name(n, &['.', '_', '/', '-']));
+        keep("ref", &self.git_ref, ref_ok, &mut out.git_ref);
+        let repo_ok = self.repo.split_once('/').is_some_and(|(o, n)| {
+            !o.is_empty() && !n.is_empty() && self.repo.len() <= 200 && is_name(o, &['.', '_', '-']) && is_name(n, &['.', '_', '-'])
+        });
+        keep("repo", &self.repo, repo_ok, &mut out.repo);
+        (out, problems)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct RunState {
     pub run_id: String,
     pub number: i64,
     pub params: BTreeMap<String, String>,
     pub trigger: Value,
+    /// Where the pipeline definition came from (`source.*`).
+    pub source: Source,
     /// In creation order. A matrix step's children appear in matrix order; `steps.X.outputs.k` follows that order.
     pub steps: Vec<StepRun>,
     pub cancelled: bool,

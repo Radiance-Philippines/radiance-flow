@@ -55,6 +55,8 @@ struct RunRow {
     finished_at: i64,
     started_by: String,
     sha: String,
+    src_repo: String,
+    src_ref: String,
     yaml: String,
     outputs: BTreeMap<String, String>,
     cancelled: bool,
@@ -76,7 +78,7 @@ fn load_run(c: &rusqlite::Connection, id: Id) -> rusqlite::Result<Option<(RunRow
     let run = c
         .query_row(
             "SELECT pipeline, number, state, params, params_hash, trigger, trigger_body, created_at, finished_at, started_by,
-                    sha, yaml, outputs, cancelled FROM pipeline_runs WHERE id = ?1",
+                    sha, yaml, outputs, cancelled, src_repo, src_ref FROM pipeline_runs WHERE id = ?1",
             [id.to_bytes()],
             |r| {
                 Ok(RunRow {
@@ -94,6 +96,8 @@ fn load_run(c: &rusqlite::Connection, id: Id) -> rusqlite::Result<Option<(RunRow
                     yaml: r.get(11)?,
                     outputs: serde_json::from_str(&r.get::<_, String>(12)?).unwrap_or_default(),
                     cancelled: r.get::<_, i64>(13)? != 0,
+                    src_repo: r.get(14)?,
+                    src_ref: r.get(15)?,
                 })
             },
         )
@@ -324,9 +328,16 @@ impl Engine {
         request_id: Option<String>,
     ) -> Result<pb::PipelineRun> {
         let n = name.to_string();
-        let (yaml, sha) = self
+        // The stored definition's own repo/ref/sha: for a push run that is the pushed commit (sync_repo has just stored
+        // it), for a manual or API run the last synced one. A DB pipeline has none of them.
+        let (yaml, sha, src_repo, src_ref) = self
             .store
-            .read(move |c| c.query_row("SELECT yaml, sha FROM pipelines WHERE name = ?1", [n], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).optional())
+            .read(move |c| {
+                c.query_row("SELECT yaml, sha, repo, ref FROM pipelines WHERE name = ?1", [n], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?))
+                })
+                .optional()
+            })
             .await?
             .ok_or_else(|| Error::NotFound(format!("pipeline {name}")))?;
         let def = self.validate_yaml(&yaml).map_err(|e| Error::Invalid(e.join("; ")))?;
@@ -357,9 +368,9 @@ impl Engine {
                 )?;
                 c.execute(
                     "INSERT INTO pipeline_runs(id, pipeline, number, state, params, params_hash, trigger, trigger_body, created_at,
-                       started_by, sha, yaml, request_id)
-                     VALUES (?1, ?2, ?3, 2, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-                    params![id.to_bytes(), n, number, pj, hash, t, body_text, now, by, sha, yaml, rid],
+                       started_by, sha, yaml, request_id, src_repo, src_ref)
+                     VALUES (?1, ?2, ?3, 2, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                    params![id.to_bytes(), n, number, pj, hash, t, body_text, now, by, sha, yaml, rid, src_repo, src_ref],
                 )?;
                 Ok(Some((id, true)))
             })
@@ -480,11 +491,16 @@ impl Engine {
         }
         // 2. plan
         let trigger_body: serde_json::Value = serde_json::from_str(&row.trigger_body).unwrap_or(serde_json::Value::Null);
+        let (source, bad) = pl::Source { repo: row.src_repo.clone(), git_ref: row.src_ref.clone(), sha: row.sha.clone() }.checked();
+        for b in bad {
+            tracing::warn!("pipeline run {run}: {b}");
+        }
         let mut state = RunState {
             run_id: run.to_string(),
             number: row.number,
             params: row.params.clone(),
             trigger: serde_json::json!({"kind": row.trigger, "body": trigger_body, "sha": row.sha}),
+            source,
             steps: steps.iter().map(|s| s.run.clone()).collect(),
             cancelled: row.cancelled,
         };
@@ -750,6 +766,7 @@ impl Engine {
             number: row.number,
             params: row.params.clone(),
             trigger: serde_json::Value::Null,
+            source: pl::Source::default(),
             steps: steps.iter().map(|s| s.run.clone()).collect(),
             cancelled: row.cancelled,
         };
