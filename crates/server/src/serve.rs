@@ -173,9 +173,12 @@ async fn web_ws(State(app): State<App>, headers: HeaderMap, Peer(peer): Peer, up
     upgrade.max_message_size(64 * 1024).on_upgrade(move |socket| crate::ws::run(ctx, socket, peer, true))
 }
 
-/// The routes the web app's host gets (and nothing else: no compat routes, no hooks there).
+/// The routes the web app's host gets: the app, its sign-in and API, and `/hooks/{id}` so GitHub can call Flow on
+/// this host too (no session or cookie: the hook's own HMAC or bearer check is the auth). No compat routes.
 pub fn web_router(app: App) -> Router {
     Router::new()
+        // a GET of /hooks/<x> stays the app's, as before
+        .route("/hooks/{id}", post(hook_route).get(web_file))
         .route("/auth/handoff", get(web_handoff))
         .route("/auth/signin", get(web_signin))
         .route("/auth/me", get(web_me))

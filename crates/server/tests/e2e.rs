@@ -558,6 +558,34 @@ async fn the_web_app_signs_in_through_the_admins_link_and_guards_its_api() {
     // sign out
     assert_eq!(http.post(format!("{base}/auth/logout")).header("cookie", &cookie).header("x-flow-csrf", "1").send().await.unwrap().status(), 204);
     assert_eq!(http.get(format!("{base}/auth/me")).header("cookie", &cookie).send().await.unwrap().status(), 401);
+    // GitHub calls /hooks/<id> on the web host too: no session, the hook's own signature is the auth
+    let mut j = spec("posv3.deploy", "posv3");
+    j.payload.clear();
+    let hook = engine
+        .put_hook(
+            pb::Hook {
+                name: "web-host".into(),
+                target: Some(pb::hook::Target::Job(j)),
+                auth: pb::HookAuth::Github as i32,
+                enabled: true,
+                ..Default::default()
+            },
+            "owner",
+        )
+        .await
+        .unwrap();
+    let hook_url = format!("{base}/hooks/{}", hook.id);
+    let unknown = http.post(format!("{base}/hooks/01ARYZ6S41TSV4RRFFQ69G5FAV")).body("{}").send().await.unwrap();
+    assert_eq!(unknown.status(), 404);
+    assert_eq!(unknown.headers()["content-type"], "application/json", "the hook handler answered, not the app");
+    assert_eq!(unknown.json::<serde_json::Value>().await.unwrap(), serde_json::json!({"ok": false}));
+    let body = br#"{"ref":"refs/heads/main"}"#.to_vec();
+    let r = http.post(&hook_url).header("X-Hub-Signature-256", "sha256=00").body(body.clone()).send().await.unwrap();
+    assert_eq!(r.status(), 401, "a bad signature is refused by the hook, with no cookie involved");
+    let r = http.post(&hook_url).header("X-Hub-Signature-256", gh_sig(&hook.secret, &body)).header("X-GitHub-Delivery", "w1").body(body).send().await.unwrap();
+    assert_eq!(r.status(), 202);
+    // and only POST: a GET of the same path is still the app's (a page: sent to the admin)
+    assert_eq!(http.get(&hook_url).send().await.unwrap().status(), 303);
     // another host name gets Flow as before (here the live hub compat routes)
     let v: serde_json::Value = http.get(format!("http://127.0.0.1:{port}/health")).send().await.unwrap().json().await.unwrap();
     assert_eq!(v["source"], "push");
