@@ -4,6 +4,8 @@
 //! the command as environment variables or JSON, **never pasted into the command line**.
 //!
 //! * [`setup`]: `sudo radiance-flow worker setup --url … --name …` (the one-time code comes from stdin).
+//! * [`scripts`]: the `[scripts]` runner for `flow.run` and `flow.uses` jobs (bash, deno, lua, compiled steps) in a
+//!   systemd sandbox.
 //! * [`run`]: the loop (reconnects forever, stops cleanly on SIGTERM).
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
@@ -13,13 +15,15 @@ pub mod outputs;
 pub mod params;
 pub mod passwd;
 mod run;
+pub mod scripts;
 mod setup;
 pub mod stats;
 
-pub use config::{Config, JobConfig, ParamConfig, ParamType};
+pub use config::{Config, JobConfig, ParamConfig, ParamType, ScriptsConfig, ShellsConfig};
 pub use exec::Worker;
 pub use passwd::{Passwd, User};
-pub use run::{run, run_config};
+pub use run::{run, run_config, run_worker};
+pub use scripts::Launcher;
 pub use setup::{setup, setup_with_code};
 
 /// Errors are plain messages for the operator (the CLI prints them).

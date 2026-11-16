@@ -47,6 +47,14 @@ where
     let passwd = Passwd::load()?;
     let users = cfg.resolve_users(&passwd)?;
     let worker = Arc::new(Worker::new(cfg.clone(), users)?);
+    run_worker(cfg, token, worker, shutdown).await
+}
+
+/// The same with a worker you built yourself (tests give it a [`crate::Launcher::Direct`] script launcher).
+pub async fn run_worker<S>(cfg: Config, token: String, worker: Arc<Worker>, shutdown: S) -> Result<()>
+where
+    S: Future<Output = ()> + Send + 'static,
+{
     let client = Client::connect_lazy(&cfg.url, Some(token))?;
     let sampler = Arc::new(Mutex::new(HostSampler::new()));
     let opts = RunnerOptions {
@@ -59,7 +67,26 @@ where
         cancel_grace: Duration::from_secs(cfg.kill_grace + 5),
     };
     tracing::info!(url = %cfg.url, jobs = ?opts.job_names, capacity = opts.capacity, "worker starting");
+    let sweeper = worker.has_scripts().then(|| {
+        let w = Arc::clone(&worker);
+        tokio::spawn(async move {
+            // run folders idle for more than 24 h go: at start, then every hour
+            let mut tick = tokio::time::interval(Duration::from_secs(3600));
+            loop {
+                tick.tick().await;
+                let w = Arc::clone(&w);
+                if let Ok(removed) = tokio::task::spawn_blocking(move || w.cleanup_scripts()).await
+                    && !removed.is_empty()
+                {
+                    tracing::info!(?removed, "removed idle script run folders");
+                }
+            }
+        })
+    });
     Runner::new(client, opts).run_until(worker.handler(), shutdown, Duration::from_secs(cfg.drain)).await;
+    if let Some(s) = sweeper {
+        s.abort();
+    }
     tracing::info!("worker stopped");
     Ok(())
 }

@@ -20,6 +20,7 @@ use crate::config::{Config, JobConfig};
 use crate::outputs::{OUTPUTS_MAX, outputs_size, parse_outputs};
 use crate::params::{Param, validate_params};
 use crate::passwd::{User, current_ids};
+use crate::scripts::{Launch, Launcher, Payload, ScriptRunner, Stopper, timeout_seconds};
 use crate::{Result, err};
 
 /// Logs go out every 500 ms or 8 KB.
@@ -168,10 +169,17 @@ pub struct Worker {
     chown: Option<PathBuf>,
     kill: PathBuf,
     lang: String,
+    scripts: Option<ScriptRunner>,
 }
 
 impl Worker {
     pub fn new(cfg: Config, users: HashMap<String, User>) -> Result<Self> {
+        Self::with_launcher(cfg, users, None)
+    }
+
+    /// Like [`Worker::new`], with another launcher for `[scripts]` steps (`None`: the real systemd sandbox). Tests use
+    /// [`Launcher::Direct`]: no systemd, no root, no sandbox.
+    pub fn with_launcher(cfg: Config, users: HashMap<String, User>, launcher: Option<Launcher>) -> Result<Self> {
         let (uid, _) = current_ids()?;
         let as_root = uid == 0;
         let setpriv = first_existing(&["/usr/bin/setpriv", "/bin/setpriv"]);
@@ -187,7 +195,18 @@ impl Worker {
             }
         });
         let lang = std::env::var("LANG").ok().filter(|l| !l.is_empty()).unwrap_or_else(|| "C.UTF-8".into());
+        let scripts = match cfg.scripts.as_ref().filter(|s| s.enabled) {
+            Some(sc) => {
+                let launcher = match launcher {
+                    Some(l) => l,
+                    None => Launcher::systemd()?,
+                };
+                Some(ScriptRunner::new(sc, &users, launcher, uid)?)
+            }
+            None => None,
+        };
         Ok(Self {
+            scripts,
             cfg,
             users,
             uid,
@@ -201,6 +220,16 @@ impl Worker {
 
     pub fn config(&self) -> &Config {
         &self.cfg
+    }
+
+    /// Is `[scripts]` on?
+    pub fn has_scripts(&self) -> bool {
+        self.scripts.is_some()
+    }
+
+    /// Deletes script run folders idle for more than 24 h; returns their names.
+    pub fn cleanup_scripts(&self) -> Vec<String> {
+        self.scripts.as_ref().map(ScriptRunner::cleanup).unwrap_or_default()
     }
 
     /// The handler for `radiance_flow_client::Runner`.
@@ -217,6 +246,9 @@ impl Worker {
         let Some(spec) = ctx.job().spec.as_ref() else {
             return refused("the job has no spec");
         };
+        if spec.name == crate::scripts::RUN_JOB || spec.name == crate::scripts::USES_JOB {
+            return self.run_script(ctx, &spec.name, &spec.payload).await;
+        }
         let Some(job) = self.cfg.job(&spec.name) else {
             return refused(format!("job {:?} is not in this worker's worker.toml", spec.name));
         };
@@ -249,10 +281,45 @@ impl Worker {
             return JobResult::Retry(format!("cannot prepare the job directory: {e}"));
         }
         let plan = build_plan(job, user, &params, &files, &meta, self.setpriv.as_deref(), &self.lang);
-        let result = self.supervise(ctx, job, plan, &files).await;
+        let result = self.supervise(ctx, job.timeout, plan, Some(&files.checkpoint), &files.output, None).await;
         if let Err(e) = std::fs::remove_dir_all(&dir) {
             tracing::warn!(job = %job_id, "cannot remove {}: {e}", dir.display());
         }
+        result
+    }
+
+    /// A `flow.run` / `flow.uses` job: the script runner (`[scripts]`).
+    async fn run_script(&self, ctx: &JobCtx, name: &str, payload: &[u8]) -> JobResult {
+        let Some(runner) = &self.scripts else {
+            return refused("[scripts] is not enabled on this worker");
+        };
+        let payload = match Payload::parse(payload) {
+            Ok(p) => p,
+            Err(e) => return refused(e),
+        };
+        if payload.job_name() != name {
+            return refused(format!("the payload is a {:?} step but the job is {name}", payload.job_name()));
+        }
+        let job_id = ctx.job().id.clone();
+        if job_id.is_empty() || !job_id.chars().all(|c| c.is_ascii_alphanumeric()) {
+            return refused("the job id is not a plain ULID");
+        }
+        let layout = crate::scripts::Layout::new(&runner.cfg.work_root, payload.run_id(), &format!("{job_id}-{}", ctx.fence()));
+        let plan = payload.plan(&runner.cfg, &layout);
+        let _active = runner.enter(payload.run_id());
+        if let Err(e) = runner.prepare(&layout, &plan).await {
+            tracing::error!(job = %job_id, "cannot prepare the run folder: {e}");
+            runner.finish(&layout, &plan);
+            return JobResult::Retry(format!("cannot prepare the run folder: {e}"));
+        }
+        let now = now_ms();
+        let timeout_s = timeout_seconds(ctx.deadline_ms(), now);
+        // RuntimeMaxSec is a backstop a few seconds after the worker's own timer, so the worker reports the timeout
+        let Launch { program, args, env, cwd, stopper } =
+            runner.launch(&layout, &plan, timeout_s + self.cfg.kill_grace + 5);
+        let prepared = Prepared { program, args, env, cwd };
+        let result = self.supervise(ctx, timeout_s, prepared, None, &layout.output, stopper).await;
+        runner.finish(&layout, &plan);
         result
     }
 
@@ -305,7 +372,47 @@ impl Worker {
         }
     }
 
-    async fn supervise(&self, ctx: &JobCtx, job: &JobConfig, plan: Prepared, files: &JobFiles) -> JobResult {
+    /// `systemctl <args>` for a script step's transient unit. Best effort.
+    async fn systemctl(&self, st: &Stopper, args: &[String]) {
+        let r = Command::new(&st.systemctl)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+        match r {
+            Ok(s) if s.success() => {}
+            Ok(_) => tracing::debug!(unit = %st.unit, ?args, "systemctl found no running unit"),
+            Err(e) => tracing::warn!(unit = %st.unit, "cannot run systemctl: {e}"),
+        }
+    }
+
+    /// Asks the command to stop: SIGTERM to its process group, or for a systemd unit `systemctl stop` (systemd-run
+    /// itself is left alone so `--wait` returns when the unit is really gone).
+    async fn terminate(&self, pgid: u32, stopper: Option<&Stopper>) {
+        match stopper {
+            Some(st) => self.systemctl(st, &st.stop_args()).await,
+            None => self.signal_group("TERM", pgid).await,
+        }
+    }
+
+    async fn kill_now(&self, pgid: u32, stopper: Option<&Stopper>) {
+        if let Some(st) = stopper {
+            self.systemctl(st, &st.kill_args()).await;
+        }
+        self.signal_group("KILL", pgid).await;
+    }
+
+    async fn supervise(
+        &self,
+        ctx: &JobCtx,
+        timeout_s: u64,
+        plan: Prepared,
+        checkpoint: Option<&Path>,
+        output: &Path,
+        stopper: Option<Stopper>,
+    ) -> JobResult {
         let mut cmd = Command::new(&plan.program);
         cmd.args(&plan.args)
             .env_clear()
@@ -335,7 +442,7 @@ impl Worker {
         }
         drop(log_tx);
 
-        let mut limit = Duration::from_secs(job.timeout);
+        let mut limit = Duration::from_secs(timeout_s);
         if ctx.deadline_ms() > 0 {
             let left = u64::try_from(ctx.deadline_ms()).unwrap_or(0).saturating_sub(now_ms());
             limit = limit.min(Duration::from_millis(left.max(1)));
@@ -371,22 +478,22 @@ impl Worker {
                     None => readers_done = true,
                 },
                 _ = flush_tick.tick() => flush(ctx, &mut pending, true).await,
-                _ = cp_tick.tick() => sync_checkpoint(ctx, &files.checkpoint, &mut cp, false).await,
+                _ = cp_tick.tick() => if let Some(path) = checkpoint { sync_checkpoint(ctx, path, &mut cp, false).await },
                 () = &mut cancelled, if stop.is_none() => {
                     tracing::info!(job = %ctx.job().id, "cancelled: SIGTERM to the process group");
                     stop = Some(Stop::Cancel);
-                    self.signal_group("TERM", pgid).await;
+                    self.terminate(pgid, stopper.as_ref()).await;
                     escalate.as_mut().reset(Instant::now() + Duration::from_secs(self.cfg.kill_grace));
                 }
                 () = &mut timeout, if stop.is_none() => {
                     tracing::warn!(job = %ctx.job().id, ?limit, "timed out: SIGTERM to the process group");
                     stop = Some(Stop::Timeout(limit));
-                    self.signal_group("TERM", pgid).await;
+                    self.terminate(pgid, stopper.as_ref()).await;
                     escalate.as_mut().reset(Instant::now() + Duration::from_secs(self.cfg.kill_grace));
                 }
                 () = &mut escalate, if stop.is_some() && !killed => {
                     killed = true;
-                    self.signal_group("KILL", pgid).await;
+                    self.kill_now(pgid, stopper.as_ref()).await;
                 }
             }
         };
@@ -410,7 +517,7 @@ impl Worker {
             }
         }
         if lingering || stop.is_some() {
-            self.signal_group("KILL", pgid).await;
+            self.kill_now(pgid, stopper.as_ref()).await;
         }
         while let Ok(c) = log_rx.try_recv() {
             tail.extend(&c);
@@ -419,7 +526,9 @@ impl Worker {
             pending.extend_from_slice(&c);
         }
         flush(ctx, &mut pending, true).await;
-        sync_checkpoint(ctx, &files.checkpoint, &mut cp, true).await;
+        if let Some(path) = checkpoint {
+            sync_checkpoint(ctx, path, &mut cp, true).await;
+        }
         ctx.set_output_tail(tail.into_iter().collect());
 
         match (stop, status) {
@@ -427,7 +536,7 @@ impl Worker {
             (Some(Stop::Cancel), _) => JobResult::Fail("cancelled".into(), true),
             (None, Err(e)) => JobResult::Retry(format!("cannot wait for the command: {e}")),
             (None, Ok(s)) => match classify_exit(s.code(), s.signal()) {
-                Outcome::Ok => collect_outputs(&files.output),
+                Outcome::Ok => collect_outputs(output),
                 Outcome::Retry(e) => JobResult::Retry(e),
                 Outcome::Fail(e) => JobResult::Fail(e, true),
             },

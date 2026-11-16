@@ -33,6 +33,121 @@ pub struct Config {
     pub drain: u64,
     #[serde(default, rename = "job")]
     pub jobs: Vec<JobConfig>,
+    /// The script runner (`flow.run` and `flow.uses` jobs); see `docs/STEPS.md` §2.
+    #[serde(default)]
+    pub scripts: Option<ScriptsConfig>,
+}
+
+fn default_memory_max() -> String {
+    "4G".into()
+}
+fn default_cpu_quota() -> String {
+    "200%".into()
+}
+fn default_tasks_max() -> u32 {
+    1024
+}
+fn default_bash() -> PathBuf {
+    PathBuf::from("/usr/bin/bash")
+}
+fn default_deno() -> PathBuf {
+    PathBuf::from("/usr/local/bin/deno")
+}
+fn default_lua() -> PathBuf {
+    PathBuf::from("/usr/bin/lua")
+}
+
+/// `[scripts]`: pipelines' `run` and `uses` steps, run in a systemd sandbox as an unprivileged user.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScriptsConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Unprivileged. root and the worker's own user are refused.
+    #[serde(default)]
+    pub user: String,
+    /// Per-run folders `<work_root>/<run_id>/ws` live here.
+    #[serde(default)]
+    pub work_root: PathBuf,
+    /// `radiance-flow`, which runs `uses` steps as `<steps_bin> step <name>`.
+    #[serde(default)]
+    pub steps_bin: PathBuf,
+    #[serde(default = "default_memory_max")]
+    pub memory_max: String,
+    #[serde(default = "default_cpu_quota")]
+    pub cpu_quota: String,
+    #[serde(default = "default_tasks_max")]
+    pub tasks_max: u32,
+    #[serde(default)]
+    pub shells: ShellsConfig,
+}
+
+/// Absolute paths of the interpreters.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShellsConfig {
+    #[serde(default = "default_bash")]
+    pub bash: PathBuf,
+    #[serde(default = "default_deno")]
+    pub deno: PathBuf,
+    #[serde(default = "default_lua")]
+    pub lua: PathBuf,
+}
+
+impl Default for ShellsConfig {
+    fn default() -> Self {
+        Self { bash: default_bash(), deno: default_deno(), lua: default_lua() }
+    }
+}
+
+/// Paths that end up inside `-p ReadWritePaths=` and deno's comma-separated allow lists: no space, comma or quote.
+fn plain_path(p: &Path) -> bool {
+    p.is_absolute()
+        && p.to_str().is_some_and(|s| {
+            s.len() <= 200
+                && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-'))
+                && !s.split('/').any(|seg| seg == "..")
+        })
+}
+
+impl ScriptsConfig {
+    fn validate(&self) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.user.is_empty() {
+            return Err(err("[scripts] user is required"));
+        }
+        if self.user == "root" || self.user == "0" {
+            return Err(err("[scripts] user: scripts never run as root"));
+        }
+        if !plain_path(&self.work_root) || self.work_root == Path::new("/") {
+            return Err(err("[scripts] work_root must be an absolute path of letters, digits and / . _ - (not /)"));
+        }
+        if !self.steps_bin.is_absolute() {
+            return Err(err("[scripts] steps_bin must be an absolute path"));
+        }
+        for (name, p) in [("bash", &self.shells.bash), ("deno", &self.shells.deno), ("lua", &self.shells.lua)] {
+            if !p.is_absolute() {
+                return Err(err(format!("[scripts.shells] {name} must be an absolute path")));
+            }
+        }
+        let size_ok = self.memory_max == "infinity" || {
+            let digits = self.memory_max.strip_suffix(['K', 'M', 'G', 'T']).unwrap_or(&self.memory_max);
+            !digits.is_empty() && digits.len() <= 12 && digits.bytes().all(|b| b.is_ascii_digit())
+        };
+        if !size_ok {
+            return Err(err(format!("[scripts] memory_max {:?} must look like 512M, 4G or infinity", self.memory_max)));
+        }
+        let pct_ok = self.cpu_quota.strip_suffix('%').is_some_and(|n| !n.is_empty() && n.len() <= 5 && n.bytes().all(|b| b.is_ascii_digit()) && n != "0");
+        if !pct_ok {
+            return Err(err(format!("[scripts] cpu_quota {:?} must look like 200%", self.cpu_quota)));
+        }
+        if self.tasks_max == 0 || self.tasks_max > 1_000_000 {
+            return Err(err("[scripts] tasks_max must be 1..=1000000"));
+        }
+        Ok(())
+    }
 }
 
 fn default_capacity() -> usize {
@@ -131,8 +246,14 @@ impl Config {
         {
             return Err(err("state_dir must be an absolute path"));
         }
+        if let Some(scripts) = &self.scripts {
+            scripts.validate()?;
+        }
         let mut seen = std::collections::HashSet::new();
         for job in &mut self.jobs {
+            if self.scripts.as_ref().is_some_and(|s| s.enabled) && matches!(job.name.as_str(), "flow.run" | "flow.uses") {
+                return Err(err(format!("job {:?} is reserved for [scripts]", job.name)));
+            }
             if !seen.insert(job.name.clone()) {
                 return Err(err(format!("job {:?} is listed twice", job.name)));
             }
@@ -144,6 +265,15 @@ impl Config {
     /// Resolves every job's user from passwd; unknown users and uid 0 are refused.
     pub fn resolve_users(&self, passwd: &Passwd) -> Result<HashMap<String, User>> {
         let mut users = HashMap::new();
+        if let Some(sc) = self.scripts.as_ref().filter(|s| s.enabled) {
+            let user = passwd
+                .by_name(&sc.user)
+                .ok_or_else(|| err(format!("[scripts]: user {:?} is not in /etc/passwd", sc.user)))?;
+            if user.uid == 0 {
+                return Err(err(format!("[scripts]: user {:?} has uid 0; scripts never run as root", sc.user)));
+            }
+            users.insert(sc.user.clone(), user.clone());
+        }
         for job in &self.jobs {
             let user = passwd
                 .by_name(&job.user)
@@ -160,8 +290,14 @@ impl Config {
         self.jobs.iter().find(|j| j.name == name)
     }
 
+    /// The jobs this worker takes: its `[[job]]` names, plus `flow.run` and `flow.uses` when `[scripts]` is enabled.
     pub fn job_names(&self) -> Vec<String> {
-        self.jobs.iter().map(|j| j.name.clone()).collect()
+        let mut names: Vec<String> = self.jobs.iter().map(|j| j.name.clone()).collect();
+        if self.scripts.as_ref().is_some_and(|s| s.enabled) {
+            names.push(crate::scripts::RUN_JOB.to_owned());
+            names.push(crate::scripts::USES_JOB.to_owned());
+        }
+        names
     }
 }
 
@@ -433,5 +569,94 @@ user = "radmin"
         assert!(Config::load(&cfg).unwrap_err().to_string().contains("readable by group or other"));
         std::fs::set_permissions(&t, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert!(Config::load(&cfg).is_ok());
+    }
+
+    const URL: &str = "url = \"http://h:1\"\ntoken_file = \"/t\"\n";
+
+    fn scripts(extra: &str) -> String {
+        format!(
+            "{URL}[scripts]\nenabled = true\nuser = \"flowscript\"\nwork_root = \"/srv/build/flow-scripts\"\nsteps_bin = \"/opt/radiance-flow/radiance-flow\"\n{extra}\n"
+        )
+    }
+
+    fn scripts_err(text: &str) -> String {
+        Config::parse(text).unwrap_err().to_string()
+    }
+
+    /// deploy/ribs02/worker.scripts.toml is appended to ribs02's worker.toml as is: it must stay valid.
+    #[test]
+    fn the_ribs02_scripts_example_parses() {
+        let text = format!("{URL}{}", include_str!("../../../deploy/ribs02/worker.scripts.toml"));
+        let c = Config::parse(&text).unwrap();
+        let s = c.scripts.as_ref().unwrap();
+        assert!(s.enabled);
+        assert_eq!(s.user, "flowscript");
+        assert_eq!(s.work_root, Path::new("/srv/build/flow-scripts"));
+        assert_eq!((s.memory_max.as_str(), s.cpu_quota.as_str(), s.tasks_max), ("4G", "200%", 1024));
+        assert_eq!(s.shells.deno, Path::new("/usr/local/bin/deno"));
+        assert_eq!(c.job_names(), ["flow.run", "flow.uses"]);
+        // it also sits beside the site jobs
+        let both = format!("{text}{}", include_str!("../../../deploy/ribs02/worker.site.toml"));
+        assert_eq!(Config::parse(&both).unwrap().job_names(), ["site.build", "site.deploy", "flow.run", "flow.uses"]);
+    }
+
+    #[test]
+    fn scripts_defaults() {
+        let c = Config::parse(&scripts("")).unwrap();
+        let s = c.scripts.unwrap();
+        assert_eq!((s.memory_max.as_str(), s.cpu_quota.as_str(), s.tasks_max), ("4G", "200%", 1024));
+        assert_eq!(s.shells.bash, Path::new("/usr/bin/bash"));
+        assert_eq!(s.shells.lua, Path::new("/usr/bin/lua"));
+    }
+
+    #[test]
+    fn scripts_off_by_default_and_disabled_advertises_nothing() {
+        assert!(Config::parse(URL).unwrap().job_names().is_empty());
+        let off = Config::parse(&format!("{URL}[scripts]\nenabled = false\n")).unwrap();
+        assert!(off.job_names().is_empty());
+        assert!(Config::parse(&format!("{URL}[scripts]\n")).unwrap().job_names().is_empty());
+    }
+
+    #[test]
+    fn scripts_user_root_is_refused() {
+        assert!(scripts_err(&scripts("").replace("flowscript", "root")).contains("root"));
+        assert!(scripts_err(&scripts("").replace("\"flowscript\"", "\"0\"")).contains("root"));
+        assert!(scripts_err(&scripts("").replace("user = \"flowscript\"\n", "")).contains("user is required"));
+        // uid 0 under another name is caught when the user is resolved
+        let c = Config::parse(&scripts("")).unwrap();
+        let p = Passwd::parse("flowscript:x:0:0::/root:/bin/sh\n");
+        assert!(c.resolve_users(&p).unwrap_err().to_string().contains("uid 0"));
+        assert!(c.resolve_users(&Passwd::parse("")).unwrap_err().to_string().contains("not in /etc/passwd"));
+        let ok = Passwd::parse("flowscript:x:1500:1500::/h:/bin/sh\n");
+        assert_eq!(c.resolve_users(&ok).unwrap()["flowscript"].uid, 1500);
+    }
+
+    #[test]
+    fn scripts_bad_values() {
+        let e = |extra: &str| scripts_err(&scripts(extra));
+        let wr = |to: &str| scripts_err(&scripts("").replace("/srv/build/flow-scripts", to));
+        assert!(wr("relative").contains("work_root"));
+        assert!(wr("/").contains("work_root"));
+        assert!(wr("/srv/a b").contains("work_root"));
+        assert!(wr("/srv/a,b").contains("work_root"));
+        assert!(wr("/srv/../etc").contains("work_root"));
+        assert!(scripts_err(&scripts("").replace("/opt/radiance-flow/radiance-flow", "radiance-flow")).contains("steps_bin"));
+        assert!(e("memory_max = \"lots\"").contains("memory_max"));
+        assert!(e("memory_max = \"\"").contains("memory_max"));
+        assert!(e("cpu_quota = \"200\"").contains("cpu_quota"));
+        assert!(e("cpu_quota = \"0%\"").contains("cpu_quota"));
+        assert!(e("tasks_max = 0").contains("tasks_max"));
+        assert!(e("bogus = 1").contains("unknown field"));
+        assert!(e("[scripts.shells]\nbash = \"bash\"").contains("bash must be an absolute"));
+        assert!(Config::parse(&scripts("memory_max = \"512M\"\ncpu_quota = \"50%\"\ntasks_max = 64")).is_ok());
+        assert!(Config::parse(&scripts("memory_max = \"infinity\"")).is_ok());
+    }
+
+    #[test]
+    fn scripts_names_are_reserved() {
+        let job = "[[job]]\nname = \"flow.run\"\ncommand = [\"/bin/true\"]\nuser = \"u\"\n";
+        assert!(scripts_err(&format!("{}{job}", scripts(""))).contains("reserved"));
+        // fine while scripts are off
+        assert!(Config::parse(&format!("{URL}{job}")).is_ok());
     }
 }

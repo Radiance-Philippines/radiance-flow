@@ -1,0 +1,24 @@
+# Appended to /etc/radiance-flow/worker.toml on ribs02 (radiance-flow#14, docs/STEPS.md §2): the script runner. A
+# pipeline's `run:` steps (bash, deno, lua) and `uses:` steps (compiled common steps) arrive as the jobs `flow.run` and
+# `flow.uses`, and each one runs through `systemd-run` in a sandbox as `user`, in a per-run workspace.
+#
+# One-time setup on ribs02 (needs root):
+#   useradd --system --create-home --home-dir /srv/build/flow-scripts-home --shell /usr/sbin/nologin flowscript
+#   install -d -m 0711 /srv/build/flow-scripts
+# The worker (running as root) creates `<work_root>/<run_id>/ws` and deletes run folders idle for more than 24 h.
+# `user` must not be root or the user the worker runs as. Keep the deno and lua paths where the programs really are
+# (`command -v deno lua`).
+
+[scripts]
+enabled = true
+user = "flowscript"
+work_root = "/srv/build/flow-scripts"
+steps_bin = "/opt/radiance-flow/radiance-flow"
+memory_max = "4G"
+cpu_quota = "200%"
+tasks_max = 1024
+
+[scripts.shells]
+bash = "/usr/bin/bash"
+deno = "/usr/local/bin/deno"
+lua = "/usr/bin/lua"
