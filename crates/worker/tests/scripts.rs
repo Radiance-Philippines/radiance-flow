@@ -3,7 +3,8 @@
 //! Most tests use `Launcher::Direct` (no systemd, no root, no sandbox) as the current user; they are skipped when run
 //! as root or when the current uid has no /etc/passwd entry. `real_sandbox` runs through real `systemd-run` and is
 //! `#[ignore]`d: run it on ribs02 as root with a `flowscript` user:
-//! `cargo test -p radiance-flow-worker --test scripts -- --ignored real_sandbox`.
+//! `cargo test -p radiance-flow-worker --test scripts -- --ignored real_sandbox`. `real_sandbox_from_a_service` runs
+//! that same test from inside a hardened transient unit, like the real `radiance-flow-worker.service` (#14).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod common;
 
@@ -316,6 +317,8 @@ async fn real_sandbox() {
     let _ = std::fs::remove_dir_all(&work_root);
     let h = start("flowscript", Some(work_root.clone()), None).await;
     let script = r#"
+echo "journal-stdout-line"
+echo "journal-stderr-line" >&2
 IFACES=$(tail -n +3 /proc/net/dev | cut -d: -f1 | tr -d ' ' | tr '\n' ' ')
 touch ws-ok && echo "ws_write=yes" >> "$FLOW_OUTPUT" || echo "ws_write=no" >> "$FLOW_OUTPUT"
 if (exec 3<>/dev/tcp/1.1.1.1/53) 2>/dev/null; then echo "net_connect=yes"; else echo "net_connect=no"; fi >> "$FLOW_OUTPUT"
@@ -332,6 +335,10 @@ echo "id=$(id -u)" >> "$FLOW_OUTPUT"
     let o = &r.outputs;
     let tail = String::from_utf8_lossy(&r.output_tail).to_string();
     assert!(r.ok, "{r:?} {tail}");
+    // the log comes back through `journalctl --follow` (the step's stdio is the journal, not a pipe to the worker)
+    assert!(tail.contains("journal-stdout-line"), "stdout through the journal: {tail:?}");
+    assert!(tail.contains("journal-stderr-line"), "stderr through the journal: {tail:?}");
+    assert!(!tail.contains("Deactivated successfully"), "only the unit's own lines: {tail:?}");
     assert_eq!(o["ws_write"], "yes", "the workspace is writable");
     assert_eq!(o["net_connect"], "no", "PrivateNetwork: no connection");
     assert_eq!(o["ifaces"].trim(), "lo", "PrivateNetwork: only the loopback interface");
@@ -396,4 +403,44 @@ echo "id=$(id -u)" >> "$FLOW_OUTPUT"
     assert!(String::from_utf8_lossy(&units.stdout).trim().is_empty(), "a unit is still around: {}", String::from_utf8_lossy(&units.stdout));
     h.finish().await;
     let _ = std::fs::remove_dir_all(&work_root);
+}
+
+/// The worker runs as a hardened service, and from there `systemd-run --pipe` with a piped stdout failed ("Connection
+/// reset by peer", radiance-flow#14). This runs `real_sandbox` (a real worker launching real steps with piped stdio)
+/// inside a transient unit with the service's capability set and `ProtectSystem=full`, and expects it to pass. Same
+/// requirements as `real_sandbox`; its own stdout here is a pipe too.
+#[tokio::test]
+#[ignore = "needs root, systemd and the user `flowscript`"]
+async fn real_sandbox_from_a_service() {
+    let (uid, _) = current_ids().unwrap();
+    assert_eq!(uid, 0, "run this test as root");
+    // SELinux (Fedora): a unit may not execute a file labelled for build output, so the test binary runs from a copy
+    // under /usr/local/bin (labelled bin_t).
+    let exe = PathBuf::from(format!("/usr/local/bin/flow-test-service-{}", std::process::id()));
+    std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+    let unit = format!("flow-test-service-{}", std::process::id());
+    let out = tokio::process::Command::new("systemd-run")
+        .args(["--wait", "--collect", "--quiet", &format!("--unit={unit}")])
+        .args(["-p", "CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_KILL"])
+        .args(["-p", "ProtectSystem=full", "-p", "NoNewPrivileges=yes", "-p", "StandardOutput=journal"])
+        .args(["-p", "StandardError=journal", "-p", "StandardInput=null", "--"])
+        .arg(&exe)
+        .args(["--ignored", "--exact", "real_sandbox", "--nocapture", "--test-threads=1"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await
+        .unwrap();
+    let journal = std::process::Command::new("journalctl")
+        .args(["--no-pager", "--output=cat", "--all", &format!("_SYSTEMD_UNIT={unit}.service")])
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&journal.stdout).to_string();
+    let _ = std::fs::remove_file(&exe);
+    assert!(
+        out.status.success(),
+        "real_sandbox failed inside a hardened unit: {:?}\n{}\n{log}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(log.contains("test real_sandbox ... ok"), "the inner test did not report ok: {log}");
 }

@@ -54,11 +54,19 @@ lua = "/usr/bin/lua"
 - With `[scripts] enabled`, the worker also takes `flow.run` and `flow.uses`.
 - Every job of one pipeline run on this runner shares the workspace `<work_root>/<run_id>/ws` (its cwd), so
   checkout → build → release chain like Jenkins. The worker deletes run folders idle for more than 24 h.
-- Each step runs through `systemd-run --wait --pipe --collect --quiet` (argv, never a shell string) with `--uid`/`--gid`
+- Each step runs through `systemd-run --wait --collect --quiet` (argv, never a shell string) with `--uid`/`--gid`
   = `user`, `--working-directory=<ws>`, and `-p` PrivateTmp=yes, ProtectSystem=strict, ProtectHome=yes,
   ReadWritePaths=<run folder>, NoNewPrivileges=yes, PrivateDevices=yes, MemoryMax, CPUQuota, TasksMax,
-  RuntimeMaxSec=<timeout>, and PrivateNetwork=yes unless `network: true`. The environment holds only the step's `env`,
+  RuntimeMaxSec=<timeout>, StandardInput=null, StandardOutput=journal, StandardError=journal, and PrivateNetwork=yes
+  unless `network: true`. The environment holds only the step's `env`,
   plus FLOW_OUTPUT, FLOW_RUN_ID, FLOW_WORKSPACE, HOME=<run folder>/home and PATH.
+- No `--pipe`: systemd-run would hand its stdio fds to PID 1, and from inside the hardened worker service the bus drops
+  the connection when a pipe owned by the service comes along ("Connection reset by peer", #14). `--wait` makes
+  systemd-run exit with the unit's status (signal and `RuntimeMaxSec` results show as 1; both retry). The step's output
+  goes to the journal, and the worker follows it: a `journalctl --follow --output=cat --no-tail --all --since=@<start>
+  _SYSTEMD_UNIT=<unit>.service` child (found like systemctl) is started before systemd-run, feeds the same log pipeline
+  (tail, masking), is read for about a second after systemd-run exits, then killed (`kill_on_drop` plus an explicit
+  kill, with timeouts). The unit name is unique per attempt.
 - bash: `bash --noprofile --norc -eo pipefail <file>`. deno: `deno run --no-prompt --allow-read=<ws> --allow-write=<ws>
   [--allow-net] --allow-env=<the step's env names> <file.ts>` with DENO_DIR inside the run folder. lua: `lua <file.lua>`.
   The script file is written by the worker into the run folder, readable by `user`.

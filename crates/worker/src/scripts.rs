@@ -338,6 +338,23 @@ pub fn environment_file(env: &[(String, String)]) -> std::result::Result<String,
     Ok(out)
 }
 
+/// The `journalctl` command line that follows a step's output (program first). It matches on `_SYSTEMD_UNIT`, which is
+/// only what the unit itself wrote; `--unit=` would add systemd's own "Started" and "Deactivated" lines to the log.
+/// The unit name is unique per attempt, so `--since` (whole seconds, `since_epoch`) is only a guard.
+pub fn journalctl_argv(journalctl: &Path, unit: &str, since_epoch: u64) -> Vec<String> {
+    vec![
+        path_str(journalctl),
+        "--follow".into(),
+        "--output=cat".into(),
+        "--no-tail".into(),
+        "--all".into(),
+        "--no-pager".into(),
+        "--quiet".into(),
+        format!("--since=@{since_epoch}"),
+        format!("_SYSTEMD_UNIT={unit}.service"),
+    ]
+}
+
 /// The exact `systemd-run` command line (program first). Environment values are not in it, and neither is `--setenv`:
 /// they are in the step's `EnvironmentFile=` (root-only, read by PID 1), so neither `ps` nor `systemctl show` has them.
 pub fn systemd_run_argv(
@@ -351,7 +368,6 @@ pub fn systemd_run_argv(
     let mut a: Vec<String> = vec![
         path_str(systemd_run),
         "--wait".into(),
-        "--pipe".into(),
         "--collect".into(),
         "--quiet".into(),
         format!("--unit={}", layout.unit()),
@@ -370,6 +386,12 @@ pub fn systemd_run_argv(
         format!("CPUQuota={}", cfg.cpu_quota),
         format!("TasksMax={}", cfg.tasks_max),
         format!("RuntimeMaxSec={runtime_max_sec}"),
+        // No stdio fds are passed to PID 1 (`--pipe` would): from inside a hardened service the bus drops the
+        // connection when a pipe owned by the service's domain comes along. The output goes to the journal and the
+        // worker follows it with `journalctl` (see `journalctl_argv`).
+        "StandardInput=null".into(),
+        "StandardOutput=journal".into(),
+        "StandardError=journal".into(),
     ];
     props.push(format!("EnvironmentFile={}", path_str(&layout.envfile)));
     if !plan.network {
@@ -390,7 +412,7 @@ pub fn systemd_run_argv(
 #[derive(Debug, Clone)]
 pub enum Launcher {
     /// The real thing: `systemd-run` as root; `systemctl` stops the unit on cancel and timeout.
-    Systemd { systemd_run: PathBuf, systemctl: PathBuf },
+    Systemd { systemd_run: PathBuf, systemctl: PathBuf, journalctl: PathBuf },
     /// No sandbox, no user switch: the command runs as the worker's own user. For tests only.
     Direct,
 }
@@ -400,13 +422,15 @@ fn first_existing(paths: &[&str]) -> Option<PathBuf> {
 }
 
 impl Launcher {
-    /// Finds `systemd-run` and `systemctl`.
+    /// Finds `systemd-run`, `systemctl` and `journalctl`.
     pub fn systemd() -> Result<Self> {
         let systemd_run = first_existing(&["/usr/bin/systemd-run", "/bin/systemd-run"])
             .ok_or_else(|| err("[scripts] needs /usr/bin/systemd-run"))?;
         let systemctl = first_existing(&["/usr/bin/systemctl", "/bin/systemctl"])
             .ok_or_else(|| err("[scripts] needs /usr/bin/systemctl"))?;
-        Ok(Self::Systemd { systemd_run, systemctl })
+        let journalctl = first_existing(&["/usr/bin/journalctl", "/bin/journalctl"])
+            .ok_or_else(|| err("[scripts] needs /usr/bin/journalctl"))?;
+        Ok(Self::Systemd { systemd_run, systemctl, journalctl })
     }
 }
 
@@ -429,6 +453,13 @@ impl Stopper {
     }
 }
 
+/// A process that follows the step's log (`journalctl`), started before the step so nothing is missed.
+#[derive(Debug, Clone)]
+pub struct Follower {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+}
+
 /// What to spawn.
 #[derive(Debug, Clone)]
 pub struct Launch {
@@ -437,6 +468,7 @@ pub struct Launch {
     pub env: Vec<(String, String)>,
     pub cwd: PathBuf,
     pub stopper: Option<Stopper>,
+    pub follower: Option<Follower>,
 }
 
 /// Runs `flow.run` / `flow.uses` jobs.
@@ -555,7 +587,8 @@ impl ScriptRunner {
     /// The process to spawn for `plan`. `timeout_s` becomes `RuntimeMaxSec` (a backstop for the worker's own timer).
     pub fn launch(&self, layout: &Layout, plan: &StepPlan, timeout_s: u64) -> Launch {
         match &self.launcher {
-            Launcher::Systemd { systemd_run, systemctl } => {
+            Launcher::Systemd { systemd_run, systemctl, journalctl } => {
+                let since = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
                 let argv = systemd_run_argv(systemd_run, &self.cfg, &self.user, layout, plan, timeout_s);
                 Launch {
                     program: systemd_run.clone(),
@@ -564,6 +597,10 @@ impl ScriptRunner {
                     env: Vec::new(),
                     cwd: self.cfg.work_root.clone(),
                     stopper: Some(Stopper { systemctl: systemctl.clone(), unit: layout.unit() }),
+                    follower: Some(Follower {
+                        program: journalctl.clone(),
+                        args: journalctl_argv(journalctl, &layout.unit(), since)[1..].to_vec(),
+                    }),
                 }
             }
             Launcher::Direct => Launch {
@@ -572,6 +609,7 @@ impl ScriptRunner {
                 env: plan.env.clone(),
                 cwd: layout.ws.clone(),
                 stopper: None,
+                follower: None,
             },
         }
     }
@@ -816,11 +854,10 @@ mod tests {
         let plan = p.plan(&cfg(), &layout());
         let argv = systemd_run_argv(Path::new("/usr/bin/systemd-run"), &cfg(), &user(), &layout(), &plan, 600);
         assert_eq!(
-            argv[..9],
+            argv[..8],
             [
                 "/usr/bin/systemd-run",
                 "--wait",
-                "--pipe",
                 "--collect",
                 "--quiet",
                 "--unit=flow-script-01JOB-7",
@@ -842,16 +879,39 @@ mod tests {
                 "CPUQuota=200%",
                 "TasksMax=1024",
                 "RuntimeMaxSec=600",
+                "StandardInput=null",
+                "StandardOutput=journal",
+                "StandardError=journal",
                 "EnvironmentFile=/run/radiance-flow-scripts/01RUN-01JOB-7.env",
                 "PrivateNetwork=yes",
             ]
         );
         // every -p is a pair, and no value of the environment is in the argv
-        assert_eq!(argv.iter().filter(|a| *a == "-p").count(), 12);
+        assert_eq!(argv.iter().filter(|a| *a == "-p").count(), 15);
+        assert!(!argv.iter().any(|a| a == "--pipe" || a == "--pty"), "no stdio fd may go to PID 1");
         assert!(argv.iter().all(|a| !a.contains("s3cr3t") && !a.starts_with("--setenv")));
         // the command comes last, after `--`
         let dd = argv.iter().position(|a| a == "--").unwrap();
         assert_eq!(argv[dd + 1..], plan.command[..]);
+    }
+
+    #[test]
+    fn journalctl_argv_follows_the_unit() {
+        let argv = journalctl_argv(Path::new("/usr/bin/journalctl"), "flow-script-01JOB-7", 1_700_000_000);
+        assert_eq!(
+            argv,
+            [
+                "/usr/bin/journalctl",
+                "--follow",
+                "--output=cat",
+                "--no-tail",
+                "--all",
+                "--no-pager",
+                "--quiet",
+                "--since=@1700000000",
+                "_SYSTEMD_UNIT=flow-script-01JOB-7.service",
+            ]
+        );
     }
 
     #[test]
@@ -860,7 +920,7 @@ mod tests {
         let plan = p.plan(&cfg(), &layout());
         let argv = systemd_run_argv(Path::new("/usr/bin/systemd-run"), &cfg(), &user(), &layout(), &plan, 60);
         assert!(!props(&argv).iter().any(|p| p.starts_with("PrivateNetwork")));
-        assert_eq!(props(&argv).len(), 11);
+        assert_eq!(props(&argv).len(), 14);
         assert!(props(&argv).contains(&"RuntimeMaxSec=60"));
         let off = payload(r#"{"kind":"uses","step":"checkout","run_id":"01RUN"}"#).plan(&cfg(), &layout());
         let argv = systemd_run_argv(Path::new("/usr/bin/systemd-run"), &cfg(), &user(), &layout(), &off, 60);
@@ -958,7 +1018,11 @@ mod tests {
     fn runner_refuses_root_and_the_workers_own_user() {
         let c = cfg();
         let mk = |uid| HashMap::from([("flowscript".to_owned(), User { name: "flowscript".into(), uid, gid: 1, home: "/h".into() })]);
-        let sys = Launcher::Systemd { systemd_run: "/usr/bin/systemd-run".into(), systemctl: "/usr/bin/systemctl".into() };
+        let sys = Launcher::Systemd {
+            systemd_run: "/usr/bin/systemd-run".into(),
+            systemctl: "/usr/bin/systemctl".into(),
+            journalctl: "/usr/bin/journalctl".into(),
+        };
         if first_existing(&["/usr/bin/chown", "/bin/chown"]).is_some() {
             assert!(ScriptRunner::new(&c, &mk(0), sys.clone(), 0).unwrap_err().to_string().contains("root"));
             assert!(ScriptRunner::new(&c, &mk(1500), sys.clone(), 1500).unwrap_err().to_string().contains("runs as"));

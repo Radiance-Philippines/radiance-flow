@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use radiance_flow_client::{Handler, JobCtx, JobResult};
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::process::Command;
+use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
 use tokio::time::{Instant, MissedTickBehavior};
 
@@ -20,11 +20,16 @@ use crate::config::{Config, JobConfig};
 use crate::outputs::{OUTPUTS_MAX, outputs_size, parse_outputs};
 use crate::params::{Param, validate_params};
 use crate::passwd::{User, current_ids};
-use crate::scripts::{Launch, Launcher, Payload, ScriptRunner, Stopper, timeout_seconds};
+use crate::scripts::{Follower, Launch, Launcher, Payload, ScriptRunner, Stopper, timeout_seconds};
 use crate::{Result, err};
 
 /// Logs go out every 500 ms or 8 KB.
 const LOG_CHUNK: usize = 8 * 1024;
+/// After the step's unit is gone, the journal follower is read until it has been quiet this long (journald batches
+/// what `journalctl --follow` sees for up to 0.5 s, measured 0.1 to 0.5 s on ribs02)...
+const JOURNAL_IDLE: Duration = Duration::from_millis(800);
+/// ...and for at most this long, then it is killed.
+const JOURNAL_DRAIN: Duration = Duration::from_millis(2500);
 const LOG_EVERY: Duration = Duration::from_millis(500);
 /// The result keeps the last 64 KB of the log.
 const TAIL_MAX: usize = 64 * 1024;
@@ -281,7 +286,7 @@ impl Worker {
             return JobResult::Retry(format!("cannot prepare the job directory: {e}"));
         }
         let plan = build_plan(job, user, &params, &files, &meta, self.setpriv.as_deref(), &self.lang);
-        let result = self.supervise(ctx, job.timeout, plan, Some(&files.checkpoint), &files.output, None).await;
+        let result = self.supervise(ctx, job.timeout, plan, Some(&files.checkpoint), &files.output, Aux::default()).await;
         if let Err(e) = std::fs::remove_dir_all(&dir) {
             tracing::warn!(job = %job_id, "cannot remove {}: {e}", dir.display());
         }
@@ -315,10 +320,10 @@ impl Worker {
         let now = now_ms();
         let timeout_s = timeout_seconds(ctx.deadline_ms(), now);
         // RuntimeMaxSec is a backstop a few seconds after the worker's own timer, so the worker reports the timeout
-        let Launch { program, args, env, cwd, stopper } =
+        let Launch { program, args, env, cwd, stopper, follower } =
             runner.launch(&layout, &plan, timeout_s + self.cfg.kill_grace + 5);
         let prepared = Prepared { program, args, env, cwd };
-        let result = self.supervise(ctx, timeout_s, prepared, None, &layout.output, stopper).await;
+        let result = self.supervise(ctx, timeout_s, prepared, None, &layout.output, Aux { stopper, follower }).await;
         runner.finish(&layout, &plan);
         result
     }
@@ -411,8 +416,37 @@ impl Worker {
         plan: Prepared,
         checkpoint: Option<&Path>,
         output: &Path,
-        stopper: Option<Stopper>,
+        aux: Aux,
     ) -> JobResult {
+        let Aux { stopper, follower } = aux;
+        // The log follower starts first, so nothing the step prints can be missed. It is killed in every path out of
+        // here (`kill_on_drop` covers an early return or a dropped future).
+        let (log_tx, mut log_rx) = mpsc::channel::<Vec<u8>>(64);
+        let mut journal: Option<Child> = None;
+        if let Some(f) = &follower {
+            let mut jc = Command::new(&f.program);
+            jc.args(&f.args)
+                .env_clear()
+                .env("PATH", PATH)
+                .current_dir("/")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .process_group(0)
+                .kill_on_drop(true);
+            match jc.spawn() {
+                Ok(mut c) => {
+                    if let Some(o) = c.stdout.take() {
+                        spawn_reader(o, log_tx.clone());
+                    }
+                    journal = Some(c);
+                }
+                Err(e) => {
+                    tracing::error!(job = %ctx.job().id, "cannot start {}: {e}", f.program.display());
+                    return JobResult::Retry(format!("cannot follow the step's log: {e}"));
+                }
+            }
+        }
         let mut cmd = Command::new(&plan.program);
         cmd.args(&plan.args)
             .env_clear()
@@ -433,7 +467,6 @@ impl Worker {
         let Some(pgid) = child.id() else {
             return JobResult::Retry("the command ended before it could be watched".into());
         };
-        let (log_tx, mut log_rx) = mpsc::channel::<Vec<u8>>(64);
         if let Some(o) = child.stdout.take() {
             spawn_reader(o, log_tx.clone());
         }
@@ -469,10 +502,7 @@ impl Worker {
                 s = child.wait() => break s,
                 chunk = log_rx.recv(), if !readers_done => match chunk {
                     Some(c) => {
-                        tail.extend(&c);
-                        let over = tail.len().saturating_sub(TAIL_MAX);
-                        tail.drain(..over);
-                        pending.extend_from_slice(&c);
+                        absorb(&mut tail, &mut pending, &c);
                         flush(ctx, &mut pending, false).await;
                     }
                     None => readers_done = true,
@@ -498,15 +528,34 @@ impl Worker {
             }
         };
 
-        // The command is gone. Collect what it wrote; a grandchild that keeps the pipes open is killed.
+        // The command is gone. The journal follower never ends by itself: read it for a short drain (until it has been
+        // quiet for `JOURNAL_IDLE`, at most `JOURNAL_DRAIN`), then kill it and wait for it, so it cannot hang the job.
+        if let Some(mut j) = journal.take() {
+            let end = Instant::now() + JOURNAL_DRAIN;
+            loop {
+                let left = end.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                match tokio::time::timeout(left.min(JOURNAL_IDLE), log_rx.recv()).await {
+                    Ok(Some(c)) => {
+                        absorb(&mut tail, &mut pending, &c);
+                        flush(ctx, &mut pending, false).await;
+                    }
+                    Ok(None) | Err(_) => break,
+                }
+            }
+            let _ = j.start_kill();
+            if tokio::time::timeout(Duration::from_secs(2), j.wait()).await.is_err() {
+                tracing::warn!(job = %ctx.job().id, "journalctl did not exit after the kill");
+            }
+        }
+        // Collect what it wrote; a grandchild that keeps the pipes open is killed.
         let mut lingering = false;
         while !readers_done {
             match tokio::time::timeout(Duration::from_secs(2), log_rx.recv()).await {
                 Ok(Some(c)) => {
-                    tail.extend(&c);
-                    let over = tail.len().saturating_sub(TAIL_MAX);
-                    tail.drain(..over);
-                    pending.extend_from_slice(&c);
+                    absorb(&mut tail, &mut pending, &c);
                     flush(ctx, &mut pending, false).await;
                 }
                 Ok(None) => readers_done = true,
@@ -520,10 +569,7 @@ impl Worker {
             self.kill_now(pgid, stopper.as_ref()).await;
         }
         while let Ok(c) = log_rx.try_recv() {
-            tail.extend(&c);
-            let over = tail.len().saturating_sub(TAIL_MAX);
-            tail.drain(..over);
-            pending.extend_from_slice(&c);
+            absorb(&mut tail, &mut pending, &c);
         }
         flush(ctx, &mut pending, true).await;
         if let Some(path) = checkpoint {
@@ -544,10 +590,25 @@ impl Worker {
     }
 }
 
+/// What only a systemd script step has: how to stop its unit, and the process that follows its log.
+#[derive(Debug, Default)]
+struct Aux {
+    stopper: Option<Stopper>,
+    follower: Option<Follower>,
+}
+
 #[derive(Debug, Clone, Copy)]
 enum Stop {
     Cancel,
     Timeout(Duration),
+}
+
+/// Adds a chunk of log to the pending batch and to the output tail (the last `TAIL_MAX` bytes).
+fn absorb(tail: &mut VecDeque<u8>, pending: &mut Vec<u8>, c: &[u8]) {
+    tail.extend(c);
+    let over = tail.len().saturating_sub(TAIL_MAX);
+    tail.drain(..over);
+    pending.extend_from_slice(c);
 }
 
 fn now_ms() -> u64 {
@@ -666,6 +727,18 @@ type = "int"
 
     fn meta() -> JobMeta {
         JobMeta { id: "01JOB".into(), name: "ribs.backup".into(), attempt: 2, fence: 99 }
+    }
+
+    #[test]
+    fn systemd_run_wait_statuses_map_to_outcomes() {
+        // `systemd-run --wait` exits with the unit's code; a unit killed by a signal or by RuntimeMaxSec gives 1, and a
+        // failed spawn (bad USER=) 217: all retry. Only a unit's own sysexits 64..=78 (but 75) are final.
+        for code in [1, 217] {
+            assert!(matches!(classify_exit(Some(code), None), Outcome::Retry(_)), "{code}");
+        }
+        assert!(matches!(classify_exit(Some(75), None), Outcome::Retry(_)));
+        assert!(matches!(classify_exit(Some(65), None), Outcome::Fail(_)));
+        assert_eq!(classify_exit(Some(0), None), Outcome::Ok);
     }
 
     #[test]
