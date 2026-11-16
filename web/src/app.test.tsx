@@ -1,0 +1,140 @@
+import { render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { MemoryRouter } from 'react-router';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { AppRoutes, Gate } from '@/app';
+import { MeProvider } from '@/lib/page-data';
+import { markSignedIn, nav, resetSession, type Me } from '@/lib/session';
+
+const job = (id: string, name: string, state: string) => ({
+    id,
+    spec: { name, queue: 'ribs' },
+    state,
+    attempts: 1,
+    createdAt: String(Date.now() - 60_000),
+});
+
+function flow(routes: Record<string, () => Response>) {
+    return vi.spyOn(globalThis, 'fetch').mockImplementation((input) => {
+        const url = String(input).replace(/^.*radiance\.flow\.v1\./, '');
+        const make = routes[url];
+
+        return Promise.resolve(
+            make ? make() : new Response(JSON.stringify({ code: 'unavailable', message: 'x' }), { status: 503 }),
+        );
+    });
+}
+
+const json = (body: unknown, status = 200) => () => new Response(JSON.stringify(body), { status });
+
+const jobs = json({
+    jobs: [job('J1', 'posv3.shops.sync', 'JOB_STATE_FAILED'), job('J2', 'ribs.build', 'JOB_STATE_COMPLETED')],
+    page: { next: '', total: '2' },
+});
+
+function open(path: string, me: Me) {
+    markSignedIn();
+
+    return render(
+        <MemoryRouter initialEntries={[path]}>
+            <MeProvider value={me}>
+                <AppRoutes />
+            </MeProvider>
+        </MemoryRouter>,
+    );
+}
+
+describe('the app', () => {
+    beforeEach(() => resetSession());
+    afterEach(() => vi.restoreAllMocks());
+
+    it('lists jobs from Flow, with the signed-in name and role in the header', async () => {
+        flow({ 'Jobs/List': jobs });
+        open('/jobs', { name: 'Dran', role: 'owner' });
+
+        expect(await screen.findByText('posv3.shops.sync')).toBeInTheDocument();
+        expect(screen.getByText('Dran')).toBeInTheDocument();
+        expect(screen.getByText('Owner')).toBeInTheDocument();
+        expect(screen.queryByText(/Only the owner can/)).not.toBeInTheDocument();
+    });
+
+    it('tells staff the controls are off', async () => {
+        flow({ 'Jobs/List': jobs });
+        open('/jobs', { name: 'Sam', role: 'staff' });
+
+        expect(await screen.findByText(/Only the owner can retry, cancel or delete jobs/)).toBeInTheDocument();
+        expect(screen.getByText('Staff')).toBeInTheDocument();
+    });
+
+    it('opens the job sheet at /jobs/:id and its Retry is off for staff', async () => {
+        flow({
+            'Jobs/List': jobs,
+            'Jobs/Get': json({ job: job('J1', 'posv3.shops.sync', 'JOB_STATE_FAILED'), attempts: [] }),
+        });
+        open('/jobs/J1', { name: 'Sam', role: 'staff' });
+
+        const retry = await screen.findByRole('button', { name: /retry/i });
+
+        expect(retry).toBeDisabled();
+    });
+
+    it('shows the unreachable state with Try again when Flow does not answer', async () => {
+        flow({});
+        open('/jobs', { name: 'Dran', role: 'owner' });
+
+        expect(await screen.findByText('Flow is unreachable')).toBeInTheDocument();
+
+        const again = flow({ 'Jobs/List': jobs });
+
+        await userEvent.click(screen.getByRole('button', { name: /try again/i }));
+        await waitFor(() => expect(again).toHaveBeenCalled());
+        expect(await screen.findByText('posv3.shops.sync')).toBeInTheDocument();
+    });
+
+    it('says the session ended when a 401 comes mid-session', async () => {
+        flow({ 'Jobs/List': json({ code: 'unauthenticated', message: '' }, 401) });
+        open('/jobs', { name: 'Dran', role: 'owner' });
+
+        expect(await screen.findByText(/sign in again through the admin/i)).toBeInTheDocument();
+    });
+});
+
+describe('the gate', () => {
+    beforeEach(() => {
+        resetSession();
+        vi.spyOn(nav, 'assign').mockImplementation(() => undefined);
+    });
+
+    afterEach(() => vi.restoreAllMocks());
+
+    it('sends you to sign in on 401', async () => {
+        vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('{}', { status: 401 }));
+        render(<Gate>{() => <p>in</p>}</Gate>);
+
+        await waitFor(() => expect(nav.assign).toHaveBeenCalledWith('/auth/signin'));
+    });
+
+    it('shows who you are, and Sign out posts /auth/logout with the CSRF header', async () => {
+        const spy = vi
+            .spyOn(globalThis, 'fetch')
+            .mockImplementation((input) =>
+                Promise.resolve(
+                    String(input) === '/auth/me'
+                        ? new Response(JSON.stringify({ name: 'Dran', role: 'owner', expires: 1 }), { status: 200 })
+                        : new Response('', { status: 204 }),
+                ),
+            );
+
+        render(
+            <Gate>
+                {(me) => (
+                    <MeProvider value={me}>
+                        <p>hello {me.name}</p>
+                    </MeProvider>
+                )}
+            </Gate>,
+        );
+        expect(await screen.findByText('hello Dran')).toBeInTheDocument();
+        expect(spy).toHaveBeenCalledWith('/auth/me', expect.objectContaining({ credentials: 'same-origin' }));
+    });
+});

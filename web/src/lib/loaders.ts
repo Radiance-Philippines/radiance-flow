@@ -1,0 +1,261 @@
+/*
+ * What each page loads: the admin's controllers' `index`/`show` methods, in the browser. A loader gets the route's
+ * params and the query string and gives `now` (props known at once) and `deferred` (props read from Flow after the
+ * page shows: a skeleton meanwhile, and `{error, offline}` if Flow refuses or can't be reached).
+ */
+import { filled } from '@/lib/actions';
+import { api } from '@/lib/api';
+import { applied, listQuery, paginateRows } from '@/lib/listquery';
+import { pager } from '@/lib/pager';
+import type { LiveLine } from '@/components/flow/types';
+
+type Any = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
+
+export type LoaderCtx = { params: Record<string, string | undefined>; search: URLSearchParams };
+
+export type Loaded = {
+    now: Record<string, unknown>;
+    deferred: Record<string, (() => Promise<unknown>) | null>;
+};
+
+export type Loader = (ctx: LoaderCtx) => Loaded;
+
+export const JOB_TABS = {
+    recent: {},
+    pending: { state: 'JOB_STATE_PENDING' },
+    running: { state: 'JOB_STATE_RUNNING' },
+    completed: { state: 'JOB_STATE_COMPLETED' },
+    failed: { state: 'JOB_STATE_FAILED' },
+    silenced: { silenced: true },
+} as const;
+
+export type JobTab = keyof typeof JOB_TABS;
+
+export const STARTER =
+    'name: my-pipeline\ndescription: What this pipeline does\nparams:\n  target:\n    type: string\n    default: demo\nsteps:\n  build:\n    job: example.build\n  deploy:\n    needs: [build]\n    job: example.deploy\n';
+
+const slimJob = (job: Any): Any => {
+    if (job.spec) delete job.spec.payload;
+    delete job.checkpoint;
+
+    return job;
+};
+
+const slimRun = (run: Any): Any => {
+    delete run.triggerBody;
+
+    return run;
+};
+
+const param = (search: URLSearchParams, key: string): string | null => {
+    const v = search.get(key);
+
+    return v !== null && v !== '' ? v : null;
+};
+
+export const overview: Loader = () => ({
+    now: {},
+    deferred: {
+        data: async () => {
+            const [ov, metrics, alerts] = await Promise.all([
+                api<Any>('Monitor/Overview'),
+                api<Any>('Monitor/Metrics', { kind: 'queue', from: Date.now() - 3_600_000 }),
+                api<Any>('Monitor/Alerts', { openOnly: true, page: { size: 100 } }),
+            ]);
+
+            return { overview: ov, metrics: metrics.points ?? [], alerts: alerts.alerts ?? [] };
+        },
+    },
+});
+
+export const jobs: Loader = ({ search }) => {
+    const asked = search.get('state') ?? '';
+    const tab: JobTab = asked in JOB_TABS ? (asked as JobTab) : 'recent';
+    const list = listQuery(search);
+
+    return {
+        now: { tab },
+        deferred: {
+            jobs: () =>
+                pager.page<Any>(list, 'Jobs/List', filled({ ...JOB_TABS[tab], search: list.search }), 'jobs', slimJob),
+        },
+    };
+};
+
+export const pipelines: Loader = ({ search }) => {
+    const view = search.get('view') === 'runs' ? 'runs' : 'pipelines';
+    const list = listQuery(search, { prefix: view === 'runs' ? 'runs_' : '' });
+
+    return {
+        now: { view, pipelines: null, runs: null },
+        deferred: (view === 'runs'
+            ? { runs: () => pager.page<Any>(list, 'Pipelines/ListRuns', {}, 'runs', slimRun) }
+                : {
+                      pipelines: () =>
+                          pager.page<Any>(
+                              list,
+                              'Pipelines/List',
+                              filled({ search: list.search }),
+                              'pipelines',
+                              (p) => {
+                                  delete p.yaml;
+
+                                  return p;
+                              },
+                          ),
+                  }) as Loaded['deferred'],
+    };
+};
+
+export const pipelineNew: Loader = () => ({
+    now: { name: null, starter: STARTER, pipeline: null, runs: null },
+    deferred: {},
+});
+
+export const pipeline: Loader = ({ params, search }) => {
+    const name = params.name ?? '';
+    const list = listQuery(search, { prefix: 'runs_' });
+
+    return {
+        now: { name, starter: STARTER },
+        deferred: {
+            pipeline: () => api<Any>('Pipelines/Get', { name }),
+            runs: () => pager.page<Any>(list, 'Pipelines/ListRuns', { pipeline: name }, 'runs', slimRun),
+        },
+    };
+};
+
+export const run: Loader = ({ params }) => ({
+    now: { id: params.id ?? '' },
+    deferred: { run: () => api<Any>('Pipelines/GetRun', { id: params.id ?? '' }) },
+});
+
+export const schedules: Loader = ({ search }) => {
+    const list = listQuery(search, { prefix: 'schedules_' });
+    const history = listQuery(search, { prefix: 'history_' });
+    const selected = param(search, 'history');
+
+    return {
+        now: { selected },
+        deferred: {
+            schedules: () => pager.page<Any>(list, 'Schedules/List', {}, 'schedules'),
+            history:
+                selected === null
+                    ? null
+                    : () => pager.page<Any>(history, 'Schedules/History', { name: selected }, 'fires'),
+        },
+    };
+};
+
+export const webhooks: Loader = ({ search }) => {
+    const hooks = listQuery(search, { prefix: 'hooks_' });
+    const outbound = listQuery(search, { prefix: 'outbound_' });
+    const deliveries = listQuery(search, { prefix: 'deliveries_' });
+    const hook = param(search, 'hook');
+    const isOut = search.get('direction') === 'outbound';
+
+    return {
+        now: { hook, direction: isOut ? 'outbound' : 'inbound' },
+        deferred: {
+            hooks: () => pager.page<Any>(hooks, 'Hooks/List', {}, 'hooks'),
+            outbound: () => pager.page<Any>(outbound, 'Hooks/ListOutbound', {}, 'webhooks'),
+            deliveries:
+                hook === null
+                    ? null
+                    : () =>
+                          pager.page<Any>(
+                              deliveries,
+                              'Hooks/Deliveries',
+                              filled({ hookId: hook, outbound: isOut ? true : null }),
+                              'deliveries',
+                          ),
+        },
+    };
+};
+
+export const events: Loader = ({ search }) => {
+    const topics = listQuery(search, { prefix: 'topics_' });
+    const subs = listQuery(search, { prefix: 'subs_' });
+    const topic = param(search, 'topic');
+
+    return {
+        now: { topic },
+        deferred: {
+            topics: () => pager.page<Any>(topics, 'Events/ListTopics', {}, 'topics'),
+            subscriptions: () =>
+                pager.page<Any>(subs, 'Events/ListSubscriptions', filled({ topic }), 'subscriptions'),
+        },
+    };
+};
+
+export const runners: Loader = ({ search }) => {
+    const list = listQuery(search, { perPage: 25 });
+
+    return {
+        now: {},
+        deferred: {
+            runners: () => pager.page<Any>(list, 'Monitor/Runners', filled({ search: list.search }), 'runners'),
+        },
+    };
+};
+
+export const runner: Loader = ({ params, search }) => {
+    const id = params.id ?? '';
+    const jobs = listQuery(search, { prefix: 'jobs_' });
+
+    return {
+        now: { id },
+        deferred: {
+            detail: () => api<Any>('Monitor/Runner', { id }),
+            // Jobs/List names a runner by its name
+            jobs: async () => {
+                const found = ((await api<Any>('Monitor/Runner', { id })).runner ?? {}) as Any;
+
+                return pager.page<Any>(jobs, 'Jobs/List', { runner: String(found.name ?? id) }, 'jobs', slimJob);
+            },
+        },
+    };
+};
+
+export const register: Loader = () => ({ now: {}, deferred: {} });
+
+const LIVE_SORTS = {
+    app: 'app',
+    topic: 'topic',
+    key: 'key',
+    lines: 'lines',
+    people: 'people',
+    buffered: 'buffered',
+    lastAt: 'lastAt',
+};
+
+export const liveLines: Loader = ({ search }) => {
+    const list = listQuery(search, { sorts: LIVE_SORTS });
+
+    return {
+        now: {},
+        deferred: {
+            data: async () => {
+                const answer = await api<Any>('Monitor/LiveLines');
+                const rows: LiveLine[] = ((answer.lines ?? []) as Any[]).map((r) => ({
+                    app: String(r.app ?? ''),
+                    topic: String(r.topic ?? ''),
+                    key: String(r.key ?? ''),
+                    lines: Number(r.lines ?? 0) || 0,
+                    people: Number(r.people ?? 0) || 0,
+                    buffered: Number(r.buffered ?? 0) || 0,
+                    lastOffset: String(r.lastOffset ?? '0'),
+                    lastAt: Number(r.lastAt ?? 0) || 0,
+                }));
+
+                return {
+                    lines: paginateRows(list, rows as unknown as Any[], ['app', 'topic', 'key']),
+                    total: Number(answer.total ?? 0) || 0,
+                    cap: Number(answer.cap ?? 0) || 0,
+                };
+            },
+        },
+    };
+};
+
+export { applied };
