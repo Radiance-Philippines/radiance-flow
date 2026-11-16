@@ -125,8 +125,8 @@ impl Payload {
             if k.starts_with("FLOW_") || k == "HOME" || k == "DENO_DIR" {
                 return Err(format!("env name {k:?} is reserved for the worker"));
             }
-            if v.contains('\0') || v.len() > MAX_ENV_VALUE {
-                return Err(format!("env {k:?} has a NUL byte or is over {MAX_ENV_VALUE} bytes"));
+            if v.contains(['\0', '\n']) || v.len() > MAX_ENV_VALUE {
+                return Err(format!("env {k:?} has a NUL byte, a newline or is over {MAX_ENV_VALUE} bytes"));
             }
             total += k.len() + v.len();
         }
@@ -151,8 +151,8 @@ impl Payload {
                     if !upper.insert(k.to_ascii_uppercase()) {
                         return Err(format!("with key {k:?} collides with another (they become FLOW_WITH_<KEY>)"));
                     }
-                    if v.contains('\0') || v.len() > MAX_ENV_VALUE {
-                        return Err(format!("with {k:?} has a NUL byte or is over {MAX_ENV_VALUE} bytes"));
+                    if v.contains(['\0', '\n']) || v.len() > MAX_ENV_VALUE {
+                        return Err(format!("with {k:?} has a NUL byte, a newline or is over {MAX_ENV_VALUE} bytes"));
                     }
                     total += k.len() + v.len();
                 }
@@ -202,6 +202,8 @@ pub struct Layout {
     pub deno: PathBuf,
     /// `$FLOW_OUTPUT` of this attempt.
     pub output: PathBuf,
+    /// The step's environment for systemd's `EnvironmentFile=` (root-only, deleted when the step ends).
+    pub envfile: PathBuf,
     /// `<job id>-<fence>`: names this attempt's unit and files.
     pub tag: String,
 }
@@ -214,6 +216,7 @@ impl Layout {
             home: run.join("home"),
             deno: run.join("deno"),
             output: run.join(format!("out-{tag}")),
+            envfile: run.join(format!("env-{tag}")),
             run,
             tag: tag.to_owned(),
         }
@@ -313,8 +316,25 @@ impl Payload {
     }
 }
 
-/// The exact `systemd-run` command line (program first). Environment values are not in it: `--setenv=NAME` takes the
-/// value from systemd-run's own environment, so a secret never shows in `ps`.
+/// The step's environment in systemd's `EnvironmentFile=` syntax: `NAME='value'`, single-quoted so nothing inside is
+/// interpreted, with each `'` written as `'\''` (close, escaped quote, reopen). Values with a newline or NUL are
+/// refused (the payload check already does).
+pub fn environment_file(env: &[(String, String)]) -> std::result::Result<String, String> {
+    let mut out = String::new();
+    for (k, v) in env {
+        if v.contains(['\0', '\n']) {
+            return Err(format!("env {k:?} has a newline or NUL byte"));
+        }
+        out.push_str(k);
+        out.push_str("='");
+        out.push_str(&v.replace('\'', "'\\''"));
+        out.push_str("'\n");
+    }
+    Ok(out)
+}
+
+/// The exact `systemd-run` command line (program first). Environment values are not in it, and neither is `--setenv`:
+/// they are in the step's `EnvironmentFile=` (root-only, read by PID 1), so neither `ps` nor `systemctl show` has them.
 pub fn systemd_run_argv(
     systemd_run: &Path,
     cfg: &ScriptsConfig,
@@ -346,15 +366,13 @@ pub fn systemd_run_argv(
         format!("TasksMax={}", cfg.tasks_max),
         format!("RuntimeMaxSec={runtime_max_sec}"),
     ];
+    props.push(format!("EnvironmentFile={}", path_str(&layout.envfile)));
     if !plan.network {
         props.push("PrivateNetwork=yes".into());
     }
     for p in props {
         a.push("-p".into());
         a.push(p);
-    }
-    for (k, _) in &plan.env {
-        a.push(format!("--setenv={k}"));
     }
     a.push("--".into());
     a.extend(plan.command.iter().cloned());
@@ -493,6 +511,11 @@ impl ScriptRunner {
             write(path, text.as_bytes(), 0o644)?;
         }
         write(&layout.output, b"", 0o600)?;
+        if matches!(self.launcher, Launcher::Systemd { .. }) {
+            // root's, mode 0600, in the root-owned run folder: only PID 1 reads it
+            let text = environment_file(&plan.env).map_err(err)?;
+            write(&layout.envfile, text.as_bytes(), 0o600)?;
+        }
         if as_root {
             new_dirs.push(layout.output.clone());
             self.chown_to_user(&new_dirs).await?;
@@ -518,6 +541,7 @@ impl ScriptRunner {
             let _ = std::fs::remove_file(path);
         }
         let _ = std::fs::remove_file(&layout.output);
+        let _ = std::fs::remove_file(&layout.envfile);
         touch(&layout.run);
     }
 
@@ -529,7 +553,8 @@ impl ScriptRunner {
                 Launch {
                     program: systemd_run.clone(),
                     args: argv[1..].to_vec(),
-                    env: plan.env.clone(),
+                    // the step's environment goes in the EnvironmentFile; systemd-run itself needs none
+                    env: Vec::new(),
                     cwd: self.cfg.work_root.clone(),
                     stopper: Some(Stopper { systemctl: systemctl.clone(), unit: layout.unit() }),
                 }
@@ -810,16 +835,13 @@ mod tests {
                 "CPUQuota=200%",
                 "TasksMax=1024",
                 "RuntimeMaxSec=600",
+                "EnvironmentFile=/srv/build/flow-scripts/01RUN/env-01JOB-7",
                 "PrivateNetwork=yes",
             ]
         );
         // every -p is a pair, and no value of the environment is in the argv
-        assert_eq!(argv.iter().filter(|a| *a == "-p").count(), 11);
-        assert!(argv.iter().all(|a| !a.contains("s3cr3t")));
-        assert!(argv.contains(&"--setenv=SECRET".to_owned()));
-        for k in ["PATH", "HOME", "FLOW_OUTPUT", "FLOW_RUN_ID", "FLOW_WORKSPACE"] {
-            assert!(argv.contains(&format!("--setenv={k}")), "{k}");
-        }
+        assert_eq!(argv.iter().filter(|a| *a == "-p").count(), 12);
+        assert!(argv.iter().all(|a| !a.contains("s3cr3t") && !a.starts_with("--setenv")));
         // the command comes last, after `--`
         let dd = argv.iter().position(|a| a == "--").unwrap();
         assert_eq!(argv[dd + 1..], plan.command[..]);
@@ -831,7 +853,7 @@ mod tests {
         let plan = p.plan(&cfg(), &layout());
         let argv = systemd_run_argv(Path::new("/usr/bin/systemd-run"), &cfg(), &user(), &layout(), &plan, 60);
         assert!(!props(&argv).iter().any(|p| p.starts_with("PrivateNetwork")));
-        assert_eq!(props(&argv).len(), 10);
+        assert_eq!(props(&argv).len(), 11);
         assert!(props(&argv).contains(&"RuntimeMaxSec=60"));
         let off = payload(r#"{"kind":"uses","step":"checkout","run_id":"01RUN"}"#).plan(&cfg(), &layout());
         let argv = systemd_run_argv(Path::new("/usr/bin/systemd-run"), &cfg(), &user(), &layout(), &off, 60);
@@ -848,6 +870,65 @@ mod tests {
         let argv = systemd_run_argv(Path::new("/usr/bin/systemd-run"), &c, &user(), &layout(), &plan, 5);
         let ps = props(&argv);
         assert!(ps.contains(&"MemoryMax=512M") && ps.contains(&"CPUQuota=50%") && ps.contains(&"TasksMax=64"));
+    }
+
+    /// systemd's parser for the value part of `NAME=value` lines, for the cases `environment_file` writes: unquoted
+    /// text, `'...'` (literal), and a backslash escaping the next character outside quotes.
+    fn systemd_parse(text: &str) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for line in text.lines() {
+            let (k, rest) = line.split_once('=').unwrap();
+            let (mut v, mut quoted, mut esc) = (String::new(), false, false);
+            for c in rest.chars() {
+                if esc {
+                    v.push(c);
+                    esc = false;
+                } else if quoted {
+                    if c == '\'' {
+                        quoted = false;
+                    } else {
+                        v.push(c);
+                    }
+                } else if c == '\\' {
+                    esc = true;
+                } else if c == '\'' {
+                    quoted = true;
+                } else {
+                    v.push(c);
+                }
+            }
+            assert!(!quoted && !esc);
+            out.push((k.to_owned(), v));
+        }
+        out
+    }
+
+    #[test]
+    fn environment_file_round_trips() {
+        let env: Vec<(String, String)> = [
+            ("A", "plain"),
+            ("B", "with space  and\ttab"),
+            ("C", "it's \"quoted\" 'twice'"),
+            ("D", "$HOME ${X} `cmd` $(cmd) % #not-a-comment"),
+            ("E", "back\\slash \\' end\\"),
+            ("F", ""),
+            ("G", "'"),
+        ]
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect();
+        let text = environment_file(&env).unwrap();
+        assert_eq!(text.lines().count(), env.len());
+        assert_eq!(systemd_parse(&text), env);
+        assert!(environment_file(&[("A".into(), "a\nb".into())]).is_err());
+        assert!(environment_file(&[("A".into(), "a\0b".into())]).is_err());
+    }
+
+    #[test]
+    fn newline_values_are_refused_in_the_payload() {
+        let bad = |j: &str| Payload::parse(j.as_bytes()).unwrap_err();
+        assert!(bad(r#"{"kind":"run","script":"x","run_id":"r","env":{"A":"a\nb"}}"#).contains("newline"));
+        assert!(bad(r#"{"kind":"uses","step":"tar","with":{"a":"a\nb"},"run_id":"r"}"#).contains("newline"));
     }
 
     #[test]
@@ -897,8 +978,9 @@ mod tests {
         assert_eq!(std::fs::read_to_string(l1.script(Shell::Bash)).unwrap(), "echo hi");
         assert!(l1.output.is_file());
         std::fs::write(l1.ws.join("kept"), "x").unwrap();
+        assert!(!l1.envfile.exists(), "the direct launcher passes env directly, no file");
         r.finish(&l1, &plan1);
-        assert!(!l1.script(Shell::Bash).exists() && !l1.output.exists());
+        assert!(!l1.script(Shell::Bash).exists() && !l1.output.exists() && !l1.envfile.exists());
         // the second step of the same run sees the first one's workspace
         let l2 = Layout::new(&c.work_root, "01RUN", "B-1");
         r.prepare(&l2, &p.plan(&c, &l2)).await.unwrap();

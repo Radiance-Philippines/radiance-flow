@@ -355,10 +355,40 @@ echo "id=$(id -u)" >> "$FLOW_OUTPUT"
     assert!(r2.ok, "{r2:?}");
     assert!(r2.outputs["ifaces"].trim() != "lo", "network: true keeps the host's interfaces: {}", r2.outputs["ifaces"]);
 
+    // the environment is not readable through `systemctl show` while the step runs, but the script has it
+    let secret = "tOpS3cretValue-9z";
+    let script = "echo \"sec=$SECRETX\" >> \"$FLOW_OUTPUT\"\ntouch ready\nsleep 4";
+    assign_live(&h, "01SE", "flow.run", 4, &run_payload("01SBRUN", script, &serde_json::json!({"SECRETX": secret})), 0).await;
+    let ready = work_root.join("01SBRUN/ws/ready");
+    for _ in 0..200 {
+        if ready.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(ready.exists(), "the step did not start");
+    let show = std::process::Command::new("systemctl")
+        .args(["show", "-p", "Environment", "-p", "EnvironmentFiles", "flow-script-01SE-4.service"])
+        .output()
+        .unwrap();
+    let shown = String::from_utf8_lossy(&show.stdout).to_string();
+    assert!(!shown.is_empty() && !shown.contains(secret), "systemctl show leaks the value: {shown}");
+    let ps = std::process::Command::new("ps").args(["-eo", "args"]).output().unwrap();
+    assert!(!String::from_utf8_lossy(&ps.stdout).contains(secret), "ps shows the value");
+    h.state.wait("the 4th result", |s| s.results().len() == 4).await;
+    let r4 = result_of(&h, "01SE");
+    assert!(r4.ok, "{r4:?}");
+    assert_eq!(r4.outputs["sec"], secret);
+    let left: Vec<String> = std::fs::read_dir(work_root.join("01SBRUN"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(left.iter().all(|n| !n.starts_with("env-")), "the env file is gone: {left:?}");
+
     // a timeout stops the transient unit
     let script = "sleep 300";
-    assign_live(&h, "01SD", "flow.run", 3, &run_payload("01SBRUN", script, &serde_json::json!({})), now_ms() + 3000).await;
-    h.state.wait("the third result", |s| s.results().len() == 3).await;
+    assign_live(&h, "01SD", "flow.run", 5, &run_payload("01SBRUN", script, &serde_json::json!({})), now_ms() + 3000).await;
+    h.state.wait("the third result", |s| s.results().len() == 5).await;
     let r3 = result_of(&h, "01SD");
     assert!(!r3.ok && r3.error.starts_with("timed out after"), "{r3:?}");
     tokio::time::sleep(Duration::from_secs(1)).await;
