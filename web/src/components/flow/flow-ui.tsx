@@ -160,6 +160,11 @@ export function TilesSkeleton({ tiles = 6 }: { tiles?: number }) {
 export function Unavailable({ answer }: { answer: FlowError }) {
     const [busy, setBusy] = useState(false);
 
+    // the session ended: the notice at the top says so, nothing else to show here
+    if (answer.ended) {
+        return null;
+    }
+
     if (answer.denied) {
         return (
             <Callout tone="info" icon={Lock} title="You can’t see this">

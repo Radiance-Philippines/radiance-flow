@@ -28,8 +28,8 @@ export function Header() {
     const [busy, setBusy] = useState(false);
 
     return (
-        <header className="flex items-center justify-between gap-3 border-b bg-card px-4 py-2.5 md:px-6">
-            <a href="/" className="flex items-center gap-2 text-sm font-semibold">
+        <header className="flex items-center justify-between gap-2 border-b bg-card px-4 py-2.5 md:px-6">
+            <a href="/" className="flex shrink-0 items-center gap-2 text-sm font-semibold whitespace-nowrap">
                 <span className="grid size-8 place-items-center rounded-xl bg-[#f38a35] text-[#1b1d21]">
                     <Workflow className="size-4" />
                 </span>
@@ -41,12 +41,12 @@ export function Header() {
                 </span>
             </a>
             {me && (
-                <div className="flex items-center gap-2" data-test="who">
-                    <span className="flex items-center gap-2 text-sm">
-                        <User className="size-4 text-muted-foreground" />
-                        <span className="max-w-32 truncate font-medium sm:max-w-56">{me.name}</span>
+                <div className="flex min-w-0 items-center gap-2" data-test="who">
+                    <span className="flex min-w-0 items-center gap-2 text-sm">
+                        <User className="size-4 shrink-0 text-muted-foreground" />
+                        <span className="max-w-16 truncate font-medium min-[480px]:max-w-32 sm:max-w-56">{me.name}</span>
                         <span
-                            className="inline-flex items-center gap-1 rounded-full border bg-muted px-2 py-0.5 text-xs font-medium text-muted-foreground"
+                            className="inline-flex shrink-0 items-center gap-1 rounded-full border bg-muted px-2 py-0.5 text-xs font-medium text-muted-foreground"
                             data-test="role"
                         >
                             <ShieldCheck className="size-3" />
@@ -56,13 +56,15 @@ export function Header() {
                     <Button
                         size="sm"
                         variant="outline"
+                        className="shrink-0"
+                        aria-label="Sign out"
                         disabled={busy}
                         onClick={() => {
                             setBusy(true);
                             void signOut();
                         }}
                     >
-                        <LogOut className="size-4" /> Sign out
+                        <LogOut className="size-4" /> <span className="hidden min-[480px]:inline">Sign out</span>
                     </Button>
                 </div>
             )}

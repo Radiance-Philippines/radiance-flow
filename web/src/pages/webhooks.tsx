@@ -711,6 +711,22 @@ export default function FlowWebhooks({
                                         <KeyRound className="size-4" /> Rotate
                                         secret
                                     </Button>
+                                    <Button
+                                        size="sm"
+                                        variant="outline"
+                                        disabled={!owner}
+                                        title={reason}
+                                        aria-label={`Delete ${h.name}`}
+                                        onClick={() =>
+                                            setDrop({
+                                                kind: 'hook',
+                                                id: h.id,
+                                                label: h.name ?? h.id,
+                                            })
+                                        }
+                                    >
+                                        <Trash2 className="size-4" /> Delete
+                                    </Button>
                                 </div>
                             </div>
                         )}

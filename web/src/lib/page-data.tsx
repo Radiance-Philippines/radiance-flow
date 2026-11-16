@@ -28,6 +28,7 @@ export const failure = (e: unknown) => ({
     error: plain(e),
     offline: e instanceof ApiError ? e.offline : false,
     denied: e instanceof ApiError ? e.denied : false,
+    ended: e instanceof ApiError ? e.code === 'unauthenticated' : false,
 });
 
 type Props = Record<string, unknown>;

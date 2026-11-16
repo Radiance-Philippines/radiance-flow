@@ -2,7 +2,7 @@ import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { AppRoutes, Gate } from '@/app';
+import { AppRoutes, Gate, Header } from '@/app';
 import { MeProvider } from '@/lib/page-data';
 import { markSignedIn, nav, resetSession, type Me } from '@/lib/session';
 
@@ -121,7 +121,7 @@ describe('the gate', () => {
                 Promise.resolve(
                     String(input) === '/auth/me'
                         ? new Response(JSON.stringify({ name: 'Dran', role: 'owner', expires: 1 }), { status: 200 })
-                        : new Response('', { status: 204 }),
+                        : new Response('', { status: 200 }),
                 ),
             );
 
@@ -136,5 +136,32 @@ describe('the gate', () => {
         );
         expect(await screen.findByText('hello Dran')).toBeInTheDocument();
         expect(spy).toHaveBeenCalledWith('/auth/me', expect.objectContaining({ credentials: 'same-origin' }));
+    });
+});
+
+describe('the header', () => {
+    beforeEach(() => {
+        resetSession();
+        vi.spyOn(nav, 'assign').mockImplementation(() => undefined);
+    });
+
+    afterEach(() => vi.restoreAllMocks());
+
+    it('Sign out posts /auth/logout with X-Flow-CSRF, then goes to /auth/signin', async () => {
+        const spy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('', { status: 200 }));
+
+        render(
+            <MeProvider value={{ name: 'Dran', role: 'owner' }}>
+                <Header />
+            </MeProvider>,
+        );
+        await userEvent.click(screen.getByRole('button', { name: /sign out/i }));
+
+        await waitFor(() => expect(nav.assign).toHaveBeenCalledWith('/auth/signin'));
+        const [url, init] = spy.mock.calls[0];
+
+        expect(url).toBe('/auth/logout');
+        expect(init?.method).toBe('POST');
+        expect(new Headers(init?.headers).get('X-Flow-CSRF')).toBe('1');
     });
 });

@@ -87,10 +87,11 @@ export const pipelines: Loader = ({ search }) => {
     const list = listQuery(search, { prefix: view === 'runs' ? 'runs_' : '' });
 
     return {
-        now: { view, pipelines: null, runs: null },
+        now: { view },
         deferred: (view === 'runs'
-            ? { runs: () => pager.page<Any>(list, 'Pipelines/ListRuns', {}, 'runs', slimRun) }
+            ? { pipelines: null, runs: () => pager.page<Any>(list, 'Pipelines/ListRuns', {}, 'runs', slimRun) }
                 : {
+                      runs: null,
                       pipelines: () =>
                           pager.page<Any>(
                               list,
@@ -108,8 +109,8 @@ export const pipelines: Loader = ({ search }) => {
 };
 
 export const pipelineNew: Loader = () => ({
-    now: { name: null, starter: STARTER, pipeline: null, runs: null },
-    deferred: {},
+    now: { name: null, starter: STARTER },
+    deferred: { pipeline: null, runs: null },
 });
 
 export const pipeline: Loader = ({ params, search }) => {

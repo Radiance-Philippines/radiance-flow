@@ -751,6 +751,16 @@ export default function FlowSchedules({
                                 >
                                     <History className="size-4" /> History
                                 </Button>
+                                <Button
+                                    size="sm"
+                                    variant="outline"
+                                    disabled={!owner}
+                                    title={reason}
+                                    aria-label={`Delete ${s.name}`}
+                                    onClick={() => setDrop(s)}
+                                >
+                                    <Trash2 className="size-4" /> Delete
+                                </Button>
                             </div>
                         </div>
                     )}

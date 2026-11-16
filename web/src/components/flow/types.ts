@@ -5,7 +5,7 @@
  */
 import type { Paged } from '@/components/data-table';
 
-export type FlowError = { error: string; offline: boolean; denied?: boolean };
+export type FlowError = { error: string; offline: boolean; denied?: boolean; ended?: boolean };
 
 /** A deferred prop: not here yet (undefined), Flow's answer, or why there is none */
 export type Answer<T> = T | FlowError | undefined;
