@@ -210,7 +210,13 @@ pub fn split(grpc: Option<Router>, http: Router) -> Router {
 /// As `split`, and requests for the web app's host names go to its router (only through Store's pass-through unless
 /// configured otherwise; anything else for those names is 404).
 pub fn split_web(grpc: Option<Router>, http: Router, web: Option<(Arc<crate::web::WebCtx>, Router)>) -> Router {
-    Router::new().fallback_service(tower::service_fn(move |req: Request<Body>| {
+    Router::new().fallback_service(tower::service_fn(move |mut req: Request<Body>| {
+        // HTTP/2 carries the host in :authority, not in a Host header; every handler reads Host, so give it one
+        if !req.headers().contains_key(header::HOST)
+            && let Some(v) = req.uri().authority().and_then(|a| header::HeaderValue::from_str(a.as_str().rsplit('@').next().unwrap_or("")).ok())
+        {
+            req.headers_mut().insert(header::HOST, v);
+        }
         let is_grpc = req.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|c| c.starts_with("application/grpc"));
         let target = match &web {
             Some((ctx, router)) if ctx.serves(req.headers()) => {

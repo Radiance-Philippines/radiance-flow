@@ -508,6 +508,13 @@ async fn the_web_app_signs_in_through_the_admins_link_and_guards_its_api() {
         let body = serde_json::json!({"u": "7", "n": "Juan", "r": role, "e": e, "j": nonce}).to_string();
         format!("{base}/auth/handoff?t={}", radiance_flow_events::ticket::sign_ticket(&body, b"handoff-secret-handoff-secret-0123456789"))
     };
+    // HTTP/2 (every browser over TLS) carries no Host header, only :authority: the app must still be picked
+    let h2 = reqwest::Client::builder().http2_prior_knowledge().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+    let r = h2.get(format!("{base}/jobs")).send().await.unwrap();
+    assert_eq!(r.version(), reqwest::Version::HTTP_2);
+    assert_eq!(r.status(), 303, "HTTP/2 request reached the app");
+    let r = h2.get(format!("{base}/auth/me")).send().await.unwrap();
+    assert_eq!(r.status(), 401, "HTTP/2 /auth/me answered by the app, not the API");
     // no session: a page goes to the admin, a file is served
     let r = http.get(format!("{base}/jobs")).send().await.unwrap();
     assert_eq!(r.status(), 303);
