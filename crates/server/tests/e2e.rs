@@ -353,12 +353,38 @@ async fn the_https_caller_runs_a_hostinger_job_and_takes_a_late_answer() {
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let job = s.engine.dispatch("posv3", pb::DispatchRequest { spec: Some(spec("posv3.snapshot", "posv3")), request_id: String::new() }).await.unwrap().job.unwrap();
+    // Hostinger jobs carry a timeout under the HTTPS limit (220 s by default)
+    let mut snap = spec("posv3.snapshot", "posv3");
+    snap.timeout_s = 120;
+    let job = s.engine.dispatch("posv3", pb::DispatchRequest { spec: Some(snap), request_id: String::new() }).await.unwrap().job.unwrap();
     let j = wait_state(&s.engine, &job.id, pb::JobState::Completed).await;
     assert_eq!(j.outputs.get("rows").map(String::as_str), Some("12"));
     assert_eq!(j.outputs.get("done").map(String::as_str), Some("yes"));
     let d = s.engine.get_job(&job.id).await.unwrap();
     assert!(String::from_utf8_lossy(&d.attempts[0].output_tail).contains("snapshot shop demo"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hostinger_job_longer_than_the_limit_is_refused_at_once() {
+    let s = start().await;
+    let first = s
+        .engine
+        .put_https_runner(pb::HttpsRunnerRequest { name: "lim".into(), url: "http://127.0.0.1:1".into(), queues: vec!["lim".into()], ..Default::default() }, "owner")
+        .await
+        .unwrap();
+    let (php, seen) = fake_php(first.secret.clone(), false).await;
+    s.engine
+        .put_https_runner(pb::HttpsRunnerRequest { name: "lim".into(), url: format!("http://{php}"), queues: vec!["lim".into()], ..Default::default() }, "owner")
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut too_long = spec("site.rollup", "lim");
+    too_long.timeout_s = 300;
+    let job = s.engine.dispatch("site", pb::DispatchRequest { spec: Some(too_long), request_id: String::new() }).await.unwrap().job.unwrap();
+    let j = wait_state(&s.engine, &job.id, pb::JobState::Failed).await;
+    assert!(j.last_error.contains("split it into pipeline steps"), "{}", j.last_error);
+    assert_eq!(j.attempts, 1, "no retry");
+    assert!(seen.lock().is_none(), "the site was never called");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -376,7 +402,9 @@ async fn a_dropped_hostinger_call_waits_for_the_late_complete() {
         .unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
     // capture the lease the way PHP would see it: from the attempts
-    let job = s.engine.dispatch("site", pb::DispatchRequest { spec: Some(spec("site.long", "site")), request_id: String::new() }).await.unwrap().job.unwrap();
+    let mut long = spec("site.long", "site");
+    long.timeout_s = 200;
+    let job = s.engine.dispatch("site", pb::DispatchRequest { spec: Some(long), request_id: String::new() }).await.unwrap().job.unwrap();
     tokio::time::sleep(Duration::from_millis(500)).await;
     let j = s.engine.get_job(&job.id).await.unwrap().job.unwrap();
     assert_eq!(j.state, pb::JobState::Running as i32, "detached, not lost");

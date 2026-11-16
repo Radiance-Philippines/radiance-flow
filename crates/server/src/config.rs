@@ -128,11 +128,16 @@ pub struct HttpsRunnerToml {
     /// Path on the site.
     #[serde(default = "d_run_path")]
     pub path: String,
+    /// The longest job an HTTPS runner may get (s). Hostinger ends a web request's PHP at about 240 s (measured
+    /// 2026-11-16 through posv3's CDN: 60 s and 120 s ran, 300 s and 600 s stopped at 240 s); a longer job is
+    /// refused at once (split it into pipeline steps) instead of dying silently at 240 s.
+    #[serde(default = "d_max_job")]
+    pub max_job_s: i32,
 }
 
 impl Default for HttpsRunnerToml {
     fn default() -> Self {
-        HttpsRunnerToml { hold_every_s: d_hold(), path: d_run_path() }
+        HttpsRunnerToml { hold_every_s: d_hold(), path: d_run_path(), max_job_s: d_max_job() }
     }
 }
 
@@ -171,6 +176,9 @@ fn d_ws_buffer() -> usize {
 }
 fn d_hold() -> u64 {
     10
+}
+fn d_max_job() -> i32 {
+    220
 }
 fn d_run_path() -> String {
     "/_flow/run".into()

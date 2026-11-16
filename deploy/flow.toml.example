@@ -38,6 +38,7 @@ silenced_jobs = []
 [https_runner]
 hold_every_s = 10
 path = "/_flow/run"
+max_job_s = 220              # Hostinger stops a web request's PHP at about 240 s (measured 2026-11-16)
 
 [secrets]                    # pipeline ${{ secrets.x }}; "file:/path" reads a file
 # deploy_key = "file:/etc/radiance-flow/secrets/deploy_key"

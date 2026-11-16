@@ -101,7 +101,11 @@ Other statuses:
 
 **Limits:**
 - Flow makes at most 3 calls per site at once (the runner's capacity), and runs `heavy` jobs one at a time.
-- Job timeouts stay under Hostinger's web limit (measured in Phase 2). A longer job is split into pipeline steps, for example one per shop.
+- **Hostinger stops a web request's PHP at about 240 s.** Measured 2026-11-16 on the demo line through posv3's CDN: 60 s and 120 s jobs ran and streamed every line live; 300 s and 600 s jobs stopped at 240 s.
+- Flow refuses an HTTPS job whose timeout is over `[https_runner] max_job_s` (220 s) with no retry. Longer work is split into pipeline steps, for example one per shop.
+- **A dropped connection does not stop PHP.** A line cut at ~35 s: PHP saw the abort at 40 s and finished at 120 s, so `ignore_user_abort` holds on LiteSpeed. The late `Work/Complete` path is real.
+- REMOTE_ADDR on the site is store-vps's own address (the CDN passes it through), so the address allow-list works.
+- curl, `proc_open` and the 8.5 CLI (`/opt/alt/php85/usr/bin/php`) are available to jobs.
 
 ## 3. WebSocket `/ws` (POS v3 screens)
 

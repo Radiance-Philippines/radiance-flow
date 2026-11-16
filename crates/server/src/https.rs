@@ -124,6 +124,23 @@ impl HttpsCaller {
         let Some(job) = a.job.clone() else { return };
         let Ok(jid) = Id::parse(&job.id).ok_or(()) else { return };
         let Some((_, url, secret, _)) = self.engine.https_runners().into_iter().find(|(id, ..)| *id == runner) else { return };
+        let timeout = job.spec.as_ref().map_or(0, |s| s.timeout_s);
+        if self.cfg.max_job_s > 0 && timeout > self.cfg.max_job_s {
+            // Hostinger ends a web request's PHP at about 240 s: never start what cannot finish
+            let req = pb::CompleteRequest {
+                job_id: job.id.clone(),
+                lease: a.lease.clone(),
+                ok: false,
+                error: format!(
+                    "timeout {timeout} s is longer than an HTTPS runner allows ({} s; Hostinger stops PHP at about 240 s): split it into pipeline steps",
+                    self.cfg.max_job_s
+                ),
+                no_retry: true,
+                ..Default::default()
+            };
+            let _ = self.engine.complete(&req).await;
+            return;
+        }
         let (base, path) = endpoint(&url, &self.cfg.path);
         let body = serde_json::to_vec(&a).unwrap_or_default();
         let time = (self.engine.now() / 1000).to_string();
