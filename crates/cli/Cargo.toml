@@ -28,6 +28,10 @@ serde_json.workspace = true
 rusqlite.workspace = true
 tonic.workspace = true
 futures-util.workspace = true
+prost.workspace = true
+radiance-flow-events.workspace = true
+parking_lot.workspace = true
+tempfile.workspace = true
 
 [[bin]]
 name = "radiance-flow"

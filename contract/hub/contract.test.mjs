@@ -101,9 +101,12 @@ const OPEN = [];
 
 /** A raw SSE connection. Keeps every byte received; `close()` ends the line. */
 function connect(path, headers = {}) {
+    // a screen's EventSource asks to keep the line alive (HTTP/1.1); agent:false alone would send "Connection: close",
+    // which no browser line does and which servers may echo back
+    const h = { connection: 'keep-alive', ...headers };
     return new Promise((resolve, reject) => {
         let got = false;
-        const req = lib.request(reqOptions('GET', path, headers), (res) => {
+        const req = lib.request(reqOptions('GET', path, h), (res) => {
             got = true;
             const s = {
                 status: res.statusCode,

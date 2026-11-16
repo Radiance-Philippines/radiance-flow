@@ -1,0 +1,230 @@
+//! token, doctor, backup, export, import.
+use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+
+use radiance_flow_server::config::{AppsToml, FlowToml};
+use ring::rand::{SecureRandom, SystemRandom};
+use rusqlite::{Connection, OpenFlags};
+
+pub fn token_new(app: &str, name: &str, scopes: &str) {
+    let mut b = [0u8; 32];
+    let _ = SystemRandom::new().fill(&mut b);
+    let token = hex::encode(b);
+    let hash = radiance_flow_core::sha256_hex(&token);
+    let scopes: Vec<String> = scopes.split(',').map(str::trim).filter(|s| !s.is_empty()).map(|s| format!("\"{s}\"")).collect();
+    println!("token (give it to the app once; Flow keeps only the hash):\n  {token}\n");
+    println!("apps.toml:\n[[token]]\napp = \"{app}\"\nname = \"{name}\"\nsha256 = \"{hash}\"\nscopes = [{}]", scopes.join(", "));
+}
+
+pub fn token_hash() -> Result<(), String> {
+    let mut s = String::new();
+    std::io::stdin().read_to_string(&mut s).map_err(|e| e.to_string())?;
+    println!("{}", radiance_flow_core::sha256_hex(s.trim()));
+    Ok(())
+}
+
+fn check_secret(path: &Path, what: &str, problems: &mut Vec<String>) {
+    match std::fs::metadata(path) {
+        Ok(m) => {
+            if m.permissions().mode() & 0o077 != 0 {
+                problems.push(format!("{what} {} is readable by group/others (chmod 600)", path.display()));
+            }
+        }
+        Err(e) => problems.push(format!("{what} {}: {e}", path.display())),
+    }
+}
+
+pub fn doctor(config: &Path) -> Result<(), String> {
+    let mut problems = Vec::new();
+    let mut ok = Vec::new();
+    let flow = FlowToml::load(config)?;
+    ok.push(format!("config {}", config.display()));
+    match AppsToml::load(&flow.apps) {
+        Ok(a) => {
+            ok.push(format!("apps {} ({} tokens, {} ticket keys)", flow.apps.display(), a.token.len(), a.ticket.len()));
+            check_secret(&flow.apps, "apps.toml", &mut problems);
+            for t in &a.ticket {
+                check_secret(&t.secret_file, "ticket secret", &mut problems);
+            }
+            for t in &a.token {
+                if t.sha256.len() != 64 || !t.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    problems.push(format!("token {}/{}: sha256 must be 64 hex characters", t.app, t.name));
+                }
+            }
+        }
+        Err(e) => problems.push(e),
+    }
+    if let Some(p) = &flow.compat.secret_file {
+        check_secret(p, "live secret", &mut problems);
+        if radiance_flow_server::config::read_secret(p).is_ok_and(|s| s.len() < 32) {
+            problems.push("the live secret is shorter than 32 characters".into());
+        }
+    }
+    if let Some(p) = &flow.github_token_file {
+        check_secret(p, "GitHub token", &mut problems);
+    }
+    if let Err(e) = flow.engine_config() {
+        problems.push(e);
+    }
+    if flow.db.exists() {
+        match Connection::open_with_flags(&flow.db, OpenFlags::SQLITE_OPEN_READ_ONLY) {
+            Ok(c) => {
+                let r: Result<String, _> = c.query_row("PRAGMA quick_check", [], |r| r.get(0));
+                match r {
+                    Ok(s) if s == "ok" => ok.push(format!("database {} (quick_check ok)", flow.db.display())),
+                    Ok(s) => problems.push(format!("database quick_check: {s}")),
+                    Err(e) => problems.push(format!("database: {e}")),
+                }
+                let jobs: i64 = c.query_row("SELECT COUNT(*) FROM jobs WHERE state IN (1,2,3)", [], |r| r.get(0)).unwrap_or(-1);
+                ok.push(format!("live jobs: {jobs}"));
+            }
+            Err(e) => problems.push(format!("database {}: {e}", flow.db.display())),
+        }
+    } else {
+        ok.push(format!("database {} (not created yet)", flow.db.display()));
+    }
+    if flow.public.enabled {
+        match (&flow.public.cert, &flow.public.key) {
+            (Some(c), Some(k)) => match radiance_flow_server::tls::server_config(c.clone(), k.clone()) {
+                Ok(_) => ok.push(format!("certificate {}", c.display())),
+                Err(e) => problems.push(format!("certificate: {e}")),
+            },
+            _ => problems.push("public listener on, but cert/key missing".into()),
+        }
+    }
+    if flow.unix_socket.is_none() && flow.tailnet.is_none() && !flow.public.enabled {
+        problems.push("no listener (unix_socket, tailnet, public)".into());
+    }
+    for o in &ok {
+        println!("ok    {o}");
+    }
+    for p in &problems {
+        println!("FIX   {p}");
+    }
+    if problems.is_empty() { Ok(()) } else { Err(format!("{} problem(s)", problems.len())) }
+}
+
+pub fn backup(config: &Path, to: &Path, keep: usize) -> Result<(), String> {
+    let flow = FlowToml::load(config)?;
+    std::fs::create_dir_all(to).map_err(|e| format!("{}: {e}", to.display()))?;
+    let stamp = chrono_stamp();
+    let target = to.join(format!("flow-{stamp}.sqlite"));
+    let c = Connection::open(&flow.db).map_err(|e| e.to_string())?;
+    c.busy_timeout(std::time::Duration::from_secs(30)).map_err(|e| e.to_string())?;
+    c.execute("VACUUM INTO ?1", [target.to_string_lossy().as_ref()]).map_err(|e| e.to_string())?;
+    let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600));
+    println!("{}", target.display());
+    let mut copies: Vec<_> = std::fs::read_dir(to)
+        .map_err(|e| e.to_string())?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("flow-") && n.ends_with(".sqlite")))
+        .collect();
+    copies.sort();
+    while copies.len() > keep.max(1) {
+        let old = copies.remove(0);
+        let _ = std::fs::remove_file(&old);
+    }
+    Ok(())
+}
+
+fn chrono_stamp() -> String {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    // UTC yyyymmdd-hhmmss without a date library
+    let days = secs / 86_400;
+    let (h, m, s) = ((secs % 86_400) / 3600, (secs % 3600) / 60, secs % 60);
+    let (y, mo, d) = civil(days as i64);
+    format!("{y:04}{mo:02}{d:02}-{h:02}{m:02}{s:02}")
+}
+
+/// Days since 1970-01-01 → (year, month, day) (Howard Hinnant's algorithm).
+fn civil(z: i64) -> (i64, i64, i64) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+pub fn export(config: &Path, out: &Path) -> Result<(), String> {
+    let flow = FlowToml::load(config)?;
+    std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
+    let c = Connection::open_with_flags(&flow.db, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| e.to_string())?;
+    let mut s = c.prepare("SELECT name, yaml FROM pipelines WHERE source = 1 ORDER BY name").map_err(|e| e.to_string())?;
+    let rows: Vec<(String, String)> =
+        s.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(|e| e.to_string())?.filter_map(Result::ok).collect();
+    for (name, yaml) in &rows {
+        std::fs::write(out.join(format!("{name}.yml")), yaml).map_err(|e| e.to_string())?;
+    }
+    let mut s = c.prepare("SELECT spec FROM schedules ORDER BY name").map_err(|e| e.to_string())?;
+    let specs: Vec<serde_json::Value> = s
+        .query_map([], |r| r.get::<_, Vec<u8>>(0))
+        .map_err(|e| e.to_string())?
+        .filter_map(Result::ok)
+        .filter_map(|b| <radiance_flow_proto::Schedule as prost::Message>::decode(b.as_slice()).ok())
+        .filter_map(|s| serde_json::to_value(&s).ok())
+        .collect();
+    std::fs::write(out.join("schedules.json"), serde_json::to_vec_pretty(&specs).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    println!("{} pipelines, {} schedules → {}", rows.len(), specs.len(), out.display());
+    Ok(())
+}
+
+pub fn import(config: &Path, dir: &Path) -> Result<(), String> {
+    let flow = FlowToml::load(config)?;
+    let machine = flow.engine_config()?.machine_labels;
+    let c = Connection::open(&flow.db).map_err(|e| e.to_string())?;
+    c.busy_timeout(std::time::Duration::from_secs(30)).map_err(|e| e.to_string())?;
+    let mut n = 0;
+    let mut bad = Vec::new();
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .map_err(|e| format!("{}: {e}", dir.display()))?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "yml" || x == "yaml"))
+        .collect();
+    files.sort();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
+    for f in files {
+        let yaml = std::fs::read_to_string(&f).map_err(|e| e.to_string())?;
+        let def = match radiance_flow_pipelines::parse(&yaml) {
+            Ok(d) => d,
+            Err(e) => {
+                bad.push(format!("{}: {}", f.display(), e.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ")));
+                continue;
+            }
+        };
+        let errs = radiance_flow_pipelines::validate(&def, &radiance_flow_pipelines::ValidateOptions { machine_labels: machine.clone() });
+        if !errs.is_empty() {
+            bad.push(format!("{}: {}", f.display(), errs.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ")));
+            continue;
+        }
+        c.execute(
+            "INSERT INTO pipelines(name, source, yaml, updated_at, updated_by) VALUES (?1, 1, ?2, ?3, 'import')
+             ON CONFLICT(name) DO UPDATE SET yaml = excluded.yaml, updated_at = excluded.updated_at, updated_by = 'import'
+             WHERE pipelines.source = 1",
+            rusqlite::params![def.name, yaml, now],
+        )
+        .map_err(|e| e.to_string())?;
+        n += 1;
+    }
+    println!("{n} pipelines imported");
+    for b in &bad {
+        println!("SKIP  {b}");
+    }
+    if bad.is_empty() { Ok(()) } else { Err(format!("{} file(s) refused", bad.len())) }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn civil_dates() {
+        assert_eq!(super::civil(0), (1970, 1, 1));
+        assert_eq!(super::civil(20_408), (2025, 11, 16));
+    }
+}

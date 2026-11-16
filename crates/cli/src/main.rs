@@ -1,1 +1,160 @@
-fn main() {}
+//! radiance-flow: serve, worker, token, bench, doctor, backup, export, import.
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use clap::{Parser, Subcommand};
+
+mod bench;
+mod ops;
+
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+#[derive(Parser)]
+#[command(name = "radiance-flow", version, about = "Radiance Flow: jobs, pipelines, schedules, events, webhooks and live lines")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Run the service (store-vps).
+    Serve {
+        #[arg(long, default_value = "/etc/radiance-flow/flow.toml")]
+        config: PathBuf,
+    },
+    /// The machine runner (ribs02, store-vps): runs only the jobs in its worker.toml.
+    Worker {
+        #[command(subcommand)]
+        cmd: WorkerCmd,
+    },
+    /// App tokens for apps.toml (Flow keeps only the SHA-256).
+    Token {
+        #[command(subcommand)]
+        cmd: TokenCmd,
+    },
+    /// Load test: jobs through leases, live lines, event fan-out; prints RSS, CPU and latencies.
+    Bench(bench::Args),
+    /// Checks the config, secrets, database and certificate.
+    Doctor {
+        #[arg(long, default_value = "/etc/radiance-flow/flow.toml")]
+        config: PathBuf,
+    },
+    /// A consistent copy of the database (VACUUM INTO), for ribs-backup to pull.
+    Backup {
+        #[arg(long, default_value = "/etc/radiance-flow/flow.toml")]
+        config: PathBuf,
+        #[arg(long, default_value = "/var/lib/radiance-flow/backup")]
+        to: PathBuf,
+        /// Copies to keep.
+        #[arg(long, default_value_t = 7)]
+        keep: usize,
+    },
+    /// Pipelines (Flow's own) as YAML files, and schedules as JSON.
+    Export {
+        #[arg(long, default_value = "/etc/radiance-flow/flow.toml")]
+        config: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Pipelines from YAML files (each one checked first).
+    Import {
+        #[arg(long, default_value = "/etc/radiance-flow/flow.toml")]
+        config: PathBuf,
+        #[arg(long)]
+        dir: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum WorkerCmd {
+    /// Connect and run jobs until stopped.
+    Run {
+        #[arg(long, default_value = "/etc/radiance-flow/worker.toml")]
+        config: PathBuf,
+    },
+    /// Register this machine with a one-time code (read from stdin), then wait for the owner's approval.
+    Setup {
+        #[arg(long)]
+        url: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long, default_value = "/etc/radiance-flow")]
+        dir: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum TokenCmd {
+    /// A new 64-hex token, its SHA-256, and the apps.toml lines.
+    New {
+        #[arg(long, default_value = "app")]
+        app: String,
+        #[arg(long, default_value = "")]
+        name: String,
+        /// Comma-separated: dispatch:<queue*>, publish:<topic*>, subscribe:<topic*>, pipelines:<name*>, monitor, admin
+        #[arg(long, default_value = "")]
+        scopes: String,
+    },
+    /// The SHA-256 of a token read from stdin.
+    Hash,
+}
+
+fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    // the owner's 2-vCPU box: two event-loop threads, at most four blocking threads (SQLite reads)
+    tokio::runtime::Builder::new_multi_thread().worker_threads(2).max_blocking_threads(4).enable_all().build()
+}
+
+fn logging() {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    tracing_subscriber::fmt().with_env_filter(filter).with_target(false).init();
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let rt = match runtime() {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("radiance-flow: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let out: Result<(), String> = rt.block_on(async move {
+        match cli.cmd {
+            Cmd::Serve { config } => {
+                logging();
+                radiance_flow_server::run(&config).await
+            }
+            Cmd::Worker { cmd: WorkerCmd::Run { config } } => {
+                logging();
+                radiance_flow_worker::run(&config).await.map_err(|e| e.to_string())
+            }
+            Cmd::Worker { cmd: WorkerCmd::Setup { url, name, dir } } => {
+                radiance_flow_worker::setup(&url, &name, &dir).await.map_err(|e| e.to_string())
+            }
+            Cmd::Token { cmd: TokenCmd::New { app, name, scopes } } => {
+                ops::token_new(&app, &name, &scopes);
+                Ok(())
+            }
+            Cmd::Token { cmd: TokenCmd::Hash } => ops::token_hash(),
+            Cmd::Bench(a) => bench::run(a).await,
+            Cmd::Doctor { config } => ops::doctor(&config),
+            Cmd::Backup { config, to, keep } => ops::backup(&config, &to, keep),
+            Cmd::Export { config, out } => ops::export(&config, &out),
+            Cmd::Import { config, dir } => ops::import(&config, &dir),
+        }
+    });
+    match out {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("radiance-flow: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[allow(dead_code)]
+fn exists(p: &Path) -> bool {
+    p.exists()
+}
