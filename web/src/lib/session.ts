@@ -4,6 +4,8 @@
  * (`/auth/handoff?t=…`) that starts the session cookie.
  */
 
+import { reportDown, reportOk } from '@/lib/connection';
+
 export type Role = 'owner' | 'staff';
 
 export type Me = { name: string; role: Role; expires?: string | number };
@@ -76,6 +78,27 @@ export async function fetchMe(): Promise<Me | null> {
     const me = (await response.json()) as Me;
 
     return { ...me, role: me.role === 'owner' ? 'owner' : 'staff' };
+}
+
+/**
+ * A quiet check that Flow still answers and still knows you (every 10 s while the app is open), so a page that
+ * doesn't poll learns too when Flow drops or the session ends.
+ */
+export async function ping(): Promise<void> {
+    try {
+        const response = await fetch('/auth/me', { credentials: 'same-origin', headers: { Accept: 'application/json' } });
+
+        if (response.status === 401) {
+            reportOk();
+            handleUnauthenticated();
+        } else if (response.ok) {
+            reportOk();
+        } else if (response.status >= 500) {
+            reportDown();
+        }
+    } catch {
+        reportDown();
+    }
 }
 
 /** POST /auth/logout, then to the sign-in route */

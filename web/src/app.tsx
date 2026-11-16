@@ -7,8 +7,9 @@ import { Skeleton } from '@/components/ui/skeleton';
 import { Toaster } from '@/components/ui/sonner';
 import * as loaders from '@/lib/loaders';
 import { FlowRoute, MeProvider, useMe } from '@/lib/page-data';
-import { bindNavigate } from '@/lib/router';
-import { fetchMe, markSignedIn, nav, signOut, type Me } from '@/lib/session';
+import { useConnection } from '@/lib/connection';
+import { bindNavigate, router } from '@/lib/router';
+import { fetchMe, markSignedIn, nav, ping, signOut, type Me } from '@/lib/session';
 import FlowEvents from '@/pages/events';
 import FlowJobs from '@/pages/jobs';
 import FlowLiveLines from '@/pages/live-lines';
@@ -58,6 +59,7 @@ export function Header() {
                         variant="outline"
                         className="shrink-0"
                         aria-label="Sign out"
+                        title="Sign out"
                         disabled={busy}
                         onClick={() => {
                             setBusy(true);
@@ -72,6 +74,63 @@ export function Header() {
     );
 }
 
+const manila = (ms: number): string =>
+    new Date(ms).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', timeZone: 'Asia/Manila' });
+
+/**
+ * Flow dropped after the page loaded: the last data stays on screen, this says so and keeps trying (every 5 s, and
+ * on the button). It goes away by itself when Flow answers again.
+ */
+export function OfflineNotice() {
+    const c = useConnection();
+    const [busy, setBusy] = useState(false);
+
+    // Flow still there? (a page that doesn't poll learns here too)
+    useEffect(() => {
+        const t = setInterval(() => void ping(), 10_000);
+
+        return () => clearInterval(t);
+    }, []);
+
+    // while it is down, read the visible data again every 5 s
+    useEffect(() => {
+        if (!c.down) {
+            return;
+        }
+
+        const t = setInterval(() => void router.reload(), 5000);
+
+        return () => clearInterval(t);
+    }, [c.down]);
+
+    // before anything was ever shown, the page's own "Flow is unreachable" state is the only message
+    if (!c.down || c.lastOk === null) {
+        return null;
+    }
+
+    return (
+        <div className="px-4 pt-4 md:px-6" data-test="flow-offline-notice">
+            <Callout tone="warn" icon={WifiOff} title="Flow can’t be reached">
+                <p>
+                    Showing what it said at {manila(c.lastOk)}; trying again…
+                </p>
+                <Button
+                    size="sm"
+                    variant="outline"
+                    className="mt-2 self-start"
+                    disabled={busy}
+                    onClick={() => {
+                        setBusy(true);
+                        void router.reload({ onFinish: () => setBusy(false) });
+                    }}
+                >
+                    <RefreshCw className={busy ? 'size-4 animate-spin' : 'size-4'} /> Try again
+                </Button>
+            </Callout>
+        </div>
+    );
+}
+
 function Layout() {
     const navigate = useNavigate();
     const expired = useSessionGuard();
@@ -82,6 +141,7 @@ function Layout() {
         <div className="min-h-svh bg-background text-foreground">
             <Header />
             {expired && <SessionExpired />}
+            <OfflineNotice />
             <main>
                 <Outlet />
             </main>

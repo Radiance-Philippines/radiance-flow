@@ -7,6 +7,7 @@ import type { ComponentType } from 'react';
 import { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useParams, useSearchParams } from 'react-router';
 import { ApiError, plain } from '@/lib/api';
+import { isError } from '@/components/flow/types';
 import type { Loader } from '@/lib/loaders';
 import { emitSettled, onReload } from '@/lib/router';
 import type { Me } from '@/lib/session';
@@ -82,15 +83,28 @@ export function useLoader(loader: Loader, resetKey: string): Props {
 
             thunk()
                 .then(
-                    (answer) => answer,
-                    (e: unknown) => failure(e),
+                    (answer) => ({ answer }),
+                    (e: unknown) => ({ e }),
                 )
-                .then((answer) => {
+                .then((r) => {
                     if (last.current.run !== run) {
                         return;
                     }
 
-                    setProps((old) => ({ ...old, [key]: answer }));
+                    setProps((old) => {
+                        if ('e' in r) {
+                            // Flow dropped after the page loaded: keep what it last said (the notice says so)
+                            const had = old[key] !== undefined && old[key] !== null && !isError(old[key] as never);
+
+                            if (had && r.e instanceof ApiError && r.e.offline) {
+                                return old;
+                            }
+
+                            return { ...old, [key]: failure(r.e) };
+                        }
+
+                        return { ...old, [key]: r.answer };
+                    });
 
                     if (--pending === 0) {
                         emitSettled();

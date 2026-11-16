@@ -6,6 +6,7 @@
  *
  * proto3 JSON: lowerCamelCase, int64 as strings, bytes as base64, enums by name. An error answer is {code, message}.
  */
+import { reportDown, reportOk } from '@/lib/connection';
 import { handleUnauthenticated } from '@/lib/session';
 
 /** "Jobs/List" → the Service/Method Flow knows */
@@ -76,10 +77,13 @@ export async function api<T = Record<string, unknown>>(
             throw e;
         }
 
+        reportDown();
+
         throw new ApiError('unavailable', 'Flow can’t be reached.');
     }
 
     if (response.ok) {
+        reportOk();
         const text = await response.text();
 
         return (text === '' ? {} : JSON.parse(text)) as T;
@@ -99,6 +103,13 @@ export async function api<T = Record<string, unknown>>(
                 : response.status >= 500
                   ? 'unavailable'
                   : 'internal';
+
+    if (code === 'unavailable') {
+        reportDown();
+    } else {
+        // Flow answered, even if it said no
+        reportOk();
+    }
 
     if (code === 'unauthenticated') {
         handleUnauthenticated();

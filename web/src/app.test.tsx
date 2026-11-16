@@ -4,6 +4,8 @@ import { MemoryRouter } from 'react-router';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AppRoutes, Gate, Header } from '@/app';
 import { MeProvider } from '@/lib/page-data';
+import { resetConnection } from '@/lib/connection';
+import { router } from '@/lib/router';
 import { markSignedIn, nav, resetSession, type Me } from '@/lib/session';
 
 const job = (id: string, name: string, state: string) => ({
@@ -45,7 +47,10 @@ function open(path: string, me: Me) {
 }
 
 describe('the app', () => {
-    beforeEach(() => resetSession());
+    beforeEach(() => {
+        resetSession();
+        resetConnection();
+    });
     afterEach(() => vi.restoreAllMocks());
 
     it('lists jobs from Flow, with the signed-in name and role in the header', async () => {
@@ -89,6 +94,31 @@ describe('the app', () => {
         await userEvent.click(screen.getByRole('button', { name: /try again/i }));
         await waitFor(() => expect(again).toHaveBeenCalled());
         expect(await screen.findByText('posv3.shops.sync')).toBeInTheDocument();
+    });
+
+    it('keeps the last data and says Flow can’t be reached when Flow drops after the page loaded', async () => {
+        flow({ 'Jobs/List': jobs });
+        open('/jobs', { name: 'Dran', role: 'owner' });
+        expect(await screen.findByText('posv3.shops.sync')).toBeInTheDocument();
+        expect(screen.queryByText('Flow can’t be reached')).not.toBeInTheDocument();
+
+        // the network goes away
+        vi.restoreAllMocks();
+        vi.spyOn(globalThis, 'fetch').mockRejectedValue(new TypeError('network'));
+        void router.reload();
+
+        expect(await screen.findByText('Flow can’t be reached')).toBeInTheDocument();
+        expect(screen.getByText(/Showing what it said at .*; trying again…/)).toBeInTheDocument();
+        // the table is still there
+        expect(screen.getByText('posv3.shops.sync')).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: /try again/i })).toBeInTheDocument();
+
+        // Flow comes back: Try again, and the notice goes
+        vi.restoreAllMocks();
+        flow({ 'Jobs/List': jobs });
+        await userEvent.click(screen.getByRole('button', { name: /try again/i }));
+        await waitFor(() => expect(screen.queryByText('Flow can’t be reached')).not.toBeInTheDocument());
+        expect(screen.getByText('posv3.shops.sync')).toBeInTheDocument();
     });
 
     it('says the session ended when a 401 comes mid-session', async () => {

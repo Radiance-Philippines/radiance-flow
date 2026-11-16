@@ -151,12 +151,12 @@ const QUEUE_COLUMNS: ColumnDef<QueueStat>[] = [
 
 /** The last hour's finished jobs per minute, one line per queue */
 function Throughput({ points }: { points: MetricPoint[] }) {
-    const minutes = [
-        ...new Set(points.map((p) => Math.floor(num(p.at) / 1000))),
-    ].sort((a, b) => a - b);
+    // every minute of the hour (a quiet minute is a zero), so the axis is the hour, not just the busy minutes
+    const end = Math.floor(Date.now() / 60_000) * 60;
+    const minutes = Array.from({ length: 60 }, (_, i) => end - (59 - i) * 60);
     const names = [...new Set(points.map((p) => p.name ?? 'all'))];
 
-    if (minutes.length === 0) {
+    if (points.length === 0) {
         return (
             <EmptyState icon={Gauge} title="No jobs finished in the last hour">
                 The chart fills in as queues finish jobs.
@@ -172,7 +172,7 @@ function Throughput({ points }: { points: MetricPoint[] }) {
                 .filter(
                     (p) =>
                         (p.name ?? 'all') === name &&
-                        Math.floor(num(p.at) / 1000) === m,
+                        Math.floor(Math.floor(num(p.at) / 1000) / 60) * 60 === m,
                 )
                 .reduce((sum, p) => sum + num(p.count), 0),
         ),
@@ -290,17 +290,17 @@ function Alerts({ alerts }: { alerts: Alert[] }) {
                     {alerts.slice(0, SHOWN).map((a) => (
                         <li
                             key={a.id}
-                            className="flex items-start gap-3 rounded-lg border bg-muted/40 p-3 text-sm"
+                            className="flex flex-wrap items-start gap-x-3 gap-y-2 rounded-lg border bg-muted/40 p-3 text-sm sm:flex-nowrap"
                         >
                             <TriangleAlert className="mt-0.5 size-4 shrink-0 text-amber-600" />
-                            <div className="min-w-0 flex-1">
+                            <div className="min-w-0 flex-1 basis-[calc(100%-2rem)] sm:basis-auto">
                                 <p className="font-medium">
                                     {a.kind}{' '}
                                     <span className="font-normal text-muted-foreground">
                                         · {a.subject}
                                     </span>
                                 </p>
-                                <p className="line-clamp-2 text-muted-foreground">
+                                <p className="text-muted-foreground [overflow-wrap:anywhere]">
                                     {a.message}
                                 </p>
                                 <p className="text-xs text-muted-foreground">
@@ -342,7 +342,7 @@ function Alerts({ alerts }: { alerts: Alert[] }) {
                                         · {a.subject}
                                     </span>
                                 </span>
-                                <span className="line-clamp-3 text-muted-foreground">
+                                <span className="text-muted-foreground [overflow-wrap:anywhere]">
                                     {a.message}
                                 </span>
                                 <span className="text-xs text-muted-foreground">

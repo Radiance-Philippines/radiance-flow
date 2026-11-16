@@ -2,7 +2,7 @@
  * A small line chart for the Servers history (no chart library): times on x, one line per series, a gap where
  * the machine sent nothing (asleep, unreachable), the latest value in the legend, values under the pointer.
  */
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
 export type Series = { name: string; color: string; values: (number | null)[] };
 
@@ -15,15 +15,45 @@ export const SERIES_COLORS = [
     '#ffd54a',
 ];
 
-const W = 600;
-const PAD = { left: 44, right: 8, top: 8, bottom: 20 };
+const PAD = { left: 40, right: 12, top: 10, bottom: 24 };
+/** the axis text is the page's own small text (12 px) at any width: the SVG is drawn at its real pixel width */
+const FONT = 12;
+/** room one x label needs, so ticks are thinned to never touch */
+const LABEL_W = 84;
 
-function tick(ts: number, long: boolean): string {
+/** The width the chart has, kept up to date as the page resizes */
+function useWidth(): [React.RefObject<HTMLElement | null>, number] {
+    const ref = useRef<HTMLElement>(null);
+    const [w, setW] = useState(600);
+
+    useEffect(() => {
+        const el = ref.current;
+
+        if (!el) return;
+
+        const read = () => setW(Math.max(160, Math.round(el.getBoundingClientRect().width)) || 600);
+
+        read();
+
+        const ro = new ResizeObserver(read);
+
+        ro.observe(el);
+
+        return () => ro.disconnect();
+    }, []);
+
+    return [ref, w];
+}
+
+/** 'day' for spans over two days, 'hour' up to a day, else hour and minute */
+function tick(ts: number, mode: 'day' | 'hour' | 'minute'): string {
     return new Date(ts * 1000).toLocaleString(
         'en-US',
-        long
+        mode === 'day'
             ? { weekday: 'short', day: 'numeric', timeZone: 'Asia/Manila' }
-            : { hour: 'numeric', timeZone: 'Asia/Manila' },
+            : mode === 'hour'
+              ? { hour: 'numeric', timeZone: 'Asia/Manila' }
+              : { hour: 'numeric', minute: '2-digit', timeZone: 'Asia/Manila' },
     );
 }
 
@@ -45,6 +75,7 @@ export function LineChart({
     height?: number;
 }) {
     const [hover, setHover] = useState<number | null>(null);
+    const [box, W] = useWidth();
     if (t.length === 0) return null;
     const values = series.flatMap((s) =>
         s.values.filter((v): v is number => v !== null),
@@ -52,7 +83,7 @@ export function LineChart({
     const top = max ?? Math.max(1, ...values) * 1.15;
     const t0 = t[0];
     const t1 = t[t.length - 1];
-    const long = t1 - t0 > 2 * 86400;
+    const mode = t1 - t0 > 2 * 86400 ? 'day' : t1 - t0 > 6 * 3600 ? 'hour' : 'minute';
     const x = (ts: number) =>
         PAD.left +
         (t1 > t0 ? (ts - t0) / (t1 - t0) : 0.5) * (W - PAD.left - PAD.right);
@@ -71,10 +102,15 @@ export function LineChart({
         });
         return d;
     };
-    const ticks = [0, 0.5, 1].map((f) => t0 + f * (t1 - t0));
+    // as many evenly spaced ticks as fit, never two with the same text
+    const room = Math.max(1, Math.floor((W - PAD.left - PAD.right) / LABEL_W));
+    const count = Math.max(2, Math.min(room, 6));
+    const ticks = Array.from({ length: count }, (_, i) => t0 + (i / (count - 1)) * (t1 - t0)).filter(
+        (ts, i, all) => i === 0 || tick(ts, mode) !== tick(all[i - 1], mode),
+    );
     const move = (e: React.MouseEvent<SVGSVGElement>) => {
-        const box = e.currentTarget.getBoundingClientRect();
-        const px = ((e.clientX - box.left) / box.width) * W;
+        const rect = e.currentTarget.getBoundingClientRect();
+        const px = ((e.clientX - rect.left) / rect.width) * W;
         let best = 0;
         t.forEach((ts, i) => {
             if (Math.abs(x(ts) - px) < Math.abs(x(t[best]) - px)) best = i;
@@ -84,7 +120,7 @@ export function LineChart({
     const at = hover ?? t.length - 1;
 
     return (
-        <figure className="min-w-0">
+        <figure className="min-w-0" ref={box}>
             <figcaption className="mb-1 flex flex-wrap items-baseline justify-between gap-x-3 text-xs">
                 <span className="font-semibold text-foreground">{title}</span>
                 <span className="text-muted-foreground">
@@ -100,7 +136,9 @@ export function LineChart({
             </figcaption>
             <svg
                 viewBox={`0 0 ${W} ${height}`}
-                className="h-auto w-full touch-none"
+                width={W}
+                height={height}
+                className="block max-w-full touch-none"
                 onMouseMove={move}
                 onMouseLeave={() => setHover(null)}
                 role="img"
@@ -120,7 +158,8 @@ export function LineChart({
                             x={PAD.left - 6}
                             y={y(top * f) + 3}
                             textAnchor="end"
-                            className="fill-muted-foreground text-[10px]"
+                            className="fill-muted-foreground"
+                            fontSize={FONT}
                         >
                             {format(top * f)}
                         </text>
@@ -130,13 +169,14 @@ export function LineChart({
                     <text
                         key={i}
                         x={x(ts)}
-                        y={height - 4}
+                        y={height - 6}
                         textAnchor={
-                            i === 0 ? 'start' : i === 2 ? 'end' : 'middle'
+                            i === 0 ? 'start' : i === ticks.length - 1 ? 'end' : 'middle'
                         }
-                        className="fill-muted-foreground text-[10px]"
+                        className="fill-muted-foreground"
+                        fontSize={FONT}
                     >
-                        {tick(ts, long)}
+                        {tick(ts, mode)}
                     </text>
                 ))}
                 {series.map((s) => (

@@ -36,6 +36,7 @@ import {
 } from '@/components/ui/dialog';
 import { Skeleton } from '@/components/ui/skeleton';
 import { readJson } from '@/lib/actions';
+import { useConnection } from '@/lib/connection';
 import { liveHub } from '@/lib/live';
 import { onSecret, router } from '@/lib/router';
 import { useIsOwner } from '@/lib/page-data';
@@ -159,10 +160,20 @@ export function TilesSkeleton({ tiles = 6 }: { tiles?: number }) {
 /** Flow can't be reached (offline) or refused the read (error), with a way to try again */
 export function Unavailable({ answer }: { answer: FlowError }) {
     const [busy, setBusy] = useState(false);
+    const c = useConnection();
 
     // the session ended: the notice at the top says so, nothing else to show here
     if (answer.ended) {
         return null;
+    }
+
+    // Flow dropped after something was shown: the notice on top has the Try again; this page has nothing yet
+    if (answer.offline && c.down && c.lastOk !== null) {
+        return (
+            <p className="text-sm text-muted-foreground" data-test="flow-offline">
+                Nothing to show here yet: Flow isn’t answering. This fills in when it does.
+            </p>
+        );
     }
 
     if (answer.denied) {
