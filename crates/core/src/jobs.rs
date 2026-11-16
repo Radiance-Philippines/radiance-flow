@@ -1,4 +1,4 @@
-//! Jobs: dispatch (safe to repeat with a request id; one live job per unique key), batches, look-ups, and the owner's
+//! Jobs: dispatch (safe to repeat with a request id; one live job per unique key, or with `coalesce` one running plus one pending), batches, look-ups, and the owner's
 //! Retry / Cancel / Delete.
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -32,6 +32,8 @@ pub(crate) struct JobRow {
     pub step: Option<String>,
     pub created_at: i64,
     pub monitored: bool,
+    /// A coalesce follow-up: stays unqueued until the key's running job ends.
+    pub follower: bool,
 }
 
 const MAX_PAYLOAD: usize = 1024 * 1024;
@@ -117,15 +119,31 @@ impl Engine {
                     existing.push((i, *id));
                     continue;
                 }
+                let mut follower = false;
                 if !j.spec.unique_key.is_empty()
-                    && let Some(id) = st.unique.get(&j.spec.unique_key)
+                    && let Some(id) = st.unique.get(&j.spec.unique_key).copied()
                 {
-                    existing.push((i, *id));
-                    continue;
+                    if j.spec.coalesce {
+                        if let Some(f) = st.follow.get(&j.spec.unique_key) {
+                            existing.push((i, *f));
+                            continue;
+                        }
+                        if st.started(id) {
+                            follower = true;
+                        }
+                    }
+                    if !follower {
+                        existing.push((i, id));
+                        continue;
+                    }
                 }
                 let id = self.ids.next(now);
                 if !j.spec.unique_key.is_empty() {
-                    st.unique.insert(j.spec.unique_key.clone(), id);
+                    if follower {
+                        st.follow.insert(j.spec.unique_key.clone(), id);
+                    } else {
+                        st.unique.insert(j.spec.unique_key.clone(), id);
+                    }
                 }
                 if let Some(r) = &j.request_id {
                     st.requests.insert((j.app.clone(), r.clone()), (id, now));
@@ -143,6 +161,7 @@ impl Engine {
                         step: j.step.clone(),
                         created_at: now,
                         monitored,
+                        follower,
                     },
                 ));
             }
@@ -206,6 +225,9 @@ impl Engine {
                     if st.unique.get(&r.spec.unique_key) == Some(&r.id) {
                         st.unique.remove(&r.spec.unique_key);
                     }
+                    if st.follow.get(&r.spec.unique_key) == Some(&r.id) {
+                        st.follow.remove(&r.spec.unique_key);
+                    }
                     if let Some(rid) = &r.request_id {
                         st.requests.remove(&(r.app.clone(), rid.clone()));
                     }
@@ -237,8 +259,12 @@ impl Engine {
                     last_error: String::new(),
                 };
                 let delayed = r.spec.run_at > now;
+                // a follow-up waits for its key's running job; if that ended while we wrote, it is the holder now
+                let held_back = r.follower && st.follow.get(&r.spec.unique_key) == Some(&r.id);
                 st.jobs.insert(r.id, mem);
-                if delayed {
+                if held_back {
+                    // not queued, not delayed: `release_unique` promotes it
+                } else if delayed {
                     st.delay(r.id, r.spec.run_at);
                 } else {
                     st.enqueue(r.id, now);
@@ -517,6 +543,7 @@ impl Engine {
         let now = self.now();
         let mut tell: Option<(tokio::sync::mpsc::Sender<ServerMessage>, pb::CancelJob)> = None;
         let mut done: Option<(Option<Id>, Option<Id>)> = None;
+        let mut promoted = false;
         {
             let mut st = self.st.lock();
             let Some(job) = st.jobs.get_mut(&jid) else {
@@ -532,16 +559,20 @@ impl Engine {
             } else {
                 st.unready(jid);
                 let Some(job) = st.jobs.remove(&jid) else { return Err(Error::Internal("job vanished".into())) };
-                if let Some(k) = &job.unique_key
-                    && st.unique.get(k) == Some(&jid)
-                {
-                    st.unique.remove(k);
+                if let Some(k) = &job.unique_key {
+                    if st.follow.get(k) == Some(&jid) {
+                        st.follow.remove(k);
+                    }
+                    promoted = st.release_unique(k, jid, now);
                 }
                 done = Some((job.batch, job.run));
             }
         }
         if let Some((tx, msg)) = tell {
             let _ = tx.try_send(ServerMessage { msg: Some(Msg::Cancel(msg)) });
+        }
+        if promoted {
+            self.kick();
         }
         if let Some((batch, run)) = done {
             self.store

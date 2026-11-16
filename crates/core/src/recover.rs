@@ -155,6 +155,30 @@ pub(crate) fn load(e: &Arc<Engine>) -> Result<()> {
         st.runners.insert(r.id, r);
     }
     let mut stale_attempts = Vec::new();
+    // two live jobs on one key = a coalesce pair: the one that already started holds it, the other is held back
+    let mut followers: std::collections::HashSet<Id> = std::collections::HashSet::new();
+    {
+        let mut holder: HashMap<&str, (Id, bool)> = HashMap::new();
+        let mut waiting: HashMap<&str, Id> = HashMap::new();
+        for (id, _, _, state, attempts, _, _, _, _, _, unique, ..) in &loaded.jobs {
+            let Some(k) = unique.as_deref() else { continue };
+            let started = *state != JobState::Pending as i32 || *attempts > 0;
+            match holder.get(k).copied() {
+                None => {
+                    holder.insert(k, (*id, started));
+                }
+                Some((h, h_started)) => {
+                    if started && !h_started {
+                        waiting.insert(k, h);
+                        holder.insert(k, (*id, true));
+                    } else {
+                        waiting.entry(k).or_insert(*id);
+                    }
+                }
+            }
+        }
+        followers.extend(waiting.values().copied());
+    }
     for (id, spec, app, state, attempts, next_try, created, batch, run, step, unique, request, last_error, wait_ms) in loaded.jobs {
         let spec = Arc::new(spec);
         let mut mem = JobMem {
@@ -178,8 +202,13 @@ pub(crate) fn load(e: &Arc<Engine>) -> Result<()> {
             next_try_at: next_try,
             last_error,
         };
+        let follower = followers.contains(&id);
         if let Some(k) = unique {
-            st.unique.insert(k, id);
+            if follower {
+                st.follow.insert(k, id);
+            } else {
+                st.unique.insert(k, id);
+            }
         }
         let qname = spec.queue.clone();
         match mem.state {
@@ -226,6 +255,10 @@ pub(crate) fn load(e: &Arc<Engine>) -> Result<()> {
             JobState::Retrying => {
                 st.jobs.insert(id, mem);
                 st.delay(id, next_try.max(spec.run_at));
+            }
+            _ if follower => {
+                // held back until the key's running job ends
+                st.jobs.insert(id, mem);
             }
             _ => {
                 let at = spec.run_at;

@@ -255,6 +255,8 @@ pub(crate) struct State {
     pub delayed: BinaryHeap<Reverse<(i64, Id)>>,
     pub leases: BinaryHeap<Reverse<(i64, Id, u64)>>,
     pub unique: HashMap<String, Id>,
+    /// Coalescing follow-up per unique key: a pending job held back until the key's holder in `unique` ends.
+    pub follow: HashMap<String, Id>,
     pub requests: HashMap<(String, String), (Id, i64)>,
     pub runners: HashMap<Id, RunnerMem>,
     pub runner_tokens: HashMap<String, Id>,
@@ -300,6 +302,35 @@ impl State {
             let q = self.queue(&qname);
             q.ready_len = q.ready_len.saturating_sub(1);
         }
+    }
+
+    /// The job holding `key` has ended: frees the key, or hands it to the waiting coalesce follow-up and makes that
+    /// one eligible (ready, or delayed to its `run_at`). Returns true when a follow-up was promoted (kick the pump).
+    pub fn release_unique(&mut self, key: &str, id: Id, now: i64) -> bool {
+        if self.unique.get(key) != Some(&id) {
+            return false;
+        }
+        self.unique.remove(key);
+        let Some(f) = self.follow.remove(key) else { return false };
+        self.unique.insert(key.to_string(), f);
+        self.promote(f, now)
+    }
+
+    /// Makes a held-back follow-up eligible. False when it is not in memory yet (its dispatch finishes the job).
+    pub fn promote(&mut self, f: Id, now: i64) -> bool {
+        let Some(j) = self.jobs.get(&f) else { return false };
+        let at = j.spec.run_at;
+        if at > now {
+            self.delay(f, at);
+        } else {
+            self.enqueue(f, now);
+        }
+        true
+    }
+
+    /// True when the job has started at least once (running, or waiting for a retry): it is the key's running holder.
+    pub fn started(&self, id: Id) -> bool {
+        self.jobs.get(&id).is_some_and(|j| j.lease.is_some() || j.attempts > 0 || j.state != JobState::Pending)
     }
 
     pub fn delay(&mut self, id: Id, at: i64) {

@@ -666,10 +666,9 @@ impl Engine {
                 }
                 r.runtime_today_ms += runtime;
             }
-            if let Some(k) = unique
-                && st.unique.get(&k) == Some(&jid)
-            {
-                st.unique.remove(&k);
+            if let Some(k) = unique {
+                // frees the key, or makes the coalesce follow-up eligible (the kick below wakes the pump)
+                st.release_unique(&k, jid, now);
             }
             if new_state == JobState::Retrying {
                 st.delay(jid, next_try);

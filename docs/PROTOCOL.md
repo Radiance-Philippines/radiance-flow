@@ -35,6 +35,14 @@ Content-Type: application/json
   - `unavailable` (503)
   - `internal` (500)
 - **Safe repeats:** `requestId` makes Dispatch safe to repeat for 24 h. A repeat answers `"deduplicated": true` with the first job.
+- **`uniqueKey`:** at most one pending or running job per key. A second Dispatch with the same key answers `"deduplicated": true` with the job that holds it.
+- **`coalesce`** (`"coalesce": true` in the spec, only meaningful with a `uniqueKey`): "run again after you finish" for event-driven work.
+  - A key may then have **one running job and one pending follow-up**.
+  - Dispatch while only a running job holds the key creates one pending follow-up. Dispatch while a follow-up already exists returns it (`"deduplicated": true`). Dispatch while the holder has not started yet returns the holder, as without `coalesce`.
+  - The follow-up is not eligible to start while another job with the key runs, so two copies never run at once. It becomes eligible as soon as the running job ends (completed, failed for good or cancelled).
+  - A job waiting for a retry backoff still counts as the running one, so the follow-up waits for its final outcome.
+  - Both survive a Flow restart. Cancelling the follow-up drops it; the running job is unaffected.
+  - Without `coalesce` nothing changes. Pipeline step `unique:` and schedules do not coalesce.
 
 **Live lines from `tools/live-forward.php`.** The key is the shop and the audience is the person. The offset is the shop's own rising `rpos_events.event_id`; an offset at or below the shop's last is dropped, as the Node hub did:
 

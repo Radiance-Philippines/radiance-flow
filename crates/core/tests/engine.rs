@@ -462,3 +462,235 @@ async fn an_engine_with_no_work_shuts_down_cleanly() {
     let e: Arc<Engine> = open(dir.path(), &c);
     e.shutdown().await;
 }
+
+fn coalesce_spec(key: &str) -> pb::JobSpec {
+    let mut s = spec("demo.coalesce");
+    s.unique_key = key.into();
+    s.coalesce = true;
+    s
+}
+
+async fn disp(e: &Arc<Engine>, s: &pb::JobSpec) -> (String, bool) {
+    let r = e.dispatch("x", pb::DispatchRequest { spec: Some(s.clone()), request_id: String::new() }).await.unwrap();
+    (r.job.unwrap().id, r.deduplicated)
+}
+
+#[tokio::test]
+async fn coalesce_keeps_one_running_and_one_pending_and_serializes() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = clock();
+    let e = open(dir.path(), &c);
+    let mut line = runner(&e, "t", &["default"], 4).await;
+    let s = coalesce_spec("admin-tools");
+    let (first, d1) = disp(&e, &s).await;
+    assert!(!d1);
+    // while the first is only pending, a repeat still returns it
+    assert_eq!(disp(&e, &s).await, (first.clone(), true));
+    e.pump_now().await;
+    let a1 = line.assignments();
+    assert_eq!(a1.len(), 1);
+    // running now: one new pending follow-up, then the third dispatch dedupes to it
+    let (second, d2) = disp(&e, &s).await;
+    assert!(!d2 && second != first);
+    assert_eq!(disp(&e, &s).await, (second.clone(), true));
+    assert_eq!(state(&e, &second).await, JobState::Pending);
+    // the follow-up does not start while the first runs, even with a free slot
+    e.pump_now().await;
+    assert!(line.assignments().is_empty());
+    assert!(complete(&e, &a1[0], true).await.accepted);
+    e.pump_now().await;
+    let a2 = line.assignments();
+    assert_eq!(a2.len(), 1);
+    assert_eq!(a2[0].job.as_ref().unwrap().id, second);
+    // the follow-up now holds the key and is running: a new dispatch makes another follow-up
+    let (third, d3) = disp(&e, &s).await;
+    assert!(!d3 && third != second);
+    assert!(complete(&e, &a2[0], true).await.accepted);
+    e.pump_now().await;
+    let a3 = line.assignments();
+    assert_eq!(a3[0].job.as_ref().unwrap().id, third);
+    assert!(complete(&e, &a3[0], true).await.accepted);
+    // all done: the key is free
+    let (fourth, d4) = disp(&e, &s).await;
+    assert!(!d4);
+    assert_ne!(fourth, third);
+}
+
+#[tokio::test]
+async fn coalesce_follow_up_starts_after_the_running_one_fails_for_good() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = clock();
+    let e = open(dir.path(), &c);
+    let mut line = runner(&e, "t", &["default"], 4).await;
+    let mut s = coalesce_spec("k");
+    s.max_attempts = 2;
+    s.backoff_s = vec![10];
+    let (first, _) = disp(&e, &s).await;
+    e.pump_now().await;
+    let a1 = line.assignments().remove(0);
+    let (second, _) = disp(&e, &s).await;
+    // first attempt fails: it is retrying, still the holder, the follow-up keeps waiting
+    complete(&e, &a1, false).await;
+    assert_eq!(state(&e, &first).await, JobState::Retrying);
+    e.pump_now().await;
+    assert!(line.assignments().is_empty());
+    assert_eq!(disp(&e, &s).await, (second.clone(), true));
+    c.advance(10_000);
+    e.tick().await;
+    e.pump_now().await;
+    let a2 = line.assignments();
+    assert_eq!(a2.len(), 1);
+    assert_eq!(a2[0].job.as_ref().unwrap().id, first);
+    complete(&e, &a2[0], false).await;
+    assert_eq!(state(&e, &first).await, JobState::Failed);
+    e.pump_now().await;
+    let a3 = line.assignments();
+    assert_eq!(a3.len(), 1);
+    assert_eq!(a3[0].job.as_ref().unwrap().id, second);
+}
+
+#[tokio::test]
+async fn coalesce_follow_up_starts_when_the_running_one_is_cancelled_and_cancelling_it_drops_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = clock();
+    let e = open(dir.path(), &c);
+    let mut line = runner(&e, "t", &["default"], 4).await;
+    let s = coalesce_spec("k");
+    let (first, _) = disp(&e, &s).await;
+    e.pump_now().await;
+    let a1 = line.assignments().remove(0);
+    let (second, _) = disp(&e, &s).await;
+    // cancelling the follow-up leaves the running job alone and frees the follow-up slot
+    e.cancel_job(&second, "t").await.unwrap();
+    assert_eq!(state(&e, &first).await, JobState::Running);
+    let (third, d) = disp(&e, &s).await;
+    assert!(!d && third != second);
+    // cancelling the running job: the runner answers, the job ends cancelled and the follow-up starts
+    e.cancel_job(&first, "t").await.unwrap();
+    assert!(complete(&e, &a1, false).await.accepted);
+    assert_eq!(state(&e, &first).await, JobState::Cancelled);
+    e.pump_now().await;
+    let a2 = line.assignments();
+    assert_eq!(a2.len(), 1);
+    assert_eq!(a2[0].job.as_ref().unwrap().id, third);
+}
+
+#[tokio::test]
+async fn coalesce_pair_survives_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = clock();
+    let s = coalesce_spec("k");
+    let (first, second, held, runner_id) = {
+        let e = open(dir.path(), &c);
+        let mut line = runner(&e, "t", &["default"], 4).await;
+        let (first, _) = disp(&e, &s).await;
+        e.pump_now().await;
+        let a = line.assignments().remove(0);
+        let (second, _) = disp(&e, &s).await;
+        (first, second, a, line.id)
+    };
+    let e = open(dir.path(), &c);
+    assert_eq!(state(&e, &first).await, JobState::Running);
+    assert_eq!(state(&e, &second).await, JobState::Pending);
+    // the follow-up is still held back, and a new dispatch still dedupes to it
+    assert_eq!(disp(&e, &s).await, (second.clone(), true));
+    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+    let hello = pb::Hello { held: vec![pb::LeaseRef { job_id: first.clone(), lease: held.lease.clone() }], ..Default::default() };
+    e.connect_runner(runner_id, &hello, tx, "127.0.0.1").unwrap();
+    e.pump_now().await;
+    let mut early = 0;
+    while let Ok(m) = rx.try_recv() {
+        if matches!(m.msg, Some(pb::server_message::Msg::Assign(_))) {
+            early += 1;
+        }
+    }
+    assert_eq!(early, 0, "the follow-up must wait for the running job after a restart");
+    assert!(complete(&e, &held, true).await.accepted);
+    e.pump_now().await;
+    let mut got = Vec::new();
+    while let Ok(m) = rx.try_recv() {
+        if let Some(pb::server_message::Msg::Assign(a)) = m.msg {
+            got.push(a);
+        }
+    }
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].job.as_ref().unwrap().id, second);
+}
+
+#[tokio::test]
+async fn without_coalesce_a_second_dispatch_still_returns_the_running_job() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = clock();
+    let e = open(dir.path(), &c);
+    let mut line = runner(&e, "t", &["default"], 4).await;
+    let mut s = spec("demo.plain");
+    s.unique_key = "k".into();
+    let (first, _) = disp(&e, &s).await;
+    e.pump_now().await;
+    let a = line.assignments().remove(0);
+    assert_eq!(disp(&e, &s).await, (first, true));
+    assert!(complete(&e, &a, true).await.accepted);
+    assert!(!disp(&e, &s).await.1);
+}
+
+/// Random dispatch / start / complete orders: never two running on one key, and a dispatch made after the last
+/// start is always followed by a later run.
+#[tokio::test]
+async fn coalesce_random_orders_never_overlap_and_never_lose_a_wake_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = clock();
+    let e = open(dir.path(), &c);
+    let mut line = runner(&e, "t", &["default"], 8).await;
+    let s = coalesce_spec("k");
+    let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mut running: Vec<pb::Assignment> = Vec::new();
+    // a dispatch since the last start (a wake-up not yet covered by a started run)
+    let mut uncovered = false;
+    let mut started = 0usize;
+    for _ in 0..300 {
+        match next() % 3 {
+            0 => {
+                disp(&e, &s).await;
+                uncovered = true;
+            }
+            1 => {
+                e.pump_now().await;
+                let got = line.assignments();
+                if !got.is_empty() {
+                    started += got.len();
+                    uncovered = false;
+                    running.extend(got);
+                }
+            }
+            _ => {
+                if let Some(a) = running.pop() {
+                    assert!(complete(&e, &a, true).await.accepted);
+                }
+            }
+        }
+        assert!(running.len() <= 1, "two copies running at once");
+    }
+    // drain: finish what runs; a dispatch after the last start must produce another run
+    loop {
+        if let Some(a) = running.pop() {
+            assert!(complete(&e, &a, true).await.accepted);
+        }
+        e.pump_now().await;
+        let got = line.assignments();
+        if got.is_empty() {
+            break;
+        }
+        started += got.len();
+        uncovered = false;
+        running.extend(got);
+        assert!(running.len() <= 1);
+    }
+    assert!(!uncovered, "a dispatch after the last start never ran");
+    assert!(started > 0);
+}
