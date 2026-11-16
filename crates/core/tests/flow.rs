@@ -53,6 +53,23 @@ async fn a_schedule_fires_in_manila_time_and_skips_while_its_job_is_live() {
 }
 
 #[tokio::test]
+async fn a_scheduler_that_falls_behind_shows_in_its_lateness() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = clock();
+    let e = open(dir.path(), &c);
+    e.put_schedule(sched("backup", "0 2 * * *"), "owner").await.unwrap();
+    assert_eq!(e.schedules_late_ms(NEXT_2AM - 1), 0);
+    // no tick for 3 minutes past its time: the watchdog sees it late
+    assert_eq!(e.schedules_late_ms(NEXT_2AM + 180_000), 180_000);
+    c.set(NEXT_2AM + 180_000);
+    e.tick().await;
+    assert_eq!(e.schedules_late_ms(NEXT_2AM + 180_000), 0);
+    // a disabled schedule never counts
+    e.set_schedule_enabled("backup", false, "owner").await.unwrap();
+    assert_eq!(e.schedules_late_ms(NEXT_2AM + 3 * 86_400_000), 0);
+}
+
+#[tokio::test]
 async fn a_missed_run_catches_up_only_within_its_window() {
     let dir = tempfile::tempdir().unwrap();
     let c = clock();

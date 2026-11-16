@@ -269,6 +269,14 @@ impl Engine {
         self.fire(name, now, "manual").await
     }
 
+    /// How far the scheduler is behind: the oldest enabled schedule whose fire time has passed, in ms (0 = on time).
+    /// The watchdog reads it through `/_flow/health`; a healthy loop fires within a second of `next_at`.
+    #[must_use]
+    pub fn schedules_late_ms(&self, now: i64) -> i64 {
+        let st = self.st.lock();
+        st.schedules.values().filter(|m| m.spec.enabled && m.next_at > 0).map(|m| (now - m.next_at).max(0)).max().unwrap_or(0)
+    }
+
     /// Fires every due schedule; returns when the next one is due.
     pub(crate) async fn fire_schedules(self: &Arc<Self>, now: i64) -> i64 {
         let mut due: Vec<(String, i64, &'static str)> = Vec::new();

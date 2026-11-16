@@ -69,10 +69,18 @@ async fn ws_route(State(app): State<App>, headers: HeaderMap, Peer(peer): Peer, 
     upgrade.max_message_size(64 * 1024).on_upgrade(move |socket| crate::ws::run(ctx, socket, addr, false))
 }
 
+/// A scheduler more than this far behind is stuck: health answers 503 so the ribs02 watchdog (the radiance hub's
+/// site round) raises an alert even though the process is still up.
+const SCHEDULER_LATE_MS: i64 = 120_000;
+
 async fn health(State(app): State<App>) -> Response {
-    let up = (app.engine.now() - app.engine.started_ms) / 1000;
-    let body = serde_json::json!({"ok": true, "version": app.engine.cfg.version, "up": up});
-    ([(header::CONTENT_TYPE, "application/json"), (header::CACHE_CONTROL, "no-store")], body.to_string()).into_response()
+    let now = app.engine.now();
+    let up = (now - app.engine.started_ms) / 1000;
+    let late_s = app.engine.schedules_late_ms(now) / 1000;
+    let ok = late_s * 1000 <= SCHEDULER_LATE_MS;
+    let body = serde_json::json!({"ok": ok, "version": app.engine.cfg.version, "up": up, "schedules_late_s": late_s});
+    let code = if ok { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE };
+    (code, [(header::CONTENT_TYPE, "application/json"), (header::CACHE_CONTROL, "no-store")], body.to_string()).into_response()
 }
 
 /// The HTTP side: Connect, /ws, /hooks, Flow's health, and (when on) the live hub compat routes at the root.
