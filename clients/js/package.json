@@ -1,0 +1,20 @@
+{
+  "name": "@radiance/flow-live",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Radiance Flow live lines for browsers: protobuf-es frames over /ws, resume by offset, JSON poll fallback",
+  "type": "module",
+  "scripts": {
+    "gen": "buf generate ../../proto",
+    "build": "npm run gen && esbuild src/index.ts --bundle --minify --format=iife --global-name=RadianceFlowLive --target=es2020 --outfile=dist/flow-live.js && esbuild src/index.ts --bundle --format=esm --target=es2020 --outfile=dist/flow-live.mjs",
+    "test": "npm run build && node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "@bufbuild/protobuf": "^2.10.0"
+  },
+  "devDependencies": {
+    "@bufbuild/buf": "^1.59.0",
+    "@bufbuild/protoc-gen-es": "^2.10.0",
+    "esbuild": "^0.25.0"
+  }
+}

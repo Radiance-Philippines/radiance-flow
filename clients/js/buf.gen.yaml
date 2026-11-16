@@ -1,0 +1,13 @@
+version: v2
+plugins:
+  - local: protoc-gen-es
+    out: src/gen
+    opt:
+      - target=ts
+      - import_extension=js
+inputs:
+  - directory: ../../proto
+    paths:
+      - radiance/flow/v1/live.proto
+      - radiance/flow/v1/events.proto
+      - radiance/flow/v1/common.proto
