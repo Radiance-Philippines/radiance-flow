@@ -1,7 +1,11 @@
-import { Hand, TriangleAlert } from 'lucide-react';
+import { ChevronsDown, ChevronsUp, Hand, TriangleAlert } from 'lucide-react';
+import { useState } from 'react';
+import { Button } from '@/components/ui/button';
 import { ICONS } from '@/components/flow/canvas/step-node';
 import { StateBadge } from '@/components/flow/flow-ui';
 import { cn } from '@/lib/utils';
+
+export const STEP_LIST_PAGE = 20;
 
 export type StepListItem = {
     id: string;
@@ -26,17 +30,25 @@ export function StepList({
     onPick: (id: string) => void;
     label?: string;
 }) {
+    const [shown, setShown] = useState(STEP_LIST_PAGE);
+
     if (items.length === 0) {
         return null;
     }
 
+    // the picked step stays in view even when it is past the page
+    const at = items.findIndex((s) => s.id === selected);
+    const count = Math.max(shown, at + 1);
+    const hidden = items.length - count;
+
     return (
+        <div className="flex flex-col gap-1.5 md:hidden" data-test="step-list-wrap">
         <ul
-            className="flex flex-col gap-1.5 md:hidden"
+            className="flex flex-col gap-1.5"
             aria-label={label}
             data-test="step-list"
         >
-            {items.map((s) => {
+            {items.slice(0, count).map((s) => {
                 const Icon = ICONS[s.icon] ?? ICONS.job;
 
                 return (
@@ -90,5 +102,33 @@ export function StepList({
                 );
             })}
         </ul>
+        {(hidden > 0 || count > STEP_LIST_PAGE) && (
+            <div className="flex items-center gap-2">
+                {hidden > 0 && (
+                    <Button
+                        variant="outline"
+                        size="sm"
+                        data-test="step-list-more"
+                        onClick={() => setShown(count + STEP_LIST_PAGE)}
+                    >
+                        <ChevronsDown className="size-4" /> Show{' '}
+                        {Math.min(STEP_LIST_PAGE, hidden)} more
+                    </Button>
+                )}
+                {count > STEP_LIST_PAGE && (
+                    <Button
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => setShown(STEP_LIST_PAGE)}
+                    >
+                        <ChevronsUp className="size-4" /> Show fewer
+                    </Button>
+                )}
+                <span className="ml-auto text-xs text-muted-foreground">
+                    {Math.min(count, items.length)} of {items.length}
+                </span>
+            </div>
+        )}
+        </div>
     );
 }

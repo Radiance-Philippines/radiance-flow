@@ -247,7 +247,12 @@ function Panel({
                         </Field>
                     )}
 
-                    <div className="flex flex-wrap gap-2">
+                    <div className="flex flex-col gap-2 md:flex-row md:flex-wrap md:items-center">
+                        {/* on a phone Validate and Save stay in a bar at the bottom of the screen */}
+                        <div
+                            className="fixed inset-x-0 bottom-0 z-20 grid grid-cols-2 gap-2 border-t bg-background/95 px-4 py-2 backdrop-blur md:static md:order-1 md:flex md:border-0 md:bg-transparent md:p-0 md:backdrop-blur-none"
+                            data-test="primary-actions"
+                        >
                         <Button
                             variant="outline"
                             onClick={() => void validate()}
@@ -272,8 +277,12 @@ function Panel({
                                   ? 'Commit and save'
                                   : 'Save'}
                         </Button>
+                        </div>
+                        <div className="order-3 h-12 md:hidden" aria-hidden />
+                        <div className="order-1 grid grid-cols-2 gap-2 md:order-2 md:flex md:flex-1 md:flex-wrap">
                         <Button
                             variant="outline"
+                            className="col-span-2 md:col-auto"
                             onClick={() => setWizard(true)}
                             disabled={!owner}
                             title={owner ? undefined : OWNER_ONLY_REASON}
@@ -293,7 +302,7 @@ function Panel({
                         {pipeline && (
                             <Button
                                 variant="ghost"
-                                className="ml-auto text-red-600"
+                                className="text-red-600 md:ml-auto"
                                 disabled={!owner}
                                 title={owner ? undefined : OWNER_ONLY_REASON}
                                 onClick={() => setDrop(true)}
@@ -301,6 +310,7 @@ function Panel({
                                 <Trash2 className="size-4" /> Delete
                             </Button>
                         )}
+                        </div>
                     </div>
                     <PipelineWizard
                         open={wizard}

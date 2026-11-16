@@ -208,3 +208,16 @@
 .react-flow__node {
     font-family: inherit;
 }
+
+/* a placeholder must not look like a value: paler and slanted (the canvas inspector) */
+[data-test='canvas-editor'] input::placeholder {
+    opacity: 0.5;
+    font-style: italic;
+}
+
+/* the running edges stop moving for people who asked for less motion */
+@media (prefers-reduced-motion: reduce) {
+    .react-flow__edge.animated path {
+        animation: none !important;
+    }
+}

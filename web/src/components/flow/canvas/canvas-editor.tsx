@@ -14,11 +14,11 @@ import {
     useNodesInitialized,
     useNodesState,
     useReactFlow,
+    useStore,
 } from '@xyflow/react';
 import {
     FileCode2,
     LayoutDashboard,
-    Lock,
     MousePointerClick,
     Plus,
     TriangleAlert,
@@ -55,8 +55,8 @@ import {
     SheetTitle,
     SheetTrigger,
 } from '@/components/ui/sheet';
-import { OWNER_ONLY_REASON } from '@/hooks/use-is-owner';
 import { useMedia } from '@/hooks/use-media';
+import { fitReadable } from '@/lib/canvas/fit';
 import { arrange, NODE_H, NODE_W, type XY } from '@/lib/canvas/layout';
 import { mapErrors } from '@/lib/canvas/validation';
 import {
@@ -133,6 +133,11 @@ function Editor({
     const inspectorRef = useRef<HTMLDivElement>(null);
     const wide = useMedia('(min-width: 1280px)');
     const narrow = useMedia('(max-width: 767px)');
+    const coarse = useMedia('(pointer: coarse)');
+    // a sheet, a phone or a finger: items are pressed, not dragged
+    const touch = !wide || coarse;
+    const width = useStore((st) => st.width);
+    const height = useStore((st) => st.height);
     const ready = useNodesInitialized();
     const step = steps.find((s) => s.id === selected) ?? null;
 
@@ -209,23 +214,19 @@ function Editor({
         );
     }, [steps, byStep, readOnly, layout, setNodes, setEdges]);
 
+    // never smaller than 75%: a bigger graph is panned, not shrunk (the text stays readable)
     const fit = useCallback(
         (animate = true) =>
-            rf.fitView({
-                padding: 0.15,
-                maxZoom: 1,
-                minZoom: narrow ? 0.6 : 0.2,
-                duration: animate ? 250 : 0,
-            }),
-        [rf, narrow],
+            fitReadable(rf, { width, height }, { duration: animate ? 250 : 0 }),
+        [rf, width, height],
     );
 
     useEffect(() => {
-        if (ready && !fitted.current && nodes.length > 0) {
+        if (ready && !fitted.current && nodes.length > 0 && width > 0 && height > 0) {
             fitted.current = true;
-            void fit(false);
+            fit(false);
         }
-    }, [ready, nodes.length, fit]);
+    }, [ready, nodes.length, width, height, fit]);
 
     useEffect(() => {
         if (!wide && selected && inspectorRef.current) {
@@ -267,13 +268,20 @@ function Editor({
     const add = (what: Dropped, at?: XY) => {
         if (what.type === 'approval') {
             if (!selected) {
-                toast.info('Select a step first, or drop Approval onto one.');
+                toast.info('Select a step first, then press Approval.');
 
                 return;
             }
 
-            if (apply((y) => updateStep(y, selected, { approval: true }))) {
-                toast.success(`${selected} now needs approval.`);
+            // pressed on a step that already has it: it is taken off again
+            const on = !step?.approval;
+
+            if (apply((y) => updateStep(y, selected, { approval: on }))) {
+                toast.success(
+                    on
+                        ? `${selected} now needs approval.`
+                        : `${selected} no longer needs approval.`,
+                );
             }
 
             return;
@@ -473,11 +481,22 @@ function Editor({
     const palette = (
         <Palette
             disabled={readOnly}
+            touch={touch}
             onAdd={(w) => {
                 add(w);
                 setSheet(false);
             }}
-            approvalHint="Drop it on a step, or select a step and press it. It sets approval: true."
+        />
+    );
+    // the sheet's own palette is never dragged: the sheet covers the canvas
+    const sheetPalette = (
+        <Palette
+            disabled={readOnly}
+            touch
+            onAdd={(w) => {
+                add(w);
+                setSheet(false);
+            }}
         />
     );
 
@@ -504,15 +523,6 @@ function Editor({
 
     return (
         <div className="flex flex-col gap-3" data-test="canvas-editor">
-            {readOnly && (
-                <Callout tone="info" icon={Lock} title="Read-only">
-                    <p>
-                        {OWNER_ONLY_REASON} You can pan, zoom and open a step to
-                        read it.
-                    </p>
-                </Callout>
-            )}
-
             <div className="flex flex-wrap items-center gap-2">
                 {!readOnly && !wide && (
                     <Sheet open={sheet} onOpenChange={setSheet}>
@@ -521,15 +531,23 @@ function Editor({
                                 <Plus className="size-4" /> Add step
                             </Button>
                         </SheetTrigger>
-                        <SheetContent side="left" className="w-72 overflow-y-auto">
-                            <SheetHeader>
+                        <SheetContent
+                            side={narrow ? 'bottom' : 'left'}
+                            className={
+                                narrow
+                                    ? 'max-h-[85vh] overflow-y-auto rounded-t-2xl'
+                                    : 'w-72 overflow-y-auto'
+                            }
+                            data-test="add-sheet"
+                        >
+                            <SheetHeader className={narrow ? 'text-center' : undefined}>
                                 <SheetTitle>Add a step</SheetTitle>
                                 <SheetDescription>
                                     Press one: it joins the selected step, or
                                     lands in the middle.
                                 </SheetDescription>
                             </SheetHeader>
-                            <div className="px-4 pb-6">{palette}</div>
+                            <div className="px-4 pb-6">{sheetPalette}</div>
                         </SheetContent>
                     </Sheet>
                 )}
@@ -591,12 +609,20 @@ function Editor({
                     >
                         <Background variant={BackgroundVariant.Dots} gap={18} />
                         <Controls showInteractive={false} />
-                        <MiniMap
-                            pannable
-                            zoomable
-                            className="!hidden sm:!block"
-                            maskColor="rgb(0 0 0 / 0.08)"
-                        />
+                        {wide && (
+                            <MiniMap
+                                pannable
+                                zoomable
+                                style={{ width: 120, height: 80 }}
+                                nodeBorderRadius={6}
+                                nodeStrokeWidth={0}
+                                nodeColor={(n) =>
+                                    n.selected ? '#f6b17a' : '#e4e4e7'
+                                }
+                                maskColor="rgb(0 0 0 / 0.04)"
+                                className="!opacity-80"
+                            />
+                        )}
                     </ReactFlow>
                     {steps.length === 0 && (
                         <div
@@ -608,9 +634,9 @@ function Editor({
                             <p className="max-w-xs text-sm text-muted-foreground">
                                 {readOnly
                                     ? 'This pipeline has no steps.'
-                                    : wide
-                                      ? 'Drag a step from the palette onto the canvas to start.'
-                                      : 'Press Add step to start.'}
+                                    : touch
+                                      ? 'Press Add step to start.'
+                                      : 'Drag a step from the palette onto the canvas to start.'}
                             </p>
                         </div>
                     )}
@@ -625,8 +651,6 @@ function Editor({
                     ))}
             </div>
 
-            {!wide && inspector}
-
             <StepList
                 items={steps.map((s) => ({
                     id: s.id,
@@ -639,6 +663,9 @@ function Editor({
                 selected={selected}
                 onPick={pick}
             />
+
+            {!wide && inspector}
+
         </div>
     );
 }

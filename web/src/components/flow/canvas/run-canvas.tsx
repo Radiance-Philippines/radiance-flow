@@ -5,10 +5,14 @@ import {
     Controls,
     type Edge,
     MarkerType,
-    MiniMap,
     ReactFlow,
+    useNodesInitialized,
+    useReactFlow,
+    useStore,
 } from '@xyflow/react';
-import { useMemo } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
+import { useMedia } from '@/hooks/use-media';
+import { fitReadable } from '@/lib/canvas/fit';
 import { StepList } from '@/components/flow/canvas/step-list';
 import {
     nodeTypes,
@@ -18,6 +22,24 @@ import { fDuration, stateKey } from '@/components/flow/flow-ui';
 import type { StepRun } from '@/components/flow/types';
 import { arrange } from '@/lib/canvas/layout';
 import { countLine, runNodes } from '@/lib/canvas/run-graph';
+
+/** Fits the graph once its nodes are measured, never below 75% (a long run is panned, not shrunk) */
+function FirstFit() {
+    const rf = useReactFlow();
+    const ready = useNodesInitialized();
+    const width = useStore((st) => st.width);
+    const height = useStore((st) => st.height);
+    const done = useRef(false);
+
+    useEffect(() => {
+        if (ready && !done.current && width > 0 && height > 0) {
+            done.current = true;
+            fitReadable(rf, { width, height });
+        }
+    }, [ready, width, height, rf]);
+
+    return null;
+}
 
 const GOING = ['RUNNING', 'QUEUED', 'WAITING_APPROVAL'];
 
@@ -34,6 +56,7 @@ export function RunCanvas({
     picked: string | null;
     onPick: (key: string) => void;
 }) {
+    const calm = useMedia('(prefers-reduced-motion: reduce)');
     const groups = useMemo(() => runNodes(steps), [steps]);
     const shape = groups.map((g) => `${g.id}<${g.needs.join(',')}`).join('|');
     // positions depend on the shape of the graph only, not on states
@@ -84,12 +107,12 @@ export function RunCanvas({
                         source: n,
                         target: g.id,
                         type: 'smoothstep',
-                        animated: GOING.includes(stateKey(g.state)),
+                        animated: !calm && GOING.includes(stateKey(g.state)),
                         markerEnd: { type: MarkerType.ArrowClosed },
                     })),
             ),
         // eslint-disable-next-line react-hooks/exhaustive-deps
-        [groups],
+        [groups, calm],
     );
 
     return (
@@ -114,8 +137,6 @@ export function RunCanvas({
                             onPick(g.key);
                         }
                     }}
-                    fitView
-                    fitViewOptions={{ padding: 0.15, maxZoom: 1, minZoom: 0.55 }}
                     minZoom={0.2}
                     maxZoom={1.5}
                     zoomOnDoubleClick={false}
@@ -123,12 +144,7 @@ export function RunCanvas({
                 >
                     <Background variant={BackgroundVariant.Dots} gap={18} />
                     <Controls showInteractive={false} />
-                    <MiniMap
-                        pannable
-                        zoomable
-                        className="!hidden sm:!block"
-                        maskColor="rgb(0 0 0 / 0.08)"
-                    />
+                    <FirstFit />
                 </ReactFlow>
             </div>
             <StepList

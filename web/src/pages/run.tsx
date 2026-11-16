@@ -4,6 +4,8 @@ import {
     ArrowLeft,
     Ban,
     Check,
+    ChevronsDown,
+    ChevronsUp,
     ExternalLink,
     RotateCcw,
     ThumbsDown,
@@ -39,6 +41,9 @@ import {
 import { OWNER_ONLY_REASON } from '@/hooks/use-is-owner';
 import { cn } from '@/lib/utils';
 import flow from '@/lib/routes';
+
+/** matrix children shown as chips at a time */
+const CHIPS_PAGE = 12;
 
 const LIVE = ['QUEUED', 'RUNNING', 'WAITING_APPROVAL'];
 
@@ -174,6 +179,23 @@ function View({ run }: { run: Run }) {
         [steps, picked],
     );
     const siblings = group?.children ?? [];
+    const [chips, setChips] = useState({ of: '', shown: CHIPS_PAGE });
+    // a different matrix step starts at the first page again
+    const shown = chips.of === group?.id ? chips.shown : CHIPS_PAGE;
+    // failed runs first: the ones to look at must not be on page 3
+    const ordered = useMemo(
+        () => [
+            ...siblings.filter((c) => stateKey(c.state) === 'FAILED'),
+            ...siblings.filter((c) => stateKey(c.state) !== 'FAILED'),
+        ],
+        [siblings],
+    );
+    const visible = ordered.slice(0, shown);
+    const chosen = ordered.find((c) => c.key === picked);
+
+    if (chosen && !visible.includes(chosen)) {
+        visible.push(chosen);
+    }
 
     // a run that was empty when the page came: pick a step once there is one
     useEffect(() => {
@@ -264,7 +286,7 @@ function View({ run }: { run: Run }) {
                     <span className="text-sm text-muted-foreground">
                         {siblings.length} runs of {group?.id}:
                     </span>
-                    {siblings.map((c) => (
+                    {visible.map((c) => (
                         <button
                             key={c.key}
                             type="button"
@@ -279,6 +301,38 @@ function View({ run }: { run: Run }) {
                             {c.key.slice(c.key.indexOf('[') + 1, -1) || c.key}
                         </button>
                     ))}
+                    {ordered.length > visible.length && (
+                        <Button
+                            size="sm"
+                            variant="outline"
+                            className="rounded-full"
+                            data-test="chips-more"
+                            onClick={() =>
+                                setChips({
+                                    of: group?.id ?? '',
+                                    shown: shown + CHIPS_PAGE,
+                                })
+                            }
+                        >
+                            <ChevronsDown className="size-4" /> Show all{' '}
+                            {ordered.length}
+                        </Button>
+                    )}
+                    {shown > CHIPS_PAGE && (
+                        <Button
+                            size="sm"
+                            variant="ghost"
+                            className="rounded-full"
+                            onClick={() =>
+                                setChips({
+                                    of: group?.id ?? '',
+                                    shown: CHIPS_PAGE,
+                                })
+                            }
+                        >
+                            <ChevronsUp className="size-4" /> Show fewer
+                        </Button>
+                    )}
                 </div>
             )}
             {step && <StepPanel key={step.key} run={run} step={step} />}

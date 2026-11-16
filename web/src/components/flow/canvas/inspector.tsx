@@ -334,7 +334,7 @@ export function Inspector({
                         value={step.queue}
                         disabled={off}
                         onChange={(e) => onPatch({ queue: e.target.value })}
-                        placeholder="ribs"
+                        placeholder="e.g. ribs"
                     />
                 </Field>
                 <Field label="Runs on" htmlFor="step-runs-on">
@@ -345,7 +345,7 @@ export function Inspector({
                         onChange={(e) =>
                             onPatch({ runsOn: e.target.value.split(',') })
                         }
-                        placeholder="ribs02"
+                        placeholder="e.g. ribs02"
                     />
                 </Field>
             </div>

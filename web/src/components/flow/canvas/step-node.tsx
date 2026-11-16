@@ -74,7 +74,7 @@ export function StepNode({ data, selected }: NodeProps<StepFlowNode>) {
             data-state={key ? key.toLowerCase() : undefined}
             data-invalid={failed || undefined}
             className={cn(
-                'flex w-52 flex-col gap-1.5 rounded-xl border-2 bg-card p-3 text-left text-sm shadow-sm transition-shadow hover:shadow-md',
+                'flex w-52 flex-col gap-1.5 rounded-xl border-2 bg-card p-3 text-left text-base shadow-sm transition-shadow hover:shadow-md',
                 key ? (STATE_EDGE[key] ?? '') : 'border-border',
                 failed && 'border-red-600',
                 selected && 'ring-2 ring-[#f38a35]',
@@ -86,8 +86,10 @@ export function StepNode({ data, selected }: NodeProps<StepFlowNode>) {
                 className="!size-3 !border-2 !border-background !bg-muted-foreground"
             />
             <div className="flex items-center gap-2">
-                <Icon className="size-4 shrink-0 text-muted-foreground" />
-                <span className="truncate font-medium">{data.id}</span>
+                <Icon className="size-5 shrink-0 text-muted-foreground" />
+                <span className="truncate text-base font-semibold">
+                    {data.id}
+                </span>
                 {failed && (
                     <TriangleAlert
                         className="ml-auto size-4 shrink-0 text-red-600"
@@ -95,7 +97,7 @@ export function StepNode({ data, selected }: NodeProps<StepFlowNode>) {
                     />
                 )}
             </div>
-            <span className="truncate font-mono text-xs text-muted-foreground">
+            <span className="truncate font-mono text-sm text-muted-foreground">
                 {data.sub ||
                     (data.kind === 'job' && data.state === undefined
                         ? 'no job yet'

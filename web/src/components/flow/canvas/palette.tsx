@@ -33,6 +33,7 @@ function Item({
     disabled,
     dropped,
     onAdd,
+    touch,
     children,
 }: {
     kind: string;
@@ -40,6 +41,7 @@ function Item({
     disabled: boolean;
     dropped: Dropped;
     onAdd: (what: Dropped) => void;
+    touch: boolean;
     children?: React.ReactNode;
 }) {
     const Icon = ICONS[kind] ?? Hand;
@@ -48,7 +50,7 @@ function Item({
         <li>
             <button
                 type="button"
-                draggable={!disabled}
+                draggable={!disabled && !touch}
                 disabled={disabled}
                 data-test={`palette-${kind}`}
                 title={HINT[kind]}
@@ -61,13 +63,17 @@ function Item({
                     'flex w-full items-center gap-2 rounded-lg border bg-card px-2.5 py-2 text-left text-sm transition-colors',
                     disabled
                         ? 'cursor-not-allowed opacity-50'
-                        : 'cursor-grab hover:bg-accent active:cursor-grabbing',
+                        : touch
+                          ? 'min-h-11 hover:bg-accent'
+                          : 'cursor-grab hover:bg-accent active:cursor-grabbing',
                 )}
             >
-                <GripVertical
-                    className="size-3.5 shrink-0 text-muted-foreground"
-                    aria-hidden
-                />
+                {!touch && (
+                    <GripVertical
+                        className="size-3.5 shrink-0 text-muted-foreground"
+                        aria-hidden
+                    />
+                )}
                 <Icon className="size-4 shrink-0" />
                 <span className="truncate">{title}</span>
             </button>
@@ -83,11 +89,12 @@ function Item({
 export function Palette({
     disabled,
     onAdd,
-    approvalHint,
+    touch = false,
 }: {
     disabled: boolean;
     onAdd: (what: Dropped) => void;
-    approvalHint?: string;
+    /** in a sheet or on a touch screen: no drag handles and no "drop it" words, an item is pressed */
+    touch?: boolean;
 }) {
     const [shell, setShell] = useState<Shell>('bash');
 
@@ -100,6 +107,7 @@ export function Palette({
                     disabled={disabled}
                     dropped={{ type: 'job' }}
                     onAdd={onAdd}
+                    touch={touch}
                 />
                 <Item
                     kind="script"
@@ -107,6 +115,7 @@ export function Palette({
                     disabled={disabled}
                     dropped={{ type: 'script', shell }}
                     onAdd={onAdd}
+                    touch={touch}
                 >
                     <ToggleGroup
                         type="single"
@@ -142,6 +151,7 @@ export function Palette({
                         disabled={disabled}
                         dropped={{ type: 'uses', name }}
                         onAdd={onAdd}
+                    touch={touch}
                     />
                 ))}
             </ul>
@@ -153,11 +163,14 @@ export function Palette({
                     disabled={disabled}
                     dropped={{ type: 'approval' }}
                     onAdd={onAdd}
+                    touch={touch}
                 />
             </ul>
-            {approvalHint && (
-                <p className="text-xs text-muted-foreground">{approvalHint}</p>
-            )}
+            <p className="text-xs text-muted-foreground">
+                {touch
+                    ? 'Press an item to add it after the selected step. Approval toggles approval on the selected step.'
+                    : 'Drag an item onto the canvas, or select a step and press it. Drop Approval on a step to set approval: true.'}
+            </p>
         </div>
     );
 }

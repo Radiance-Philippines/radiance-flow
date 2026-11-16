@@ -160,7 +160,8 @@ describe('the canvas for staff is read-only', () => {
         const spy = vi.fn();
         render(<Harness readOnly spy={spy} />);
 
-        expect(screen.getByText('Read-only')).toBeInTheDocument();
+        // the page's one owner-only note says it; the canvas adds no second notice
+        expect(screen.queryByText(/Read-only/)).toBeNull();
         expect(screen.queryByRole('button', { name: /add step/i })).toBeNull();
         // the nodes cannot be dragged, connected or deleted
         expect(screen.getByTestId('node-build')).toBeInTheDocument();
@@ -243,5 +244,58 @@ describe('the run view graph', () => {
         await user.click(screen.getByTestId('list-snap'));
         // a matrix node opens the child that needs a look: the failed one
         expect(pick).toHaveBeenCalledWith('snap[shop=b]');
+    });
+});
+
+describe('the palette on a touch screen or in a sheet', () => {
+    it('has no drag handles and says what a press does', async () => {
+        const user = userEvent.setup();
+        const add = vi.fn();
+        const { container } = render(<Palette disabled={false} touch onAdd={add} />);
+
+        expect(screen.getByTestId('palette-job')).toHaveAttribute('draggable', 'false');
+        expect(container.querySelector('.lucide-grip-vertical')).toBeNull();
+        const text = screen.getByTestId('palette').textContent ?? '';
+        expect(text).not.toMatch(/drop it|drag/i);
+        expect(text).toMatch(/add it after the selected step/i);
+        expect(text).toMatch(/Approval toggles approval on the selected step/);
+
+        await user.click(screen.getByTestId('palette-approval'));
+        expect(add).toHaveBeenCalledWith({ type: 'approval' });
+    });
+});
+
+describe('long lists are paged', () => {
+    const many: StepRun[] = Array.from({ length: 45 }, (_, i) => ({
+        key: `s${i}`,
+        step: `s${i}`,
+        state: 'STEP_STATE_SUCCEEDED',
+        startedAt: '1000',
+        finishedAt: '2000',
+    }));
+
+    it('shows 20 steps in the list, then 20 more on a press', async () => {
+        const user = userEvent.setup();
+        render(<RunCanvas steps={many} picked="s0" onPick={() => undefined} />);
+
+        const list = () => within(screen.getByTestId('step-list')).getAllByRole('listitem');
+        expect(list()).toHaveLength(20);
+        await user.click(screen.getByTestId('step-list-more'));
+        expect(list()).toHaveLength(40);
+        await user.click(screen.getByTestId('step-list-more'));
+        expect(list()).toHaveLength(45);
+        expect(screen.queryByTestId('step-list-more')).toBeNull();
+    });
+
+    it('has no minimap in the run view', () => {
+        const { container } = render(
+            <RunCanvas
+                steps={[{ key: 'a', step: 'a', state: 'STEP_STATE_SUCCEEDED' }]}
+                picked="a"
+                onPick={() => undefined}
+            />,
+        );
+
+        expect(container.querySelector('.react-flow__minimap')).toBeNull();
     });
 });
