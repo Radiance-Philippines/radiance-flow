@@ -1,0 +1,180 @@
+//! The listeners: the unix socket (store-loco), the tailnet (machine runners, admin, apps), and — after the hub swap,
+//! by the owner's dialog — the public TLS port with the compat routes, /ws, /hooks and Connect for Hostinger.
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::{Body, Bytes};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, State, WebSocketUpgrade};
+use axum::http::{HeaderMap, Request, StatusCode, Uri, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{any, get, post};
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::server::conn::auto;
+use hyper_util::service::TowerToHyperService;
+use radiance_flow_core::{Engine, pb};
+use radiance_flow_events::LiveHub;
+use tower::ServiceExt;
+
+use crate::api::Api;
+use crate::auth::Auth;
+use crate::grpc::Grpc;
+use crate::hooks::Hooks;
+use crate::ws::WsCtx;
+
+/// The caller's address when the listener knows it (TCP, TLS); None on the unix socket.
+pub struct Peer(pub Option<SocketAddr>);
+
+impl<S: Send + Sync> axum::extract::FromRequestParts<S> for Peer {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut axum::http::request::Parts, _: &S) -> Result<Self, Self::Rejection> {
+        Ok(Peer(parts.extensions.get::<ConnectInfo<SocketAddr>>().map(|c| c.0)))
+    }
+}
+
+#[derive(Clone)]
+pub struct App {
+    pub api: Arc<Api>,
+    pub auth: Arc<Auth>,
+    pub hooks: Arc<Hooks>,
+    pub ws: Arc<WsCtx>,
+    pub engine: Arc<Engine>,
+}
+
+async fn connect_route(
+    State(app): State<App>,
+    uri: Uri,
+    headers: HeaderMap,
+    Peer(peer): Peer,
+    body: Bytes,
+) -> Response {
+    crate::connect::handle(Arc::clone(&app.api), Arc::clone(&app.auth), uri.path().to_string(), headers, peer, body).await
+}
+
+async fn hook_route(State(app): State<App>, Path(id): Path<String>, headers: HeaderMap, body: Bytes) -> Response {
+    app.hooks.handle(&id, &headers, &body).await
+}
+
+async fn ws_route(State(app): State<App>, headers: HeaderMap, Peer(peer): Peer, upgrade: WebSocketUpgrade) -> Response {
+    let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
+    if !app.ws.origin_ok(origin) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let ctx = Arc::clone(&app.ws);
+    let addr = peer;
+    upgrade.max_message_size(64 * 1024).on_upgrade(move |socket| crate::ws::run(ctx, socket, addr))
+}
+
+async fn health(State(app): State<App>) -> Response {
+    let up = (app.engine.now() - app.engine.started_ms) / 1000;
+    let body = serde_json::json!({"ok": true, "version": app.engine.cfg.version, "up": up});
+    ([(header::CONTENT_TYPE, "application/json"), (header::CACHE_CONTROL, "no-store")], body.to_string()).into_response()
+}
+
+/// The HTTP side: Connect, /ws, /hooks, Flow's health, and (when on) the live hub compat routes at the root.
+pub fn http_router(app: App, compat: Option<Router>) -> Router {
+    let mut r = Router::new()
+        .route("/ws", get(ws_route))
+        .route("/hooks/{id}", post(hook_route))
+        .route("/_flow/health", get(health))
+        .route("/{service}/{method}", post(connect_route))
+        .layer(DefaultBodyLimit::max(crate::connect::MAX_BODY))
+        .with_state(app);
+    if let Some(c) = compat {
+        r = r.merge(c);
+    }
+    r
+}
+
+pub fn grpc_router(app: &App) -> Router {
+    let g = Grpc { api: Arc::clone(&app.api), auth: Arc::clone(&app.auth) };
+    tonic::service::Routes::new(pb::jobs_server::JobsServer::new(g.clone()))
+        .add_service(pb::work_server::WorkServer::new(g.clone()))
+        .add_service(pb::pipelines_server::PipelinesServer::new(g.clone()))
+        .add_service(pb::schedules_server::SchedulesServer::new(g.clone()))
+        .add_service(pb::events_server::EventsServer::new(g.clone()))
+        .add_service(pb::hooks_server::HooksServer::new(g.clone()))
+        .add_service(pb::monitor_server::MonitorServer::new(g.clone()))
+        .add_service(pb::admin_server::AdminServer::new(g))
+        .into_axum_router()
+}
+
+/// gRPC and Connect share paths: `application/grpc*` goes to tonic, everything else to the HTTP router.
+pub fn split(grpc: Option<Router>, http: Router) -> Router {
+    Router::new().fallback_service(tower::service_fn(move |req: Request<Body>| {
+        let is_grpc = req.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|c| c.starts_with("application/grpc"));
+        let target = match (&grpc, is_grpc) {
+            (Some(g), true) => g.clone(),
+            _ => http.clone(),
+        };
+        async move { Ok::<Response, Infallible>(target.oneshot(req).await.unwrap_or_else(|e| match e {})) }
+    }))
+}
+
+pub async fn serve_tcp(addr: &str, router: Router) -> Result<(), String> {
+    let l = tokio::net::TcpListener::bind(addr).await.map_err(|e| format!("{addr}: {e}"))?;
+    tracing::info!("listening on {addr} (h2c, HTTP/1.1)");
+    axum::serve(l, router.into_make_service_with_connect_info::<SocketAddr>()).await.map_err(|e| e.to_string())
+}
+
+pub async fn serve_unix(path: &std::path::Path, mode: u32, router: Router) -> Result<(), String> {
+    let _ = std::fs::remove_file(path);
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let l = tokio::net::UnixListener::bind(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+    }
+    tracing::info!("listening on {}", path.display());
+    axum::serve(l, router.into_make_service()).await.map_err(|e| e.to_string())
+}
+
+pub async fn serve_tls(addr: &str, tls: Arc<rustls::ServerConfig>, router: Router) -> Result<(), String> {
+    let l = tokio::net::TcpListener::bind(addr).await.map_err(|e| format!("{addr}: {e}"))?;
+    let acceptor = tokio_rustls::TlsAcceptor::from(tls);
+    tracing::info!("listening on {addr} (TLS)");
+    loop {
+        let (tcp, peer) = match l.accept().await {
+            Ok(x) => x,
+            Err(e) => {
+                tracing::warn!("accept: {e}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+        };
+        let acceptor = acceptor.clone();
+        let router = router.clone();
+        tokio::spawn(async move {
+            let _ = tcp.set_nodelay(true);
+            let Ok(Ok(stream)) = tokio::time::timeout(Duration::from_secs(10), acceptor.accept(tcp)).await else { return };
+            let svc = router.map_request(move |mut r: Request<hyper::body::Incoming>| {
+                r.extensions_mut().insert(ConnectInfo(peer));
+                r.map(Body::new)
+            });
+            let mut b = auto::Builder::new(TokioExecutor::new());
+            b.http1().header_read_timeout(Duration::from_secs(15));
+            b.http2().keep_alive_interval(Some(Duration::from_secs(30)));
+            let _ = b.serve_connection_with_upgrades(TokioIo::new(stream), TowerToHyperService::new(svc)).await;
+        });
+    }
+}
+
+#[allow(dead_code)]
+pub fn not_found() -> Response {
+    StatusCode::NOT_FOUND.into_response()
+}
+
+#[allow(dead_code)]
+fn any_route() -> axum::routing::MethodRouter<App> {
+    any(|| async { StatusCode::NOT_FOUND })
+}
+
+#[allow(dead_code)]
+pub fn hub_of(app: &App) -> Arc<LiveHub> {
+    Arc::clone(&app.api.hub)
+}

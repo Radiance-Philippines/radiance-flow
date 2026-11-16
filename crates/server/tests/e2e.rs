@@ -1,0 +1,396 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::too_many_lines)]
+//! End to end over real sockets: gRPC with tokens and scopes, a runner on Work.Stream, Connect JSON, the WebSocket
+//! with a POS ticket, inbound hooks with signatures and replays, and the Hostinger HTTPS caller.
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use base64::Engine as _;
+use futures_util::{SinkExt, StreamExt};
+use prost::Message as _;
+use radiance_flow_core::{Config, Engine, pb, sha256_hex};
+use radiance_flow_server::config::{AppsToml, FlowToml, TicketEntry, TokenEntry};
+use radiance_flow_server::{build, serve};
+use ring::hmac;
+use tonic::metadata::MetadataValue;
+
+const ADMIN: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const POSV3: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const LIVE_SECRET: &str = "live-secret-live-secret-live-secret-42";
+
+struct Srv {
+    addr: SocketAddr,
+    engine: Arc<Engine>,
+    _dir: tempfile::TempDir,
+}
+
+async fn start() -> Srv {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("live-secret"), LIVE_SECRET).unwrap();
+    let flow: FlowToml = toml::from_str(&format!(
+        r#"
+db = "{db}"
+public_url = "http://flow.test"
+runner_url = "http://flow.test:50052"
+[compat]
+secret_file = "{secret}"
+origins = ["https://posv3.example.test"]
+[ws]
+origins = ["https://posv3.example.test"]
+"#,
+        db = dir.path().join("flow.sqlite").display(),
+        secret = dir.path().join("live-secret").display()
+    ))
+    .unwrap();
+    let apps = AppsToml {
+        token: vec![
+            TokenEntry { app: "admin".into(), name: "admin".into(), sha256: sha256_hex(ADMIN), scopes: vec!["admin".into()], rate_per_min: 0 },
+            TokenEntry {
+                app: "posv3".into(),
+                name: "posv3".into(),
+                sha256: sha256_hex(POSV3),
+                scopes: vec!["dispatch:posv3*".into(), "publish:pos.*".into()],
+                rate_per_min: 0,
+            },
+        ],
+        ticket: vec![TicketEntry { app: "posv3".into(), kind: "pos".into(), secret_file: dir.path().join("live-secret") }],
+    };
+    let engine = Engine::open(Config { db: dir.path().join("flow.sqlite"), public_url: "http://flow.test".into(), ..Config::default() }).unwrap();
+    let built = build(flow, &apps, Arc::clone(&engine)).await.unwrap();
+    engine.start();
+    radiance_flow_server::internal::start(Arc::clone(&engine)).await.unwrap();
+    radiance_flow_server::https::HttpsCaller::new(Arc::clone(&engine), built.flow.https_runner.clone()).unwrap().start();
+    let router = serve::split(Some(serve::grpc_router(&built.app)), serve::http_router(built.app.clone(), built.compat.clone()));
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l, router.into_make_service_with_connect_info::<SocketAddr>()).await });
+    Srv { addr, engine, _dir: dir }
+}
+
+fn bearer<T>(mut r: tonic::Request<T>, token: &str) -> tonic::Request<T> {
+    r.metadata_mut().insert("authorization", MetadataValue::try_from(format!("Bearer {token}")).unwrap());
+    r
+}
+
+async fn channel(addr: SocketAddr) -> tonic::transport::Channel {
+    tonic::transport::Endpoint::from_shared(format!("http://{addr}")).unwrap().connect().await.unwrap()
+}
+
+fn spec(name: &str, queue: &str) -> pb::JobSpec {
+    pb::JobSpec { name: name.into(), queue: queue.into(), payload: b"{}".to_vec(), ..Default::default() }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn grpc_scopes_and_a_runner_on_the_work_stream() {
+    let s = start().await;
+    let ch = channel(s.addr).await;
+    let mut jobs = pb::jobs_client::JobsClient::new(ch.clone());
+    // no token, wrong scope, right scope
+    let e = jobs.dispatch(pb::DispatchRequest { spec: Some(spec("posv3.x", "posv3")), request_id: String::new() }).await.unwrap_err();
+    assert_eq!(e.code(), tonic::Code::Unauthenticated);
+    let e = jobs.dispatch(bearer(tonic::Request::new(pb::DispatchRequest { spec: Some(spec("store.x", "store")), request_id: String::new() }), POSV3)).await.unwrap_err();
+    assert_eq!(e.code(), tonic::Code::PermissionDenied);
+    // register a machine runner: code from the admin, Register without a token, approval
+    let mut admin = pb::admin_client::AdminClient::new(ch.clone());
+    let reg = admin
+        .create_registration(bearer(
+            tonic::Request::new(pb::CreateRegistrationRequest {
+                kind: pb::RunnerKind::Machine as i32,
+                name: "ribs02".into(),
+                labels: vec!["ribs02".into()],
+                queues: vec!["posv3".into()],
+                capacity: 2,
+                ..Default::default()
+            }),
+            ADMIN,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let mut work = pb::work_client::WorkClient::new(ch.clone());
+    let r = work.register(pb::RegisterRequest { code: reg.code, host: "ribs02".into(), ..Default::default() }).await.unwrap().into_inner();
+    admin
+        .runner_action(bearer(tonic::Request::new(pb::RunnerActionRequest { id: r.runner_id.clone(), action: pb::RunnerActionKind::Approve as i32 }), ADMIN))
+        .await
+        .unwrap();
+    let (tx, rx) = tokio::sync::mpsc::channel(16);
+    tx.send(pb::WorkerMessage { msg: Some(pb::worker_message::Msg::Hello(pb::Hello { job_names: vec!["posv3.x".into()], capacity: 2, ..Default::default() })) })
+        .await
+        .unwrap();
+    let mut down = work.stream(bearer(tonic::Request::new(tokio_stream::wrappers::ReceiverStream::new(rx)), &r.token)).await.unwrap().into_inner();
+    let first = down.message().await.unwrap().unwrap();
+    assert!(matches!(first.msg, Some(pb::server_message::Msg::Welcome(_))));
+    let job = jobs
+        .dispatch(bearer(tonic::Request::new(pb::DispatchRequest { spec: Some(spec("posv3.x", "posv3")), request_id: "r1".into() }), POSV3))
+        .await
+        .unwrap()
+        .into_inner()
+        .job
+        .unwrap();
+    let a = loop {
+        let m = tokio::time::timeout(Duration::from_secs(5), down.message()).await.unwrap().unwrap().unwrap();
+        if let Some(pb::server_message::Msg::Assign(a)) = m.msg {
+            break a;
+        }
+    };
+    assert_eq!(a.job.as_ref().unwrap().id, job.id);
+    tx.send(pb::WorkerMessage {
+        msg: Some(pb::worker_message::Msg::Result(pb::CompleteRequest {
+            job_id: job.id.clone(),
+            lease: a.lease.clone(),
+            ok: true,
+            outputs: [("n".to_string(), "1".to_string())].into(),
+            ..Default::default()
+        })),
+    })
+    .await
+    .unwrap();
+    let ack = loop {
+        let m = tokio::time::timeout(Duration::from_secs(5), down.message()).await.unwrap().unwrap().unwrap();
+        if let Some(pb::server_message::Msg::Ack(a)) = m.msg {
+            break a;
+        }
+    };
+    assert!(ack.accepted);
+    let got = jobs.get(bearer(tonic::Request::new(pb::JobRef { id: job.id.clone() }), ADMIN)).await.unwrap().into_inner();
+    assert_eq!(got.job.unwrap().state, pb::JobState::Completed as i32);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connect_json_for_php() {
+    let s = start().await;
+    let http = reqwest::Client::new();
+    let url = |m: &str| format!("http://{}/radiance.flow.v1.{m}", s.addr);
+    let r = http
+        .post(url("Jobs/Dispatch"))
+        .bearer_auth(POSV3)
+        .header("Content-Type", "application/json")
+        .body(r#"{"spec":{"name":"posv3.shops","queue":"posv3","payload":"e30="},"requestId":"php-1"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let v: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(v["job"]["spec"]["name"], "posv3.shops");
+    assert!(v["job"]["id"].as_str().unwrap().len() == 26);
+    let r = http.post(url("Jobs/Dispatch")).bearer_auth(POSV3).header("Content-Type", "application/json").body(r#"{"spec":{"name":"x","queue":"store"}}"#).send().await.unwrap();
+    assert_eq!(r.status(), 403);
+    let v: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(v["code"], "permission_denied");
+    let r = http.post(url("Monitor/Overview")).bearer_auth(ADMIN).header("Content-Type", "application/json").body("{}").send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let v: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(v["status"], "running");
+    // binary protobuf works too
+    let body = pb::ListJobsRequest::default().encode_to_vec();
+    let r = http.post(url("Jobs/List")).bearer_auth(ADMIN).header("Content-Type", "application/proto").body(body).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let list = pb::ListJobsResponse::decode(r.bytes().await.unwrap()).unwrap();
+    assert_eq!(list.jobs.len(), 1);
+    let r = http.post(url("Jobs/Nope")).bearer_auth(ADMIN).body("{}").send().await.unwrap();
+    assert_eq!(r.status(), 404);
+}
+
+fn pos_ticket(shop: &str, person: i64) -> String {
+    let body = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(format!(r#"{{"s":"{shop}","p":{person},"e":9999999999}}"#));
+    let key = hmac::Key::new(hmac::HMAC_SHA256, LIVE_SECRET.as_bytes());
+    let sig = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(hmac::sign(&key, body.as_bytes()).as_ref());
+    format!("{body}.{sig}")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn websocket_live_line_with_a_pos_ticket() {
+    let s = start().await;
+    let mut req = tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(format!("ws://{}/ws", s.addr)).unwrap();
+    req.headers_mut().insert("Origin", "https://posv3.example.test".parse().unwrap());
+    let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+    let hello = ws.next().await.unwrap().unwrap();
+    let f = pb::ServerFrame::decode(hello.into_data()).unwrap();
+    assert!(matches!(f.frame, Some(pb::server_frame::Frame::Hello(_))));
+    let sub = pb::ClientFrame {
+        frame: Some(pb::client_frame::Frame::Subscribe(pb::Subscribe { id: "s1".into(), ticket: pos_ticket("demo", 7), topic: String::new(), key: String::new(), after: 0 })),
+    };
+    ws.send(tokio_tungstenite::tungstenite::Message::Binary(sub.encode_to_vec().into())).await.unwrap();
+    let ok = ws.next().await.unwrap().unwrap();
+    let f = pb::ServerFrame::decode(ok.into_data()).unwrap();
+    let Some(pb::server_frame::Frame::Hello(h)) = f.frame else { panic!("{f:?}") };
+    assert_eq!(h.subscribed, "s1");
+    // live-forward publishes over Connect: one event for person 7, one for person 8
+    let http = reqwest::Client::new();
+    let ev = |id: u64, person: &str| {
+        serde_json::json!({"topic": "pos.live", "key": "demo", "offset": id.to_string(), "type": "notice", "audience": person,
+            "payload": base64::engine::general_purpose::STANDARD.encode(r#"{"z": 1, "a": "é"}"#.as_bytes())})
+    };
+    let r = http
+        .post(format!("http://{}/radiance.flow.v1.Events/PublishBatch", s.addr))
+        .bearer_auth(POSV3)
+        .json(&serde_json::json!({"events": [ev(5, "8"), ev(6, "7")]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+    let m = tokio::time::timeout(Duration::from_secs(5), ws.next()).await.unwrap().unwrap().unwrap();
+    let f = pb::ServerFrame::decode(m.into_data()).unwrap();
+    let Some(pb::server_frame::Frame::Event(e)) = f.frame else { panic!("{f:?}") };
+    let ev = e.event.unwrap();
+    assert_eq!((ev.offset, ev.audience.as_str()), (6, "7"));
+    assert_eq!(String::from_utf8(ev.payload).unwrap(), "{\"z\":1,\"a\":\"é\"}");
+    // a bad Origin is refused on connect
+    let mut bad = tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(format!("ws://{}/ws", s.addr)).unwrap();
+    bad.headers_mut().insert("Origin", "https://evil.example".parse().unwrap());
+    assert!(tokio_tungstenite::connect_async(bad).await.is_err());
+}
+
+fn gh_sig(secret: &str, body: &[u8]) -> String {
+    let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
+    format!("sha256={}", hex::encode(hmac::sign(&key, body).as_ref()))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inbound_hooks_check_signatures_filters_and_replays() {
+    let s = start().await;
+    let mut j = spec("posv3.deploy", "posv3");
+    j.payload.clear();
+    let h = s
+        .engine
+        .put_hook(
+            pb::Hook {
+                name: "deploy".into(),
+                target: Some(pb::hook::Target::Job(j)),
+                auth: pb::HookAuth::Github as i32,
+                filters: vec![pb::HookFilter { field: "ref".into(), equals: "refs/heads/main".into(), matches: String::new() }],
+                param_map: [("sha".to_string(), "after".to_string())].into(),
+                enabled: true,
+                ..Default::default()
+            },
+            "owner",
+        )
+        .await
+        .unwrap();
+    assert!(h.url.ends_with(&format!("/hooks/{}", h.id)));
+    let http = reqwest::Client::new();
+    let url = format!("http://{}/hooks/{}", s.addr, h.id);
+    let body = br#"{"ref":"refs/heads/main","after":"abc123"}"#.to_vec();
+    let post = |b: Vec<u8>, sig: String, delivery: &str| http.post(&url).header("X-Hub-Signature-256", sig).header("X-GitHub-Delivery", delivery).body(b).send();
+    assert_eq!(post(body.clone(), "sha256=00".into(), "d0").await.unwrap().status(), 401);
+    let r = post(body.clone(), gh_sig(&h.secret, &body), "d1").await.unwrap();
+    assert_eq!(r.status(), 202);
+    let v: serde_json::Value = r.json().await.unwrap();
+    let job = s.engine.get_job(v["ref"].as_str().unwrap()).await.unwrap().job.unwrap();
+    assert_eq!(job.spec.unwrap().params.get("sha").map(String::as_str), Some("abc123"));
+    assert_eq!(post(body.clone(), gh_sig(&h.secret, &body), "d1").await.unwrap().status(), 409, "replay");
+    let other = br#"{"ref":"refs/heads/dev","after":"x"}"#.to_vec();
+    let r = post(other.clone(), gh_sig(&h.secret, &other), "d2").await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.json::<serde_json::Value>().await.unwrap()["filtered"], true);
+    assert_eq!(http.post(format!("http://{}/hooks/01ARYZ6S41TSV4RRFFQ69G5FAV", s.addr)).body("{}").send().await.unwrap().status(), 404);
+}
+
+/// A stand-in for POS v3's /_flow/run: checks the signature, then streams NDJSON (or drops the line).
+type Seen = Arc<parking_lot::Mutex<Option<pb::Assignment>>>;
+
+async fn fake_php(secret: String, drop_line: bool) -> (SocketAddr, Seen) {
+    use axum::routing::post;
+    let seen: Seen = Arc::default();
+    let seen2 = Arc::clone(&seen);
+    let app = axum::Router::new().route(
+        "/_flow/run",
+        post(move |headers: axum::http::HeaderMap, body: axum::body::Bytes| {
+            let secret = secret.clone();
+            let seen = Arc::clone(&seen2);
+            async move {
+                let t = headers.get("x-flow-time").unwrap().to_str().unwrap().to_string();
+                let sig = headers.get("x-flow-signature").unwrap().to_str().unwrap().to_string();
+                let want = radiance_flow_server::https::signature(&secret, "POST", "/_flow/run", &t, &body);
+                if sig != want {
+                    return (axum::http::StatusCode::UNAUTHORIZED, String::new());
+                }
+                let a: pb::Assignment = serde_json::from_slice(&body).unwrap();
+                assert!(!a.lease.is_empty());
+                *seen.lock() = Some(a);
+                if drop_line {
+                    return (axum::http::StatusCode::OK, "{\"type\":\"log\",\"data\":\"started\"}\n".to_string());
+                }
+                let lines = [
+                    r#"{"type":"log","data":"snapshot shop demo"}"#,
+                    r#"{"type":"heartbeat"}"#,
+                    r#"{"type":"output","outputs":{"rows":"12"}}"#,
+                    r#"{"type":"result","ok":true,"outputs":{"done":"yes"}}"#,
+                ];
+                (axum::http::StatusCode::OK, lines.join("\n") + "\n")
+            }
+        }),
+    );
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l, app).await });
+    (addr, seen)
+}
+
+async fn wait_state(e: &Arc<Engine>, id: &str, want: pb::JobState) -> pb::Job {
+    for _ in 0..100 {
+        let j = e.get_job(id).await.unwrap().job.unwrap();
+        if j.state == want as i32 {
+            return j;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("job {id} never reached {want:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_https_caller_runs_a_hostinger_job_and_takes_a_late_answer() {
+    let s = start().await;
+    // the site's runner (its signing secret is shown once)
+    let secret_holder = s
+        .engine
+        .put_https_runner(pb::HttpsRunnerRequest { name: "posv3".into(), url: "http://127.0.0.1:1".into(), queues: vec!["posv3".into()], capacity: 3, ..Default::default() }, "owner")
+        .await
+        .unwrap();
+    let (php, _) = fake_php(secret_holder.secret.clone(), false).await;
+    s.engine
+        .put_https_runner(pb::HttpsRunnerRequest { name: "posv3".into(), url: format!("http://{php}"), queues: vec!["posv3".into()], capacity: 3, ..Default::default() }, "owner")
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let job = s.engine.dispatch("posv3", pb::DispatchRequest { spec: Some(spec("posv3.snapshot", "posv3")), request_id: String::new() }).await.unwrap().job.unwrap();
+    let j = wait_state(&s.engine, &job.id, pb::JobState::Completed).await;
+    assert_eq!(j.outputs.get("rows").map(String::as_str), Some("12"));
+    assert_eq!(j.outputs.get("done").map(String::as_str), Some("yes"));
+    let d = s.engine.get_job(&job.id).await.unwrap();
+    assert!(String::from_utf8_lossy(&d.attempts[0].output_tail).contains("snapshot shop demo"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_hostinger_call_waits_for_the_late_complete() {
+    let s = start().await;
+    let first = s
+        .engine
+        .put_https_runner(pb::HttpsRunnerRequest { name: "site".into(), url: "http://127.0.0.1:1".into(), queues: vec!["site".into()], ..Default::default() }, "owner")
+        .await
+        .unwrap();
+    let (php, seen) = fake_php(first.secret.clone(), true).await;
+    s.engine
+        .put_https_runner(pb::HttpsRunnerRequest { name: "site".into(), url: format!("http://{php}"), queues: vec!["site".into()], ..Default::default() }, "owner")
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // capture the lease the way PHP would see it: from the attempts
+    let job = s.engine.dispatch("site", pb::DispatchRequest { spec: Some(spec("site.long", "site")), request_id: String::new() }).await.unwrap().job.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let j = s.engine.get_job(&job.id).await.unwrap().job.unwrap();
+    assert_eq!(j.state, pb::JobState::Running as i32, "detached, not lost");
+    // PHP finished later and reports with its app token and the lease it was given
+    let a = seen.lock().clone().unwrap();
+    let r = reqwest::Client::new()
+        .post(format!("http://{}/radiance.flow.v1.Work/Complete", s.addr))
+        .bearer_auth(POSV3)
+        .json(&serde_json::json!({"jobId": job.id, "lease": a.lease, "ok": true, "outputs": {"late": "1"}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.json::<serde_json::Value>().await.unwrap()["accepted"], true);
+    let j = wait_state(&s.engine, &job.id, pb::JobState::Completed).await;
+    assert_eq!(j.outputs.get("late").map(String::as_str), Some("1"));
+}

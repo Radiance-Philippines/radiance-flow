@@ -360,6 +360,7 @@ impl Engine {
             }
         }
         self.audit(actor, "", "runner.https", &req.name, &req.url);
+        self.emit("flow.runners", "https", serde_json::json!({"id": id.to_string(), "name": req.name}));
         self.kick();
         let runner = self.st.lock().runners.get(&id).map(|r| self.runner_proto(r));
         Ok(pb::RunnerSecret { runner, secret: if fresh { secret } else { String::new() } })

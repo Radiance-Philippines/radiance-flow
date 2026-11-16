@@ -1,0 +1,278 @@
+//! /etc/radiance-flow/flow.toml (the service) and apps.toml (who may call it). Tokens are kept only as SHA-256.
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FlowToml {
+    #[serde(default = "d_db")]
+    pub db: PathBuf,
+    /// Base URL inbound hooks are reached at (Hook.url).
+    #[serde(default)]
+    pub public_url: String,
+    /// What `worker setup` connects to (shown in the admin's Register a runner).
+    #[serde(default)]
+    pub runner_url: String,
+    /// gRPC for apps on the same machine (store-loco).
+    #[serde(default)]
+    pub unix_socket: Option<PathBuf>,
+    /// File mode of the socket (decimal of the octal, e.g. 432 = 0o660).
+    #[serde(default = "d_socket_mode")]
+    pub socket_mode: u32,
+    /// Plain h2c / HTTP/1.1 on the tailnet: gRPC, Connect, /ws, /hooks.
+    #[serde(default)]
+    pub tailnet: Option<String>,
+    #[serde(default)]
+    pub public: PublicToml,
+    #[serde(default)]
+    pub compat: CompatToml,
+    #[serde(default)]
+    pub ws: WsToml,
+    #[serde(default)]
+    pub engine: EngineToml,
+    #[serde(default)]
+    pub https_runner: HttpsRunnerToml,
+    /// Pipeline `${{ secrets.x }}`: a value, or "file:/path".
+    #[serde(default)]
+    pub secrets: BTreeMap<String, String>,
+    /// For repo pipelines (.flow/*.yml): read at a pushed sha, and online edits committed back.
+    #[serde(default)]
+    pub github_token_file: Option<PathBuf>,
+    #[serde(default = "d_apps")]
+    pub apps: PathBuf,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct PublicToml {
+    /// Off until the hub swap (owner's dialog); the rollback is turning this off.
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "d_public_listen")]
+    pub listen: String,
+    #[serde(default)]
+    pub cert: Option<PathBuf>,
+    #[serde(default)]
+    pub key: Option<PathBuf>,
+    /// Serve gRPC on the public listener too (Connect, /ws, /hooks and the compat routes always are).
+    #[serde(default)]
+    pub grpc: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompatToml {
+    #[serde(default = "d_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub secret_file: Option<PathBuf>,
+    #[serde(default = "d_origins")]
+    pub origins: Vec<String>,
+    #[serde(default = "d_topic")]
+    pub topic: String,
+    #[serde(default = "d_lines")]
+    pub max_lines: usize,
+    #[serde(default = "d_per_ip")]
+    pub max_per_ip: usize,
+}
+
+impl Default for CompatToml {
+    fn default() -> Self {
+        CompatToml { enabled: true, secret_file: None, origins: d_origins(), topic: d_topic(), max_lines: d_lines(), max_per_ip: d_per_ip() }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WsToml {
+    /// Origins a browser WebSocket may come from (checked on connect).
+    #[serde(default = "d_ws_origins")]
+    pub origins: Vec<String>,
+    /// Frames a slow line may have queued before it is dropped.
+    #[serde(default = "d_ws_buffer")]
+    pub buffer: usize,
+}
+
+impl Default for WsToml {
+    fn default() -> Self {
+        WsToml { origins: d_ws_origins(), buffer: d_ws_buffer() }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct EngineToml {
+    pub lease_ttl_ms: Option<i64>,
+    pub heartbeat_ms: Option<i64>,
+    pub default_timeout_s: Option<i32>,
+    pub default_max_attempts: Option<i32>,
+    pub default_backoff_s: Option<Vec<i32>>,
+    #[serde(default)]
+    pub monitored_tags: Vec<String>,
+    #[serde(default)]
+    pub silenced_jobs: Vec<String>,
+    pub machine_labels: Option<Vec<String>>,
+    pub keep_completed_h: Option<i64>,
+    pub keep_failed_days: Option<i64>,
+    pub keep_runs_days: Option<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HttpsRunnerToml {
+    /// How often an open /_flow/run request renews its lease.
+    #[serde(default = "d_hold")]
+    pub hold_every_s: u64,
+    /// Path on the site.
+    #[serde(default = "d_run_path")]
+    pub path: String,
+}
+
+impl Default for HttpsRunnerToml {
+    fn default() -> Self {
+        HttpsRunnerToml { hold_every_s: d_hold(), path: d_run_path() }
+    }
+}
+
+fn d_db() -> PathBuf {
+    PathBuf::from("/var/lib/radiance-flow/flow.sqlite")
+}
+fn d_apps() -> PathBuf {
+    PathBuf::from("/etc/radiance-flow/apps.toml")
+}
+fn d_socket_mode() -> u32 {
+    0o660
+}
+fn d_public_listen() -> String {
+    "0.0.0.0:8443".into()
+}
+fn d_true() -> bool {
+    true
+}
+fn d_origins() -> Vec<String> {
+    vec!["https://posv3.radianceph.com".into()]
+}
+fn d_ws_origins() -> Vec<String> {
+    vec!["https://posv3.radianceph.com".into(), "https://admin.radianceph.com".into()]
+}
+fn d_topic() -> String {
+    "pos.live".into()
+}
+fn d_lines() -> usize {
+    1500
+}
+fn d_per_ip() -> usize {
+    60
+}
+fn d_ws_buffer() -> usize {
+    512
+}
+fn d_hold() -> u64 {
+    10
+}
+fn d_run_path() -> String {
+    "/_flow/run".into()
+}
+
+/// apps.toml
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct AppsToml {
+    #[serde(default)]
+    pub token: Vec<TokenEntry>,
+    #[serde(default)]
+    pub ticket: Vec<TicketEntry>,
+}
+
+/// One app token: 64 hex characters, of which only the SHA-256 is kept here.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TokenEntry {
+    pub app: String,
+    #[serde(default)]
+    pub name: String,
+    pub sha256: String,
+    /// dispatch:<queue glob>, publish:<topic glob>, subscribe:<topic glob>, pipelines:<name glob>, monitor, admin
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    /// Calls per minute (0 = 600).
+    #[serde(default)]
+    pub rate_per_min: u32,
+}
+
+/// Browser tickets an app signs for the pages it serves.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TicketEntry {
+    pub app: String,
+    /// "pos": POS v3's Live_hub ticket {s, p, e} → topic pos.live, key = shop, audience = person.
+    /// "flow": {t: [topics], e, sub} → the admin's live view (flow.* topics) and durable topics it names.
+    pub kind: String,
+    pub secret_file: PathBuf,
+}
+
+pub fn read_secret(path: &Path) -> std::io::Result<String> {
+    Ok(std::fs::read_to_string(path)?.trim().to_string())
+}
+
+impl FlowToml {
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    /// The engine's settings from this file.
+    pub fn engine_config(&self) -> Result<radiance_flow_core::Config, String> {
+        let mut c = radiance_flow_core::Config { db: self.db.clone(), public_url: self.public_url.clone(), ..Default::default() };
+        let e = &self.engine;
+        if let Some(v) = e.lease_ttl_ms {
+            c.lease_ttl_ms = v.max(5_000);
+        }
+        if let Some(v) = e.heartbeat_ms {
+            c.heartbeat_ms = v.max(1_000);
+        }
+        if let Some(v) = e.default_timeout_s {
+            c.default_timeout_s = v;
+        }
+        if let Some(v) = e.default_max_attempts {
+            c.default_max_attempts = v;
+        }
+        if let Some(v) = &e.default_backoff_s {
+            c.default_backoff_s.clone_from(v);
+        }
+        c.monitored_tags.clone_from(&e.monitored_tags);
+        c.silenced_jobs.clone_from(&e.silenced_jobs);
+        if let Some(v) = &e.machine_labels {
+            c.machine_labels.clone_from(v);
+        }
+        if let Some(h) = e.keep_completed_h {
+            c.keep_completed_ms = h * 3_600_000;
+        }
+        if let Some(d) = e.keep_failed_days {
+            c.keep_failed_ms = d * 86_400_000;
+        }
+        if let Some(d) = e.keep_runs_days {
+            c.keep_runs_ms = d * 86_400_000;
+        }
+        for (k, v) in &self.secrets {
+            let value = match v.strip_prefix("file:") {
+                Some(p) => read_secret(Path::new(p)).map_err(|e| format!("secret {k}: {e}"))?,
+                None => v.clone(),
+            };
+            c.secrets.insert(k.clone(), value);
+        }
+        Ok(c)
+    }
+}
+
+impl AppsToml {
+    pub fn load(path: &Path) -> Result<Self, String> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(AppsToml::default()),
+            Err(e) => Err(format!("{}: {e}", path.display())),
+        }
+    }
+}
