@@ -16,6 +16,9 @@ pub struct ValidateOptions {
     pub machine_labels: Vec<String>,
 }
 
+const MAX_PATH_GLOBS: usize = 50;
+const MAX_PATH_GLOB_LEN: usize = 200;
+
 fn valid_pipeline_name(s: &str) -> bool {
     let mut chars = s.chars();
     s.len() <= 64
@@ -66,6 +69,22 @@ pub fn validate(def: &PipelineDef, opts: &ValidateOptions) -> Vec<Error> {
         for b in &push.branches {
             if b.is_empty() || b.chars().any(char::is_whitespace) {
                 v.err(def.lines.child("on", "push"), format!("bad branch pattern `{b}`"));
+            }
+        }
+        let line = def.lines.child("on", "push");
+        if !push.paths.is_empty() && !push.paths_ignore.is_empty() {
+            v.err(line, "on.push.paths and on.push.paths_ignore cannot be used together");
+        }
+        for (key, list) in [("paths", &push.paths), ("paths_ignore", &push.paths_ignore)] {
+            if list.len() > MAX_PATH_GLOBS {
+                v.err(line, format!("on.push.{key} lists {} globs, at most {MAX_PATH_GLOBS}", list.len()));
+            }
+            for g in list {
+                if g.is_empty() {
+                    v.err(line, format!("on.push.{key} has an empty glob"));
+                } else if g.chars().count() > MAX_PATH_GLOB_LEN {
+                    v.err(line, format!("on.push.{key} glob is longer than {MAX_PATH_GLOB_LEN} characters"));
+                }
             }
         }
     }
@@ -500,6 +519,22 @@ mod tests {
         assert!(has(&errs("name: ok\non:\n  push: {}\nsteps:\n  a: { job: j }\n"), "at least one branch"));
         assert!(has(&errs("name: ok\non:\n  push: { branches: [] }\nsteps:\n  a: { job: j }\n"), "at least one branch"));
         assert!(errs("name: ok\non:\n  push: { branches: [main, \"rel/*\"] }\nsteps:\n  a: { job: j }\n").is_empty());
+    }
+
+    #[test]
+    fn push_paths() {
+        let y = |p: &str| format!("name: ok\non:\n  push: {{ branches: [main], {p} }}\nsteps:\n  a: {{ job: j }}\n");
+        assert!(errs(&y("paths: [\"admin/**\"]")).is_empty());
+        assert!(errs(&y("paths_ignore: [\"docs/**\"]")).is_empty());
+        assert!(has(&errs(&y("paths: [a], paths_ignore: [b]")), "cannot be used together"));
+        assert!(has(&errs(&y("paths: [\"\"]")), "empty glob"));
+        let long = "x".repeat(201);
+        assert!(has(&errs(&y(&format!("paths_ignore: [{long}]"))), "longer than 200"));
+        assert!(errs(&y(&format!("paths: [{}]", "x".repeat(200)))).is_empty());
+        let many = (0..51).map(|i| format!("d{i}/**")).collect::<Vec<_>>().join(", ");
+        assert!(has(&errs(&y(&format!("paths: [{many}]"))), "at most 50"));
+        let fifty = (0..50).map(|i| format!("d{i}/**")).collect::<Vec<_>>().join(", ");
+        assert!(errs(&y(&format!("paths: [{fifty}]"))).is_empty());
     }
 
     #[test]

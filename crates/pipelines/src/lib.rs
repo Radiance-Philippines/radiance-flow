@@ -20,7 +20,7 @@ mod validate;
 mod sim;
 
 pub use def::{
-    MAX_MATRIX, MatrixSource, OnDef, ParamDef, ParamType, PipelineDef, PushDef, StepDef, When, glob_match, parse,
+    MAX_MATRIX, MatrixSource, OnDef, ParamDef, ParamType, PathVerdict, PipelineDef, PushDef, StepDef, When, glob_match, parse,
 };
 pub use error::Error;
 pub use params::{params_hash, resolve_params};

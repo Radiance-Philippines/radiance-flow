@@ -137,6 +137,50 @@ fn load_run(c: &rusqlite::Connection, id: Id) -> rusqlite::Result<Option<(RunRow
     Ok(Some((run, steps)))
 }
 
+/// What `sync_repo` did with one `.flow/*.yml` file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyncOutcome {
+    /// Loaded; its `on.push` does not ask for this branch.
+    NotTriggered,
+    /// Loaded and started: the run id.
+    Started(String),
+    /// Loaded; the push matched but a path filter skipped it (the reason). Not a failure.
+    Skipped(String),
+    /// Could not be loaded or started.
+    Failed(String),
+}
+
+/// GitHub lists at most this many commits in a push body.
+const GITHUB_COMMIT_CAP: usize = 20;
+
+/// The files a push changed (union of `added`, `modified`, `removed` of its commits), or `None` when the body cannot
+/// be trusted to list them all: no `commits`, none listed, a capped or `size`-mismatched list, a forced push or a
+/// newly created branch.
+pub(crate) fn changed_files(body: &serde_json::Value) -> Option<Vec<String>> {
+    let flag = |k: &str| body.get(k).and_then(serde_json::Value::as_bool).unwrap_or(false);
+    if flag("forced") || flag("created") {
+        return None;
+    }
+    let commits = body.get("commits")?.as_array()?;
+    let size = body.get("size").and_then(serde_json::Value::as_u64);
+    let cap = u64::try_from(GITHUB_COMMIT_CAP).unwrap_or(u64::MAX);
+    if commits.is_empty() || commits.len() > GITHUB_COMMIT_CAP || size.is_some_and(|s| s > cap) {
+        return None;
+    }
+    let mut out: Vec<String> = Vec::new();
+    for commit in commits {
+        for key in ["added", "modified", "removed"] {
+            for f in commit.get(key)?.as_array()? {
+                let f = f.as_str()?;
+                if !out.iter().any(|o| o == f) {
+                    out.push(f.to_owned());
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
 impl Engine {
     fn validate_yaml(&self, yaml: &str) -> std::result::Result<pl::PipelineDef, Vec<String>> {
         let def = pl::parse(yaml).map_err(|e| errors_text(&e))?;
@@ -275,8 +319,9 @@ impl Engine {
         sha: &str,
         files: Vec<(String, String)>,
         body: serde_json::Value,
-    ) -> Result<Vec<(String, std::result::Result<String, String>)>> {
+    ) -> Result<Vec<(String, SyncOutcome)>> {
         let mut out = Vec::new();
+        let changed = changed_files(&body);
         for (path, yaml) in files {
             let req = pb::PutPipelineRequest {
                 yaml: yaml.clone(),
@@ -290,19 +335,24 @@ impl Engine {
             match self.put_pipeline(req, "github").await {
                 Ok(p) => {
                     let def = pl::parse(&yaml).ok();
-                    if def.is_some_and(|d| d.on.matches_push(git_ref)) {
+                    let on_branch = def.as_ref().is_some_and(|d| d.on.matches_push(git_ref));
+                    let verdict = def.as_ref().map_or(pl::PathVerdict::Run, |d| d.on.path_verdict(changed.as_deref()));
+                    if on_branch && verdict != pl::PathVerdict::Run {
+                        let why = verdict.skip_reason().unwrap_or("skipped: path filter");
+                        out.push((path, SyncOutcome::Skipped(why.to_owned())));
+                    } else if on_branch {
                         match self
                             .start_run(&p.name, BTreeMap::new(), &format!("repo:{sha}"), body.clone(), "github", Some(format!("push-{sha}-{}", p.name)))
                             .await
                         {
-                            Ok(run) => out.push((path, Ok(run.id))),
-                            Err(e) => out.push((path, Err(e.to_string()))),
+                            Ok(run) => out.push((path, SyncOutcome::Started(run.id))),
+                            Err(e) => out.push((path, SyncOutcome::Failed(e.to_string()))),
                         }
                     } else {
-                        out.push((path, Ok(String::new())));
+                        out.push((path, SyncOutcome::NotTriggered));
                     }
                 }
-                Err(e) => out.push((path, Err(e.to_string()))),
+                Err(e) => out.push((path, SyncOutcome::Failed(e.to_string()))),
             }
         }
         Ok(out)
@@ -866,4 +916,35 @@ fn pipe_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<pb::Pipeline> {
         updated_by: r.get(8)?,
         ..Default::default()
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::changed_files;
+    use serde_json::json;
+
+    fn commit(a: &[&str], m: &[&str], r: &[&str]) -> serde_json::Value {
+        json!({"added": a, "modified": m, "removed": r})
+    }
+
+    #[test]
+    fn changed_files_is_the_union() {
+        let body = json!({"commits": [commit(&["a"], &["b"], &[]), commit(&[], &["b"], &["c"])], "size": 2});
+        assert_eq!(changed_files(&body).unwrap(), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn changed_files_refuses_an_untrusted_list() {
+        let one = commit(&["a"], &[], &[]);
+        assert!(changed_files(&json!({})).is_none());
+        assert!(changed_files(&json!({"commits": [], "size": 3})).is_none());
+        assert!(changed_files(&json!({"commits": [], "size": 0})).is_none());
+        assert!(changed_files(&json!({"commits": [one.clone()], "size": 25})).is_none());
+        assert!(changed_files(&json!({"commits": vec![one.clone(); 21]})).is_none());
+        assert!(changed_files(&json!({"commits": [one.clone()], "forced": true})).is_none());
+        assert!(changed_files(&json!({"commits": [one.clone()], "created": true})).is_none());
+        assert!(changed_files(&json!({"commits": [{"added": ["a"]}]})).is_none());
+        assert!(changed_files(&json!({"commits": vec![one; 20], "forced": false, "created": false})).is_some());
+    }
 }

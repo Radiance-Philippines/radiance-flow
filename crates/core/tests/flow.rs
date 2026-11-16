@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use common::*;
 use radiance_flow_core::pb::{self, JobState};
-use radiance_flow_core::{Error, ManualClock};
+use radiance_flow_core::{Error, ManualClock, SyncOutcome};
 
 fn clock() -> Arc<ManualClock> {
     Arc::new(ManualClock::new(T0))
@@ -244,7 +244,7 @@ async fn source_renders_for_a_push_run_and_a_manual_run_of_a_repo_pipeline() {
     let files = || vec![(".flow/build.yml".to_string(), SRC_PIPE.to_string())];
     // a push run: source is the pushed commit
     let out = e.sync_repo("Acme/app", "refs/heads/main", SHA1, files(), serde_json::json!({"after": "evil"})).await.unwrap();
-    assert!(out[0].1.is_ok());
+    assert!(matches!(out[0].1, SyncOutcome::Started(_)), "{:?}", out[0].1);
     let p = build_params(&e, &mut line).await;
     assert_eq!(p.get("repo").map(String::as_str), Some("Acme/app"));
     assert_eq!(p.get("ref").map(String::as_str), Some("refs/heads/main"));
@@ -290,4 +290,50 @@ async fn source_is_empty_for_a_db_pipeline_and_a_malformed_one_is_dropped() {
     assert_eq!(p.get("repo").map(String::as_str), Some("Acme/app"));
     assert_eq!(p.get("ref").map(String::as_str), Some(""));
     assert_eq!(p.get("sha").map(String::as_str), Some(""));
+}
+
+const REPO_PIPE: &str = "name: site\non:\n  push: { branches: [main], paths_ignore: [\"admin/**\"] }\nsteps:\n  build: { job: ci.build }\n";
+
+fn push_body(files: &[&str], size: u64) -> serde_json::Value {
+    serde_json::json!({
+        "ref": "refs/heads/main",
+        "size": size,
+        "commits": [{ "added": [], "modified": files, "removed": [] }],
+    })
+}
+
+async fn sync(e: &Arc<radiance_flow_core::Engine>, sha: &str, body: serde_json::Value) -> SyncOutcome {
+    let files = vec![(".flow/site.yml".to_string(), REPO_PIPE.to_string())];
+    let mut out = e.sync_repo("org/site", "refs/heads/main", sha, files, body).await.unwrap();
+    assert_eq!(out.len(), 1);
+    out.remove(0).1
+}
+
+#[tokio::test]
+async fn a_push_that_only_touches_ignored_paths_skips_the_repo_pipeline() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = clock();
+    let e = open(dir.path(), &c);
+
+    let skipped = sync(&e, "aaa1", push_body(&["admin/x/y.ts", "admin/z.ts"], 1)).await;
+    let SyncOutcome::Skipped(why) = skipped else { panic!("{skipped:?}") };
+    assert!(why.contains("paths_ignore"), "{why}");
+    let runs = e.list_runs(pb::ListRunsRequest { pipeline: "site".into(), ..Default::default() }).await.unwrap().runs;
+    assert!(runs.is_empty());
+
+    let started = sync(&e, "aaa2", push_body(&["admin/x.ts", "app/x.tsx"], 1)).await;
+    assert!(matches!(started, SyncOutcome::Started(_)), "{started:?}");
+}
+
+#[tokio::test]
+async fn an_incomplete_changed_file_list_runs_the_repo_pipeline() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = clock();
+    let e = open(dir.path(), &c);
+    // GitHub lists at most 20 commits: size 25 means the files below are not everything.
+    let started = sync(&e, "bbb1", push_body(&["admin/x.ts"], 25)).await;
+    assert!(matches!(started, SyncOutcome::Started(_)), "{started:?}");
+    let forced = serde_json::json!({"ref": "refs/heads/main", "forced": true, "commits": [{"added": [], "modified": ["admin/a"], "removed": []}]});
+    let started = sync(&e, "bbb2", forced).await;
+    assert!(matches!(started, SyncOutcome::Started(_)), "{started:?}");
 }

@@ -19,7 +19,10 @@ let again = rerun_failed(&run_state);                    // "re-run failed"
 name: posv3-snapshot              # ^[a-z0-9][a-z0-9._-]{0,63}$
 description: Snapshot each shop, then prune, then roll up
 on:                               # optional; default: manual only
-  push: { branches: [main] }      # repo pipelines: a push to these branches (glob * allowed) runs it
+  push:                           # repo pipelines: a push to these branches (glob * allowed) runs it
+    branches: [main]
+    paths: ["app/**", "*.toml"]   # optional: run only if a changed file matches (or paths_ignore, never both)
+    # paths_ignore: ["docs/**"]   # optional: skip if every changed file matches
   manual: true                    # default true
 params:                           # ordered
   day:     { type: string, default: "", pattern: '^(\d{4}-\d{2}-\d{2})?$', description: "..." }
@@ -66,6 +69,14 @@ Notes on reading the YAML:
   `steps:` line).
 - `on.manual` defaults to true. `on.push.branches`, when `push` is present, must not be empty.
   `OnDef::matches_push("refs/heads/main")` does the glob (`*` matches any run of characters, `/` included).
+- `on.push.paths` / `on.push.paths_ignore` (GitHub-Actions-like) use the same glob, so `admin/**` matches
+  `admin/x/y.ts`. `paths`: run only if at least one changed file matches. `paths_ignore`: skip if every changed file
+  matches. Setting both is a validation error; each glob is non-empty, at most 200 characters, at most 50 per list.
+  `OnDef::path_verdict(changed)` decides; `changed` is `None` when the file list is not trustworthy, and then the push
+  runs. Core builds `changed` from the push body: the union of `commits[].added/modified/removed`. It is untrusted (so
+  the pipeline runs) when there is no `commits` array, it is empty, it has more than 20 commits or `size > 20` (GitHub
+  caps the list), the push is `forced`, or the branch was `created`. With no path filters nothing changes.
+- A pipeline skipped by a path filter is reported by `sync_repo` as `SyncOutcome::Skipped("skipped: ...")`, not a failure.
 - `job`, `queue` and `runs_on` are literal: no templates.
 
 ## Templating
@@ -113,7 +124,7 @@ engine can mask them in logs. Don't log a `RenderedJob`.
 or self needs, cycles (reported as a path: `a -> c -> b -> a`), param type/choices/pattern/default coherence
 (a default must match its type, choices and pattern; a non-string param without a default must be
 `required`), template references, matrix shape (a literal list of scalars, or one single `${{ }}`; literal
-products over 256 are rejected), `timeout` 1..=86400, `retries` 0..=20, a non-empty `on.push.branches`.
+products over 256 are rejected), `timeout` 1..=86400, `retries` 0..=20, a non-empty `on.push.branches`, valid `paths`/`paths_ignore` (not both).
 `when`, `type` and the other enums are checked at parse time.
 
 `resolve_params` applies defaults, checks required (a required string must be non-empty), type (`int` parses as

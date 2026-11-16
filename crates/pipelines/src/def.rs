@@ -51,6 +51,43 @@ impl OnDef {
         let branch = git_ref.strip_prefix("refs/heads/").unwrap_or(git_ref);
         self.push.as_ref().is_some_and(|p| p.branches.iter().any(|b| glob_match(b, branch)))
     }
+
+    /// Do the push's path filters let it run? `changed` is the pushed commits' changed files, or `None` when that
+    /// list cannot be trusted to be complete (then the push always runs). No filters set: always runs.
+    pub fn path_verdict(&self, changed: Option<&[String]>) -> PathVerdict {
+        let (Some(push), Some(changed)) = (self.push.as_ref(), changed) else {
+            return PathVerdict::Run;
+        };
+        let hit = |globs: &[String], f: &String| globs.iter().any(|g| glob_match(g, f));
+        if !push.paths.is_empty() && !changed.iter().any(|f| hit(&push.paths, f)) {
+            return PathVerdict::NoPathMatches;
+        }
+        if !push.paths_ignore.is_empty() && changed.iter().all(|f| hit(&push.paths_ignore, f)) {
+            return PathVerdict::AllPathsIgnored;
+        }
+        PathVerdict::Run
+    }
+}
+
+/// What the `paths` / `paths_ignore` filters decide for one push.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathVerdict {
+    Run,
+    /// `paths` is set and no changed file matches it.
+    NoPathMatches,
+    /// `paths_ignore` is set and every changed file matches it.
+    AllPathsIgnored,
+}
+
+impl PathVerdict {
+    /// Why the pipeline was skipped, or `None` when it runs.
+    pub fn skip_reason(self) -> Option<&'static str> {
+        match self {
+            Self::Run => None,
+            Self::NoPathMatches => Some("skipped: no changed file matches paths"),
+            Self::AllPathsIgnored => Some("skipped: all changed files match paths_ignore"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -58,6 +95,12 @@ impl OnDef {
 pub struct PushDef {
     #[serde(default, deserialize_with = "text_list")]
     pub branches: Vec<String>,
+    /// Run only if at least one changed file matches one of these globs.
+    #[serde(default, deserialize_with = "text_list")]
+    pub paths: Vec<String>,
+    /// Skip if every changed file matches one of these globs.
+    #[serde(default, deserialize_with = "text_list")]
+    pub paths_ignore: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
@@ -404,6 +447,57 @@ mod tests {
         assert!(glob_match("a*c*e", "abcde"));
         assert!(!glob_match("release/*", "main"));
         assert!(!glob_match("main", "main2"));
+    }
+
+    fn on(push: &str) -> OnDef {
+        parse(&format!("name: a\non:\n  push: {push}\nsteps:\n  x: {{ job: j }}\n")).unwrap().on
+    }
+
+    fn files(f: &[&str]) -> Vec<String> {
+        f.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn paths_parse() {
+        let o = on("{ branches: [main], paths: [\"admin/**\", docs/*], paths_ignore: [] }");
+        let p = o.push.unwrap();
+        assert_eq!(p.paths, ["admin/**", "docs/*"]);
+        assert!(p.paths_ignore.is_empty());
+        assert!(parse("name: a\non:\n  push: { branches: [m], path: [x] }\nsteps:\n  x: { job: j }\n").is_err());
+    }
+
+    #[test]
+    fn double_star_crosses_slashes() {
+        assert!(glob_match("admin/**", "admin/x/y.ts"));
+        assert!(glob_match("docs/**", "docs/a.md"));
+        assert!(!glob_match("docs/**", "app/docs/a.md"));
+    }
+
+    #[test]
+    fn paths_filter() {
+        let o = on("{ branches: [main], paths: [\"admin/**\"] }");
+        assert_eq!(o.path_verdict(Some(&files(&["admin/x/y.ts", "README.md"]))), PathVerdict::Run);
+        assert_eq!(o.path_verdict(Some(&files(&["README.md"]))), PathVerdict::NoPathMatches);
+        assert_eq!(o.path_verdict(Some(&[])), PathVerdict::NoPathMatches);
+        assert_eq!(o.path_verdict(None), PathVerdict::Run);
+    }
+
+    #[test]
+    fn paths_ignore_filter() {
+        let o = on("{ branches: [main], paths_ignore: [\"docs/**\", \"*.md\"] }");
+        assert_eq!(o.path_verdict(Some(&files(&["docs/a.md", "x.md"]))), PathVerdict::AllPathsIgnored);
+        assert_eq!(o.path_verdict(Some(&files(&["docs/a.md", "app/x.tsx"]))), PathVerdict::Run);
+        assert_eq!(o.path_verdict(None), PathVerdict::Run);
+        assert!(PathVerdict::AllPathsIgnored.skip_reason().unwrap().contains("paths_ignore"));
+        assert!(PathVerdict::Run.skip_reason().is_none());
+    }
+
+    #[test]
+    fn no_filters_always_runs() {
+        let o = on("{ branches: [main] }");
+        assert_eq!(o.path_verdict(Some(&files(&["a"]))), PathVerdict::Run);
+        assert_eq!(o.path_verdict(Some(&[])), PathVerdict::Run);
+        assert_eq!(OnDef::default().path_verdict(Some(&[])), PathVerdict::Run);
     }
 
     #[test]

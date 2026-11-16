@@ -10,7 +10,7 @@ use axum::body::Bytes;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use parking_lot::Mutex;
-use radiance_flow_core::{Engine, Error, NewJob, pb};
+use radiance_flow_core::{Engine, Error, NewJob, SyncOutcome, pb};
 use ring::hmac;
 
 use crate::github::GitHub;
@@ -203,8 +203,16 @@ impl Hooks {
         }
         let files = gh.flow_files(repo, sha).await?;
         let results = self.engine.sync_repo(repo, git_ref, sha, files, body.clone()).await?;
-        let started: Vec<String> = results.iter().filter_map(|(_, r)| r.as_ref().ok().filter(|s| !s.is_empty()).cloned()).collect();
-        let failed: Vec<String> = results.iter().filter_map(|(p, r)| r.as_ref().err().map(|e| format!("{p}: {e}"))).collect();
+        let mut started = Vec::new();
+        let mut failed = Vec::new();
+        for (path, outcome) in results {
+            match outcome {
+                SyncOutcome::Started(id) => started.push(id),
+                SyncOutcome::Skipped(why) => tracing::info!("repo {repo}@{sha}: {path} {why}"),
+                SyncOutcome::Failed(e) => failed.push(format!("{path}: {e}")),
+                SyncOutcome::NotTriggered => {}
+            }
+        }
         if !failed.is_empty() {
             tracing::warn!("repo {repo}@{sha}: {}", failed.join("; "));
         }
