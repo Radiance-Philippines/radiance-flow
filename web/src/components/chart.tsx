@@ -57,6 +57,17 @@ function tick(ts: number, mode: 'day' | 'hour' | 'minute'): string {
     );
 }
 
+/** The smallest 1, 2, 2.5 or 5 × 10^k that is at least v: grid lines at 0, step, 2·step read as round numbers
+ *  (a peak of 1 job gives 0 / 1 / 2, never "0 / 1 / 1"). */
+export function niceStep(v: number): number {
+    if (!(v > 0)) return 1;
+    const p = 10 ** Math.floor(Math.log10(v));
+    for (const m of [1, 2, 2.5, 5]) {
+        if (m * p >= v) return m * p;
+    }
+    return 10 * p;
+}
+
 export function LineChart({
     title,
     t,
@@ -80,7 +91,7 @@ export function LineChart({
     const values = series.flatMap((s) =>
         s.values.filter((v): v is number => v !== null),
     );
-    const top = max ?? Math.max(1, ...values) * 1.15;
+    const top = max ?? 2 * niceStep((Math.max(1, ...values) * 1.05) / 2);
     const t0 = t[0];
     const t1 = t[t.length - 1];
     const mode = t1 - t0 > 2 * 86400 ? 'day' : t1 - t0 > 6 * 3600 ? 'hour' : 'minute';
