@@ -658,6 +658,8 @@ impl Engine {
                 c.execute("DELETE FROM audit WHERE at < ?1", [audit])?;
                 c.execute("DELETE FROM alerts WHERE open = 0 AND closed_at < ?1", [fires])?;
                 c.execute("DELETE FROM registrations WHERE expires_at < ?1", [deliv])?;
+                c.execute("DELETE FROM web_sessions WHERE expires_at < ?1", [now])?;
+                c.execute("DELETE FROM web_nonces WHERE expires_at < ?1", [now])?;
                 for (t, before) in &topics {
                     c.execute("DELETE FROM events WHERE topic = ?1 AND at < ?2 AND fanned = 1", params![t, before])?;
                 }

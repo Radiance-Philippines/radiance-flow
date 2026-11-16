@@ -99,11 +99,6 @@ async fn handle_inner(
     peer: Option<SocketAddr>,
     body: &Bytes,
 ) -> Result<Response, ConnectError> {
-    let ct = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("application/json");
-    let json = !ct.starts_with("application/proto");
-    if body.len() > MAX_BODY {
-        return Err(bad("resource_exhausted", StatusCode::PAYLOAD_TOO_LARGE, "body over 4 MB"));
-    }
     let method = path.trim_start_matches('/').trim_start_matches("radiance.flow.v1.");
     let ip = peer.map_or_else(|| "local".to_string(), |c| c.ip().to_string());
     let p: Principal = if method == "Work/Register" {
@@ -113,6 +108,24 @@ async fn handle_inner(
         let actor = headers.get("x-flow-actor").and_then(|v| v.to_str().ok());
         auth.check(bearer, actor, &ip).map_err(ConnectError::from)?
     };
+    call(api, path, headers, p, body).await
+}
+
+/// A Connect call for a caller already known (the web app's session).
+pub async fn handle_as(api: Arc<Api>, path: String, headers: HeaderMap, p: Principal, body: Bytes) -> Response {
+    match call(&api, &path, &headers, p, &body).await {
+        Ok(r) => r,
+        Err(e) => e.into_response(),
+    }
+}
+
+async fn call(api: &Arc<Api>, path: &str, headers: &HeaderMap, p: Principal, body: &Bytes) -> Result<Response, ConnectError> {
+    let ct = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("application/json");
+    let json = !ct.starts_with("application/proto");
+    if body.len() > MAX_BODY {
+        return Err(bad("resource_exhausted", StatusCode::PAYLOAD_TOO_LARGE, "body over 4 MB"));
+    }
+    let method = path.trim_start_matches('/').trim_start_matches("radiance.flow.v1.");
     let body = body.as_ref();
     let api = api.as_ref();
     table!(api, p, method, body, json;

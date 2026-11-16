@@ -42,6 +42,31 @@ pub struct FlowToml {
     pub github_token_file: Option<PathBuf>,
     #[serde(default = "d_apps")]
     pub apps: PathBuf,
+    /// Flow's own web app (flow.radianceph.com): off when absent.
+    #[serde(default)]
+    pub web: Option<WebToml>,
+}
+
+/// Flow's own web app (owner, 2026-11-16: "Flow's own web app at flow.radianceph.com"; sign-in by admin.radianceph.com
+/// users through the admin's one-time signed link).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebToml {
+    /// The built app (web/dist).
+    pub dir: PathBuf,
+    /// Host names that get the app (and cookie sign-in); every other name is served as before.
+    pub hosts: Vec<String>,
+    /// The secret the admin signs its sign-in links with.
+    pub handoff_secret_file: PathBuf,
+    /// Where "Sign in" sends you: <admin_url>/flow/open mints a fresh link.
+    #[serde(default = "d_admin_url")]
+    pub admin_url: String,
+    #[serde(default = "d_session_hours")]
+    pub session_hours: i64,
+    /// Answer the app only on connections Radiance Store passes through from :443 (they arrive from this machine);
+    /// owner, 2026-11-16: "Wait for 443", so flow.radianceph.com:8443 straight from outside gets nothing.
+    #[serde(default = "d_true")]
+    pub loopback_only: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -176,6 +201,12 @@ fn d_ws_buffer() -> usize {
 }
 fn d_hold() -> u64 {
     10
+}
+fn d_admin_url() -> String {
+    "https://admin.radianceph.com".into()
+}
+fn d_session_hours() -> i64 {
+    8
 }
 fn d_max_job() -> i32 {
     220

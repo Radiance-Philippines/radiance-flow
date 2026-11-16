@@ -42,6 +42,7 @@ pub struct App {
     pub hooks: Arc<Hooks>,
     pub ws: Arc<WsCtx>,
     pub engine: Arc<Engine>,
+    pub web: Option<Arc<crate::web::WebCtx>>,
 }
 
 async fn connect_route(
@@ -65,7 +66,7 @@ async fn ws_route(State(app): State<App>, headers: HeaderMap, Peer(peer): Peer, 
     }
     let ctx = Arc::clone(&app.ws);
     let addr = peer;
-    upgrade.max_message_size(64 * 1024).on_upgrade(move |socket| crate::ws::run(ctx, socket, addr))
+    upgrade.max_message_size(64 * 1024).on_upgrade(move |socket| crate::ws::run(ctx, socket, addr, false))
 }
 
 async fn health(State(app): State<App>) -> Response {
@@ -89,6 +90,97 @@ pub fn http_router(app: App, compat: Option<Router>) -> Router {
     r
 }
 
+// ---- Flow's own web app (flow.radianceph.com) --------------------------------------------------------------------
+
+fn web_of(app: &App) -> Option<Arc<crate::web::WebCtx>> {
+    app.web.clone()
+}
+
+async fn web_handoff(State(app): State<App>, headers: HeaderMap, Peer(peer): Peer, uri: Uri) -> Response {
+    let Some(w) = web_of(&app) else { return StatusCode::NOT_FOUND.into_response() };
+    let ip = peer.map_or_else(|| "local".to_string(), |p| p.ip().to_string());
+    w.handoff(&headers, uri.query(), &ip).await
+}
+
+async fn web_signin(State(app): State<App>, headers: HeaderMap) -> Response {
+    match web_of(&app) {
+        Some(w) => w.signin(&headers),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn web_me(State(app): State<App>, headers: HeaderMap) -> Response {
+    match web_of(&app) {
+        Some(w) => w.me(&headers).await,
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn web_logout(State(app): State<App>, headers: HeaderMap) -> Response {
+    match web_of(&app) {
+        Some(w) => w.logout(&headers).await,
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn web_file(State(app): State<App>, headers: HeaderMap, uri: Uri) -> Response {
+    match web_of(&app) {
+        Some(w) => w.file(&headers, uri.path()).await,
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+/// The app's API calls: a bearer token works as anywhere; otherwise the session cookie plus `X-Flow-CSRF: 1`.
+async fn web_connect(State(app): State<App>, uri: Uri, headers: HeaderMap, Peer(peer): Peer, body: Bytes) -> Response {
+    let Some(w) = web_of(&app) else { return StatusCode::NOT_FOUND.into_response() };
+    if headers.contains_key(header::AUTHORIZATION) || uri.path().ends_with("/Work/Register") {
+        return crate::connect::handle(Arc::clone(&app.api), Arc::clone(&app.auth), uri.path().to_string(), headers, peer, body).await;
+    }
+    let resp = match w.session(&headers).await {
+        None => (StatusCode::UNAUTHORIZED, [(header::CONTENT_TYPE, "application/json")], r#"{"code":"unauthenticated","message":"sign in through admin.radianceph.com"}"#).into_response(),
+        Some(_) if !crate::web::csrf_ok(&headers) => {
+            (StatusCode::FORBIDDEN, [(header::CONTENT_TYPE, "application/json")], r#"{"code":"permission_denied","message":"X-Flow-CSRF missing"}"#).into_response()
+        }
+        Some(s) => {
+            let ip = peer.map_or_else(|| "local".to_string(), |p| p.ip().to_string());
+            let p = crate::web::WebCtx::principal(&s, &ip);
+            crate::connect::handle_as(Arc::clone(&app.api), uri.path().to_string(), headers.clone(), p, body).await
+        }
+    };
+    crate::web::secure(resp, &headers)
+}
+
+/// The app's live view: a signed-in session, same origin only.
+async fn web_ws(State(app): State<App>, headers: HeaderMap, Peer(peer): Peer, upgrade: WebSocketUpgrade) -> Response {
+    let Some(w) = web_of(&app) else { return StatusCode::NOT_FOUND.into_response() };
+    let host = crate::web::host_of(&headers);
+    let origin_ok = headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|o| o.split("://").nth(1).is_some_and(|rest| rest.split(['/', ':']).next().unwrap_or("").eq_ignore_ascii_case(&host)));
+    if !origin_ok || w.session(&headers).await.is_none() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let ctx = Arc::clone(&app.ws);
+    upgrade.max_message_size(64 * 1024).on_upgrade(move |socket| crate::ws::run(ctx, socket, peer, true))
+}
+
+/// The routes the web app's host gets (and nothing else: no compat routes, no hooks there).
+pub fn web_router(app: App) -> Router {
+    Router::new()
+        .route("/auth/handoff", get(web_handoff))
+        .route("/auth/signin", get(web_signin))
+        .route("/auth/me", get(web_me))
+        .route("/auth/logout", post(web_logout))
+        .route("/ws", get(web_ws))
+        .route("/_flow/health", get(health))
+        // two-part paths are the API when POSTed, the app's files and pages when fetched (/assets/x.js, /jobs/<id>)
+        .route("/{service}/{method}", post(web_connect).get(web_file))
+        .fallback(get(web_file))
+        .layer(DefaultBodyLimit::max(crate::connect::MAX_BODY))
+        .with_state(app)
+}
+
 pub fn grpc_router(app: &App) -> Router {
     let g = Grpc { api: Arc::clone(&app.api), auth: Arc::clone(&app.auth) };
     tonic::service::Routes::new(pb::jobs_server::JobsServer::new(g.clone()))
@@ -104,13 +196,30 @@ pub fn grpc_router(app: &App) -> Router {
 
 /// gRPC and Connect share paths: `application/grpc*` goes to tonic, everything else to the HTTP router.
 pub fn split(grpc: Option<Router>, http: Router) -> Router {
+    split_web(grpc, http, None)
+}
+
+/// As `split`, and requests for the web app's host names go to its router (only through Store's pass-through unless
+/// configured otherwise; anything else for those names is 404).
+pub fn split_web(grpc: Option<Router>, http: Router, web: Option<(Arc<crate::web::WebCtx>, Router)>) -> Router {
     Router::new().fallback_service(tower::service_fn(move |req: Request<Body>| {
         let is_grpc = req.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|c| c.starts_with("application/grpc"));
-        let target = match (&grpc, is_grpc) {
-            (Some(g), true) => g.clone(),
-            _ => http.clone(),
+        let target = match &web {
+            Some((ctx, router)) if ctx.serves(req.headers()) => {
+                let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0);
+                if ctx.peer_allowed(peer) { Some(router.clone()) } else { None }
+            }
+            _ => Some(match (&grpc, is_grpc) {
+                (Some(g), true) => g.clone(),
+                _ => http.clone(),
+            }),
         };
-        async move { Ok::<Response, Infallible>(target.oneshot(req).await.unwrap_or_else(|e| match e {})) }
+        async move {
+            match target {
+                Some(t) => Ok::<Response, Infallible>(t.oneshot(req).await.unwrap_or_else(|e| match e {})),
+                None => Ok(StatusCode::NOT_FOUND.into_response()),
+            }
+        }
     }))
 }
 

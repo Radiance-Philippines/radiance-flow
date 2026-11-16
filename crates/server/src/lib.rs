@@ -12,6 +12,7 @@ pub mod internal;
 pub mod proc;
 pub mod serve;
 pub mod tls;
+pub mod web;
 pub mod ws;
 
 use std::path::Path;
@@ -90,7 +91,19 @@ pub async fn build(flow: FlowToml, apps: &AppsToml, engine: Arc<Engine>) -> Resu
         radiance_flow_events::compat::router(Arc::clone(&hub), c)
     });
     let hooks = Arc::new(hooks::Hooks::new(Arc::clone(&engine), github));
-    let app = serve::App { api, auth, hooks, ws, engine: Arc::clone(&engine) };
+    let web = match &flow.web {
+        Some(w) => Some(Arc::new(web::WebCtx {
+            engine: Arc::clone(&engine),
+            hosts: w.hosts.iter().map(|h| h.to_ascii_lowercase()).collect(),
+            dir: w.dir.clone(),
+            secret: read_secret(&w.handoff_secret_file).map_err(|e| format!("{}: {e}", w.handoff_secret_file.display()))?,
+            admin_url: w.admin_url.clone(),
+            session_hours: w.session_hours,
+            loopback_only: w.loopback_only,
+        })),
+        None => None,
+    };
+    let app = serve::App { api, auth, hooks, ws, engine: Arc::clone(&engine), web };
     Ok(Built { engine, app, compat, flow })
 }
 
@@ -111,8 +124,9 @@ pub async fn run(config: &Path) -> Result<(), String> {
         let mode = built.flow.socket_mode;
         tasks.spawn(async move { serve::serve_unix(&sock, mode, r).await });
     }
+    let web = built.app.web.clone().map(|w| (w, serve::web_router(built.app.clone())));
     if let Some(addr) = built.flow.tailnet.clone() {
-        let r = serve::split(Some(grpc.clone()), serve::http_router(built.app.clone(), built.compat.clone()));
+        let r = serve::split_web(Some(grpc.clone()), serve::http_router(built.app.clone(), built.compat.clone()), web.clone());
         tasks.spawn(async move { serve::serve_tcp(&addr, r).await });
     }
     if built.flow.public.enabled {
@@ -122,7 +136,7 @@ pub async fn run(config: &Path) -> Result<(), String> {
         };
         let tls = tls::server_config(cert, key)?;
         let g = if p.grpc { Some(grpc.clone()) } else { None };
-        let r = serve::split(g, serve::http_router(built.app.clone(), built.compat.clone()));
+        let r = serve::split_web(g, serve::http_router(built.app.clone(), built.compat.clone()), web.clone());
         tasks.spawn(async move { serve::serve_tls(&p.listen, tls, r).await });
     }
     if tasks.is_empty() {

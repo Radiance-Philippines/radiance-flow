@@ -472,3 +472,89 @@ async fn the_tls_listener_serves_health_compat_and_connect() {
     let r = http.get(format!("https://localhost:{port}/stream")).send().await.unwrap();
     assert_eq!(r.status(), 401);
 }
+
+/// Flow's own web app (flow.radianceph.com): the admin's one-time link → a session cookie; pages need it, files
+/// don't; the API takes the cookie only with X-Flow-CSRF; staff look, the owner changes; other host names unchanged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_web_app_signs_in_through_the_admins_link_and_guards_its_api() {
+    let dir = tempfile::tempdir().unwrap();
+    let dist = dir.path().join("dist");
+    std::fs::create_dir_all(dist.join("assets")).unwrap();
+    std::fs::write(dist.join("index.html"), "<!doctype html><title>Flow</title>").unwrap();
+    std::fs::write(dist.join("assets/app.js"), "console.log(1)").unwrap();
+    std::fs::write(dir.path().join("handoff"), "handoff-secret-handoff-secret-0123456789").unwrap();
+    std::fs::write(dir.path().join("live-secret"), LIVE_SECRET).unwrap();
+    let flow: FlowToml = toml::from_str(&format!(
+        "db = \"{db}\"\n[compat]\nsecret_file = \"{live}\"\n[web]\ndir = \"{dist}\"\nhosts = [\"localhost\"]\nhandoff_secret_file = \"{h}\"\nadmin_url = \"https://admin.example.test\"\n",
+        db = dir.path().join("flow.sqlite").display(),
+        live = dir.path().join("live-secret").display(),
+        dist = dist.display(),
+        h = dir.path().join("handoff").display()
+    ))
+    .unwrap();
+    let apps = AppsToml::default();
+    let engine = Engine::open(Config { db: dir.path().join("flow.sqlite"), ..Config::default() }).unwrap();
+    let built = build(flow, &apps, Arc::clone(&engine)).await.unwrap();
+    engine.start();
+    let web = built.app.web.clone().map(|w| (w, serve::web_router(built.app.clone())));
+    let router = serve::split_web(None, serve::http_router(built.app.clone(), built.compat.clone()), web);
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(l, router.into_make_service_with_connect_info::<SocketAddr>()).await });
+    let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+    let base = format!("http://localhost:{port}");
+    let link = |role: &str, nonce: &str, ttl: i64| {
+        let e = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64 + ttl;
+        let body = serde_json::json!({"u": "7", "n": "Juan", "r": role, "e": e, "j": nonce}).to_string();
+        format!("{base}/auth/handoff?t={}", radiance_flow_events::ticket::sign_ticket(&body, b"handoff-secret-handoff-secret-0123456789"))
+    };
+    // no session: a page goes to the admin, a file is served
+    let r = http.get(format!("{base}/jobs")).send().await.unwrap();
+    assert_eq!(r.status(), 303);
+    assert_eq!(r.headers()["location"], "https://admin.example.test/flow/open");
+    let r = http.get(format!("{base}/assets/app.js")).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert!(r.headers()["content-security-policy"].to_str().unwrap().contains("default-src 'self'"));
+    // a link that lives too long, or a forged one, is refused
+    assert_eq!(http.get(link("owner", "nonce-too-long-0001", 600)).send().await.unwrap().headers()["location"], "https://admin.example.test/flow/open");
+    // the owner signs in once with a link; the same link again is refused
+    let good = link("owner", "nonce-owner-000000001", 60);
+    let r = http.get(&good).send().await.unwrap();
+    assert_eq!(r.status(), 303);
+    assert_eq!(r.headers()["location"], "/");
+    let cookie = r.headers()["set-cookie"].to_str().unwrap().split(';').next().unwrap().to_string();
+    assert!(cookie.starts_with("flow_session="));
+    assert!(r.headers()["set-cookie"].to_str().unwrap().contains("HttpOnly"));
+    assert_eq!(http.get(&good).send().await.unwrap().headers()["location"], "https://admin.example.test/flow/open", "once");
+    let r = http.get(format!("{base}/runners")).header("cookie", &cookie).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["cache-control"], "no-store");
+    let me: serde_json::Value = http.get(format!("{base}/auth/me")).header("cookie", &cookie).send().await.unwrap().json().await.unwrap();
+    assert_eq!((me["name"].as_str(), me["role"].as_str()), (Some("Juan"), Some("owner")));
+    // the API: the cookie needs X-Flow-CSRF; then the owner may change things
+    let call = |m: &str, csrf: bool, c: &str| {
+        let mut b = http.post(format!("{base}/radiance.flow.v1.{m}")).header("cookie", c.to_string()).header("Content-Type", "application/json");
+        if csrf {
+            b = b.header("x-flow-csrf", "1");
+        }
+        b
+    };
+    assert_eq!(call("Monitor/Overview", false, &cookie).body("{}").send().await.unwrap().status(), 403);
+    assert_eq!(call("Monitor/Overview", true, &cookie).body("{}").send().await.unwrap().status(), 200);
+    assert_eq!(call("Admin/PutQueue", true, &cookie).body(r#"{"name":"q1","paused":true}"#).send().await.unwrap().status(), 200);
+    assert_eq!(call("Monitor/Overview", true, "flow_session=00").body("{}").send().await.unwrap().status(), 401);
+    // staff look but cannot change
+    let r = http.get(link("staff", "nonce-staff-000000001", 60)).send().await.unwrap();
+    let staff = r.headers()["set-cookie"].to_str().unwrap().split(';').next().unwrap().to_string();
+    assert_eq!(call("Monitor/Overview", true, &staff).body("{}").send().await.unwrap().status(), 200);
+    assert_eq!(call("Admin/PutQueue", true, &staff).body(r#"{"name":"q1","paused":false}"#).send().await.unwrap().status(), 403);
+    // sign out
+    assert_eq!(http.post(format!("{base}/auth/logout")).header("cookie", &cookie).header("x-flow-csrf", "1").send().await.unwrap().status(), 204);
+    assert_eq!(http.get(format!("{base}/auth/me")).header("cookie", &cookie).send().await.unwrap().status(), 401);
+    // another host name gets Flow as before (here the live hub compat routes)
+    let v: serde_json::Value = http.get(format!("http://127.0.0.1:{port}/health")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(v["source"], "push");
+    // the owner's change was audited with the web user's name
+    let audit = engine.audit_list(pb::AuditRequest::default()).await.unwrap();
+    assert!(audit.entries.iter().any(|e| e.actor.contains("Juan (owner, flow web)") && e.action == "queue.pause"), "{:?}", audit.entries);
+}

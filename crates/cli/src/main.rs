@@ -58,6 +58,11 @@ enum Cmd {
         #[arg(long)]
         out: PathBuf,
     },
+    /// Flow's own web app (flow.radianceph.com).
+    Web {
+        #[command(subcommand)]
+        cmd: WebCmd,
+    },
     /// Pipelines from YAML files (each one checked first).
     Import {
         #[arg(long, default_value = "/etc/radiance-flow/flow.toml")]
@@ -82,6 +87,22 @@ enum WorkerCmd {
         name: String,
         #[arg(long, default_value = "/etc/radiance-flow")]
         dir: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum WebCmd {
+    /// A one-time sign-in link, signed like the admin's (tests, screenshots, break-glass on store-vps).
+    Handoff {
+        #[arg(long, default_value = "/etc/radiance-flow/flow.toml")]
+        config: PathBuf,
+        #[arg(long)]
+        name: String,
+        /// owner or staff
+        #[arg(long, default_value = "staff")]
+        role: String,
+        #[arg(long, default_value = "cli")]
+        user: String,
     },
 }
 
@@ -143,6 +164,7 @@ fn main() -> ExitCode {
             Cmd::Backup { config, to, keep } => ops::backup(&config, &to, keep),
             Cmd::Export { config, out } => ops::export(&config, &out),
             Cmd::Import { config, dir } => ops::import(&config, &dir),
+            Cmd::Web { cmd: WebCmd::Handoff { config, name, role, user } } => ops::web_handoff(&config, &name, &role, &user),
         }
     });
     match out {

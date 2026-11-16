@@ -17,6 +17,23 @@ pub fn token_new(app: &str, name: &str, scopes: &str) {
     println!("apps.toml:\n[[token]]\napp = \"{app}\"\nname = \"{name}\"\nsha256 = \"{hash}\"\nscopes = [{}]", scopes.join(", "));
 }
 
+/// A sign-in link for Flow's web app, signed with `[web] handoff_secret_file` like the admin signs its own: valid two
+/// minutes, once.
+pub fn web_handoff(config: &Path, name: &str, role: &str, user: &str) -> Result<(), String> {
+    let flow = FlowToml::load(config)?;
+    let web = flow.web.ok_or("no [web] section in the config")?;
+    if role != "owner" && role != "staff" {
+        return Err("role: owner or staff".into());
+    }
+    let secret = radiance_flow_server::config::read_secret(&web.handoff_secret_file).map_err(|e| e.to_string())?;
+    let mut nonce = [0u8; 16];
+    let _ = SystemRandom::new().fill(&mut nonce);
+    let e = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) + 120;
+    let body = serde_json::json!({"u": user, "n": name, "r": role, "e": e, "j": hex::encode(nonce)}).to_string();
+    println!("/auth/handoff?t={}", radiance_flow_events::ticket::sign_ticket(&body, secret.as_bytes()));
+    Ok(())
+}
+
 pub fn token_hash() -> Result<(), String> {
     let mut s = String::new();
     std::io::stdin().read_to_string(&mut s).map_err(|e| e.to_string())?;

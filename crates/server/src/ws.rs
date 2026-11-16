@@ -80,7 +80,8 @@ fn error(sub: &str, code: i32, message: &str) -> Message {
     frame(pb::server_frame::Frame::Error(pb::FrameError { sub: sub.into(), code, message: message.into() }))
 }
 
-pub async fn run(ctx: Arc<WsCtx>, socket: WebSocket, peer: Option<SocketAddr>) {
+/// `web_session`: the line belongs to a signed-in user of Flow's web app; an empty ticket then watches flow.*.
+pub async fn run(ctx: Arc<WsCtx>, socket: WebSocket, peer: Option<SocketAddr>, web_session: bool) {
     let ip: IpAddr = peer.map_or(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), |p| p.ip());
     let (mut sink, mut stream) = socket.split();
     let (tx, mut rx) = mpsc::channel::<Message>(ctx.buffer.max(16));
@@ -137,7 +138,7 @@ pub async fn run(ctx: Arc<WsCtx>, socket: WebSocket, peer: Option<SocketAddr>) {
                     let _ = tx.try_send(error(&s.id, 429, "too many subscriptions on one line"));
                     continue;
                 }
-                match subscribe(&ctx, &s, ip, tx.clone()) {
+                match subscribe(&ctx, &s, ip, tx.clone(), web_session) {
                     Ok(h) => {
                         if let Some(old) = subs.insert(s.id.clone(), h) {
                             old.abort();
@@ -161,8 +162,18 @@ pub async fn run(ctx: Arc<WsCtx>, socket: WebSocket, peer: Option<SocketAddr>) {
 }
 
 /// Starts forwarding one subscription into the line. A full line buffer closes the whole line (slow screen).
-fn subscribe(ctx: &Arc<WsCtx>, s: &pb::Subscribe, ip: IpAddr, tx: mpsc::Sender<Message>) -> Result<JoinHandle<()>, (i32, &'static str)> {
-    let grant = ctx.grant(&s.ticket).ok_or((401, "ticket"))?;
+fn subscribe(
+    ctx: &Arc<WsCtx>,
+    s: &pb::Subscribe,
+    ip: IpAddr,
+    tx: mpsc::Sender<Message>,
+    web_session: bool,
+) -> Result<JoinHandle<()>, (i32, &'static str)> {
+    let grant = if s.ticket.is_empty() && web_session {
+        Grant::Flow { topics: vec!["flow.*".into()] }
+    } else {
+        ctx.grant(&s.ticket).ok_or((401, "ticket"))?
+    };
     let sub = s.id.clone();
     match grant {
         Grant::Pos { shop, person } => {

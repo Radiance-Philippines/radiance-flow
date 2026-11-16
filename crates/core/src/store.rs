@@ -16,7 +16,7 @@ use tokio::sync::oneshot;
 use crate::error::{Error, Result};
 
 const GROUP_MAX: usize = 512;
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 type Value = Box<dyn Any + Send>;
 type Op = Box<dyn FnOnce(&Connection) -> rusqlite::Result<Value> + Send>;
@@ -269,9 +269,35 @@ fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
     if v < 1 {
         tx.execute_batch(SCHEMA_V1)?;
     }
+    if v < 2 {
+        tx.execute_batch(SCHEMA_V2)?;
+    }
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()
 }
+
+/// v2: sign-ins to Flow's own web app (flow.radianceph.com): sessions (kept as the SHA-256 of their cookie) and the
+/// one-time nonces of the admin's sign-in links. ULID primary keys, as every record.
+const SCHEMA_V2: &str = r"
+CREATE TABLE web_sessions (
+  id BLOB PRIMARY KEY,
+  token_hash TEXT NOT NULL UNIQUE,
+  user TEXT NOT NULL,
+  name TEXT NOT NULL,
+  role TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  last_seen INTEGER NOT NULL,
+  ip TEXT NOT NULL DEFAULT ''
+) WITHOUT ROWID;
+CREATE INDEX web_sessions_expires ON web_sessions(expires_at);
+
+CREATE TABLE web_nonces (
+  id BLOB PRIMARY KEY,
+  nonce TEXT NOT NULL UNIQUE,
+  expires_at INTEGER NOT NULL
+) WITHOUT ROWID;
+";
 
 /// Every record's primary key is a ULID BLOB(16) (owner: "ULIDs for both"), metrics rows included.
 const SCHEMA_V1: &str = r"
