@@ -142,9 +142,18 @@ function Editor({
 
         if (missing.length > 0) {
             const auto = arrange(steps);
+            // the steps that already sit somewhere keep their place; the new ones go where dagre puts them
+            // relative to those (dagre's frame is not the page's)
+            const known = steps.filter((s) => layout.current[s.id]);
+            const dx = known.length
+                ? known.reduce((a, s) => a + layout.current[s.id].x - auto[s.id].x, 0) / known.length
+                : 0;
+            const dy = known.length
+                ? known.reduce((a, s) => a + layout.current[s.id].y - auto[s.id].y, 0) / known.length
+                : 0;
 
             for (const m of missing) {
-                layout.current[m.id] = auto[m.id];
+                layout.current[m.id] = { x: auto[m.id].x + dx, y: auto[m.id].y + dy };
             }
         }
 
