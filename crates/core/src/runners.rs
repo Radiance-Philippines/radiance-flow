@@ -17,6 +17,15 @@ pub fn sha256_hex(s: &str) -> String {
     hex::encode(ring::digest::digest(&ring::digest::SHA256, s.as_bytes()))
 }
 
+/// A bare site loses its trailing slash ("https://x/" → "https://x"); a URL with a path keeps it exactly.
+pub(crate) fn site_url(url: &str) -> String {
+    let after = url.find("://").map_or(0, |i| i + 3);
+    match url[after..].find('/') {
+        Some(i) if url[after + i..].trim_end_matches('/').is_empty() => url[..after + i].to_string(),
+        _ => url.to_string(),
+    }
+}
+
 fn join(v: &[String]) -> String {
     v.join(",")
 }
@@ -326,8 +335,9 @@ impl Engine {
             job_names: clean_list(&req.job_names),
             capacity: if req.capacity > 0 { req.capacity.min(16) } else { 3 },
             admin: RunnerState::Online as i32,
-            // a bare site gets /_flow/run; a URL with its own path (the admin's /api/flow/run) is called as it is
-            url: req.url.trim_end_matches('/').to_string(),
+            // a bare site gets /_flow/run; a URL with its own path (the admin's /api/flow/run, POS v3's /_flow/run/ on
+            // Hostinger, whose folder redirect would turn a POST into a GET) is called exactly as given
+            url: site_url(&req.url),
             secret: secret.clone(),
             version: String::new(),
             host: String::new(),
@@ -491,5 +501,16 @@ impl Engine {
         self.kick();
         let runner = self.st.lock().runners.get(&rid).map(|r| self.runner_proto(r));
         Ok(pb::RunnerSecret { runner, secret })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn site_urls() {
+        assert_eq!(super::site_url("https://posv3.radianceph.com/"), "https://posv3.radianceph.com");
+        assert_eq!(super::site_url("https://posv3.radianceph.com"), "https://posv3.radianceph.com");
+        assert_eq!(super::site_url("https://posv3.radianceph.com/_flow/run/"), "https://posv3.radianceph.com/_flow/run/");
+        assert_eq!(super::site_url("https://admin.radianceph.com/api/flow/run"), "https://admin.radianceph.com/api/flow/run");
     }
 }

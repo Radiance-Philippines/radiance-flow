@@ -268,5 +268,9 @@ mod tests {
             ("https://admin.radianceph.com".into(), "/api/flow/run".into())
         );
         assert_eq!(super::endpoint("http://127.0.0.1:8080/x/y", d), ("http://127.0.0.1:8080".into(), "/x/y".into()));
+        assert_eq!(
+            super::endpoint("https://posv3.radianceph.com/_flow/run/", d),
+            ("https://posv3.radianceph.com".into(), "/_flow/run/".into())
+        );
     }
 }
