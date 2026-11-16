@@ -46,6 +46,7 @@ regex.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
+rcgen.workspace = true
 tokio-stream.workspace = true
 tokio-tungstenite.workspace = true
 radiance-flow-pipelines.workspace = true

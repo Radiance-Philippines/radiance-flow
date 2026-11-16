@@ -11,7 +11,7 @@ use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, State, WebSocketUpgrade
 use axum::http::{HeaderMap, Request, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
 use hyper_util::service::TowerToHyperService;
 use radiance_flow_core::{Engine, pb};
@@ -136,8 +136,13 @@ pub async fn serve_unix(path: &std::path::Path, mode: u32, router: Router) -> Re
 
 pub async fn serve_tls(addr: &str, tls: Arc<rustls::ServerConfig>, router: Router) -> Result<(), String> {
     let l = tokio::net::TcpListener::bind(addr).await.map_err(|e| format!("{addr}: {e}"))?;
-    let acceptor = tokio_rustls::TlsAcceptor::from(tls);
     tracing::info!("listening on {addr} (TLS)");
+    serve_tls_on(l, tls, router).await
+}
+
+/// The TLS accept loop on a bound listener (the tests bind 127.0.0.1:0).
+pub async fn serve_tls_on(l: tokio::net::TcpListener, tls: Arc<rustls::ServerConfig>, router: Router) -> Result<(), String> {
+    let acceptor = tokio_rustls::TlsAcceptor::from(tls);
     loop {
         let (tcp, peer) = match l.accept().await {
             Ok(x) => x,
@@ -156,9 +161,11 @@ pub async fn serve_tls(addr: &str, tls: Arc<rustls::ServerConfig>, router: Route
                 r.extensions_mut().insert(ConnectInfo(peer));
                 r.map(Body::new)
             });
+            // hyper's timeouts need its timer: without .timer() the first request panics (and the release build
+            // aborts), which is what ended the first hub swap attempt (2026-11-16)
             let mut b = auto::Builder::new(TokioExecutor::new());
-            b.http1().header_read_timeout(Duration::from_secs(15));
-            b.http2().keep_alive_interval(Some(Duration::from_secs(30)));
+            b.http1().timer(TokioTimer::new()).header_read_timeout(Duration::from_secs(15));
+            b.http2().timer(TokioTimer::new()).keep_alive_interval(Some(Duration::from_secs(30)));
             let _ = b.serve_connection_with_upgrades(TokioIo::new(stream), TowerToHyperService::new(svc)).await;
         });
     }

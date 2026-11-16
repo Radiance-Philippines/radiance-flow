@@ -422,3 +422,53 @@ async fn a_dropped_hostinger_call_waits_for_the_late_complete() {
     let j = wait_state(&s.engine, &job.id, pb::JobState::Completed).await;
     assert_eq!(j.outputs.get("late").map(String::as_str), Some("1"));
 }
+
+/// The public listener is TLS (hub swap): hyper's timeouts need a timer there, or the first request panics; this
+/// serves the real router over TLS and makes real requests (the first hub swap attempt died on exactly this).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_tls_listener_serves_health_compat_and_connect() {
+    let dir = tempfile::tempdir().unwrap();
+    let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    std::fs::write(dir.path().join("cert.pem"), ck.cert.pem()).unwrap();
+    std::fs::write(dir.path().join("key.pem"), ck.signing_key.serialize_pem()).unwrap();
+    std::fs::write(dir.path().join("live-secret"), LIVE_SECRET).unwrap();
+    let flow: FlowToml = toml::from_str(&format!(
+        "db = \"{}\"\n[compat]\nsecret_file = \"{}\"\n",
+        dir.path().join("flow.sqlite").display(),
+        dir.path().join("live-secret").display()
+    ))
+    .unwrap();
+    let apps = AppsToml {
+        token: vec![TokenEntry { app: "admin".into(), name: "admin".into(), sha256: sha256_hex(ADMIN), scopes: vec!["admin".into()], rate_per_min: 0 }],
+        ticket: vec![],
+    };
+    let engine = Engine::open(Config { db: dir.path().join("flow.sqlite"), ..Config::default() }).unwrap();
+    let built = build(flow, &apps, Arc::clone(&engine)).await.unwrap();
+    engine.start();
+    let router = serve::split(None, serve::http_router(built.app.clone(), built.compat.clone()));
+    let tls = radiance_flow_server::tls::server_config(dir.path().join("cert.pem"), dir.path().join("key.pem")).unwrap();
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(serve::serve_tls_on(l, tls, router));
+    let http = reqwest::Client::builder().danger_accept_invalid_certs(true).build().unwrap();
+    for _ in 0..3 {
+        let r = http.get(format!("https://localhost:{port}/health")).send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        let v: serde_json::Value = r.json().await.unwrap();
+        assert_eq!(v["source"], "push");
+    }
+    let r = http.get(format!("https://localhost:{port}/_flow/health")).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let r = http
+        .post(format!("https://localhost:{port}/radiance.flow.v1.Monitor/Overview"))
+        .bearer_auth(ADMIN)
+        .header("Content-Type", "application/json")
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    // an SSE line over TLS: 401 without a ticket, as the Node hub
+    let r = http.get(format!("https://localhost:{port}/stream")).send().await.unwrap();
+    assert_eq!(r.status(), 401);
+}
