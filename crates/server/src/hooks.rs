@@ -1,5 +1,6 @@
 //! Inbound webhooks: `POST /hooks/{id}` starts exactly one job or one pipeline, or (a repo hook) loads the repo's
-//! `.flow/*.yml` at the pushed commit and runs the pipelines whose `on.push` matches. The rate limit is checked first,
+//! `.flow/*.yml` at the pushed commit and runs the pipelines whose `on.push` matches, or, for a GitHub `pull_request`
+//! event, reads them at the PR's head commit and runs the ones whose `on.pull_request` matches (pre-merge CI). The rate limit is checked first,
 //! then the signature over the raw body (GitHub `X-Hub-Signature-256`, Radiance `X-Radiance-Signature` over
 //! "<timestamp>.<body>" within ±5 min, or a bearer secret); a repeated delivery id or nonce is refused.
 use std::collections::HashMap;
@@ -10,12 +11,48 @@ use axum::body::Bytes;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use parking_lot::Mutex;
-use radiance_flow_core::{Engine, Error, NewJob, SyncOutcome, pb};
+use radiance_flow_core::{CommitStatus, Engine, Error, NewJob, PullRequest, StatusState, SyncOutcome, pb};
 use ring::hmac;
 
 use crate::github::GitHub;
 
 pub const MAX_HOOK_BODY: usize = 1024 * 1024;
+
+/// The pull request actions that start pre-merge CI (a draft waits for `ready_for_review`).
+const PR_ACTIONS: [&str; 4] = ["opened", "synchronize", "reopened", "ready_for_review"];
+
+/// A GitHub `pull_request` payload as a pull request to run, or why it is ignored: another action, a draft, a pull
+/// request of another repo than the hook's, a fork (its code is not ours: refused), or a malformed one.
+pub fn pr_event(body: &serde_json::Value, repo: &str) -> Result<PullRequest, String> {
+    let text = |p: &str| body.pointer(p).and_then(serde_json::Value::as_str).unwrap_or("");
+    let action = text("/action");
+    if !PR_ACTIONS.contains(&action) {
+        return Err(format!("action {action:?} is not one that runs CI"));
+    }
+    if body.pointer("/pull_request/draft").and_then(serde_json::Value::as_bool) == Some(true) {
+        return Err("draft pull request (waits for ready_for_review)".into());
+    }
+    let base = text("/pull_request/base/repo/full_name");
+    if !base.eq_ignore_ascii_case(repo) {
+        return Err(format!("pull request into {base:?}, hook is for {repo}"));
+    }
+    let head = text("/pull_request/head/repo/full_name");
+    if !head.eq_ignore_ascii_case(base) {
+        return Err(format!("fork pull request refused (head repo {head:?}, base repo {base:?})"));
+    }
+    let sha = text("/pull_request/head/sha");
+    if sha.len() != 40 || !sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err("head sha is not 40 hex digits".into());
+    }
+    let number = body.pointer("/pull_request/number").or_else(|| body.pointer("/number")).and_then(serde_json::Value::as_u64);
+    let base_branch = text("/pull_request/base/ref");
+    match number {
+        Some(n) if n > 0 && !base_branch.is_empty() => {
+            Ok(PullRequest { repo: repo.to_owned(), number: n, base_branch: base_branch.to_owned(), head_sha: sha.to_owned() })
+        }
+        _ => Err("pull request number or base branch missing".into()),
+    }
+}
 
 pub struct Hooks {
     pub engine: Arc<Engine>,
@@ -136,7 +173,34 @@ impl Hooks {
                 Err(_) => serde_json::Value::String(String::from_utf8_lossy(body).into_owned()),
             }
         };
-        for f in &hook.filters {
+        // A repo hook's filters are for pushes (`ref equals refs/heads/main`): a pull request payload has no top-level
+        // `ref`, so they do not apply to it (see docs/STEPS.md section 5).
+        let event = header(headers, "x-github-event").to_string();
+        let repo_target = match &hook.target {
+            Some(pb::hook::Target::Repo(r)) => Some(r.clone()),
+            _ => None,
+        };
+        let filters_apply = repo_target.is_none() || event.is_empty() || event == "push";
+        let mut pull_request: Option<PullRequest> = None;
+        if let Some(repo) = &repo_target {
+            let ignored = match event.as_str() {
+                "" | "push" => None,
+                "pull_request" => match pr_event(&parsed, repo) {
+                    Ok(pr) => {
+                        pull_request = Some(pr);
+                        None
+                    }
+                    Err(why) => Some(why),
+                },
+                other => Some(format!("event {other:?} is not one a repo hook uses")),
+            };
+            if let Some(why) = ignored {
+                tracing::info!("hook {id}: ignored: {why}");
+                let _ = self.engine.record_delivery(id, false, 200, &format!("ignored:{}", why.chars().take(80).collect::<String>()), "", &delivery).await;
+                return reply(StatusCode::OK, serde_json::json!({"ok": true, "ignored": why}));
+            }
+        }
+        for f in hook.filters.iter().filter(|_| filters_apply) {
             let v = lookup(&parsed, headers, &f.field).unwrap_or_default();
             let pass = if f.equals.is_empty() { regex::Regex::new(&f.matches).is_ok_and(|r| r.is_match(&v)) } else { v == f.equals };
             if !pass {
@@ -174,7 +238,10 @@ impl Hooks {
                 .start_run(name, params, &format!("hook:{id}"), parsed.clone(), "hook", if delivery.is_empty() { None } else { Some(format!("hook-{delivery}")) })
                 .await
                 .map(|r| r.id),
-            Some(pb::hook::Target::Repo(repo)) => self.repo_push(repo, &parsed).await,
+            Some(pb::hook::Target::Repo(repo)) => match &pull_request {
+                Some(pr) => self.repo_pull_request(pr, &parsed).await,
+                None => self.repo_push(repo, &parsed).await,
+            },
             None => Err(Error::Invalid("hook has no target".into())),
         };
         match started {
@@ -215,6 +282,64 @@ impl Hooks {
         }
         if !failed.is_empty() {
             tracing::warn!("repo {repo}@{sha}: {}", failed.join("; "));
+        }
+        Ok(started.join(","))
+    }
+
+    /// A GitHub pull request for a repo hook: the pipelines in `.flow/` at the head commit whose `on.pull_request` asks
+    /// for the base branch run as untrusted pre-merge CI. The changed paths are only fetched when a pipeline filters
+    /// on them, and a failed or incomplete list means "run".
+    async fn repo_pull_request(&self, pr: &PullRequest, body: &serde_json::Value) -> Result<String, Error> {
+        let gh = self.github.as_ref().ok_or_else(|| Error::Unavailable("no GitHub token configured".into()))?;
+        let files = gh.flow_files(&pr.repo, &pr.head_sha).await?;
+        let filters = files.iter().any(|(_, y)| {
+            radiance_flow_pipelines::parse(y).ok().is_some_and(|d| {
+                d.on.matches_pull_request(&pr.base_branch) && d.on.pull_request.as_ref().is_some_and(|p| !p.paths.is_empty() || !p.paths_ignore.is_empty())
+            })
+        });
+        let changed = if filters {
+            match gh.pull_files(&pr.repo, pr.number).await {
+                Ok(list) => {
+                    if list.is_none() {
+                        tracing::warn!("repo {}#{}: too many changed files to list, running the pipelines", pr.repo, pr.number);
+                    }
+                    list
+                }
+                Err(e) => {
+                    tracing::warn!("repo {}#{}: changed files unavailable ({e}), running the pipelines", pr.repo, pr.number);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let results = self.engine.sync_pull_request(pr, files, changed, body.clone()).await?;
+        let mut started = Vec::new();
+        for (path, outcome) in results {
+            match outcome {
+                SyncOutcome::Started(id) => started.push(id),
+                SyncOutcome::Skipped(why) => tracing::info!("repo {}#{}: {path} {why}", pr.repo, pr.number),
+                SyncOutcome::NotTriggered => {}
+                SyncOutcome::Failed(e) => {
+                    tracing::warn!("repo {}#{}: {path}: {e}", pr.repo, pr.number);
+                    // the PR must not look green because its pipeline could not even start
+                    let stem = path.rsplit('/').next().unwrap_or(&path).trim_end_matches(".yml").trim_end_matches(".yaml").to_owned();
+                    let status = CommitStatus {
+                        repo: pr.repo.clone(),
+                        sha: pr.head_sha.clone(),
+                        state: StatusState::Error,
+                        context: format!("flow/{stem}"),
+                        description: format!("Not started: {e}").split_whitespace().collect::<Vec<_>>().join(" ").chars().take(140).collect(),
+                        target_url: String::new(),
+                    };
+                    let gh = gh.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = gh.post_status(&status).await {
+                            tracing::warn!("status for {}: {e}", status.context);
+                        }
+                    });
+                }
+            }
         }
         Ok(started.join(","))
     }

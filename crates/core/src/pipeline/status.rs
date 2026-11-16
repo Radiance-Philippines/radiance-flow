@@ -1,0 +1,245 @@
+//! Commit statuses for pre-merge CI. A pull request run reports `pending` when it starts and `success`, `failure` or
+//! `error` when it ends, on the PR's head commit with the context `flow/<pipeline>`.
+//!
+//! Why it survives a restart and a GitHub outage: the run row keeps `status_posted` (0 nothing, 1 pending, 2 final).
+//! Every report re-reads the run and posts only what is due, so it is safe to call from anywhere and twice; a
+//! failed post never touches the run (it only leaves `status_posted` behind). Reports go out from where the run starts
+//! and where `advance_run` finishes it, a failed one is tried again after 5 and 30 minutes, and `resume_runs` sweeps
+//! every recent PR run whose status is behind at startup. The poster (the server's GitHub client) retries with
+//! backoff on its own.
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use radiance_flow_proto::v1::RunState as PbRun;
+use rusqlite::{OptionalExtension, params};
+
+use super::PR_TRIGGER;
+use crate::engine::Engine;
+use crate::id::Id;
+use crate::jobs::id_col;
+
+const DEFAULT_URL: &str = "https://flow.radianceph.com";
+/// GitHub refuses a status description over 140 characters.
+const MAX_DESCRIPTION: usize = 140;
+/// Waits before the second and third round of a report that did not get through.
+const RETRY_ROUNDS_MS: [u64; 2] = [300_000, 1_800_000];
+/// A restart sweeps the PR runs created within this long.
+const SWEEP_WINDOW_MS: i64 = 7 * 24 * 3_600_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusState {
+    Pending,
+    Success,
+    Failure,
+    Error,
+}
+
+impl StatusState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Success => "success",
+            Self::Failure => "failure",
+            Self::Error => "error",
+        }
+    }
+}
+
+/// One commit status to post on `repo` at `sha`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitStatus {
+    pub repo: String,
+    pub sha: String,
+    pub state: StatusState,
+    pub context: String,
+    pub description: String,
+    pub target_url: String,
+}
+
+pub type PostFuture<'a> = Pin<Box<dyn Future<Output = std::result::Result<(), String>> + Send + 'a>>;
+
+/// Where statuses go (the server's GitHub client). It retries on its own; an `Err` means it gave up.
+pub trait StatusPoster: Send + Sync {
+    fn post<'a>(&'a self, status: &'a CommitStatus) -> PostFuture<'a>;
+}
+
+fn short(text: &str) -> String {
+    let one_line: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one_line.chars().count() <= MAX_DESCRIPTION {
+        return one_line;
+    }
+    let mut out: String = one_line.chars().take(MAX_DESCRIPTION - 3).collect();
+    out.push_str("...");
+    out
+}
+
+struct Row {
+    pipeline: String,
+    state: i32,
+    trigger: String,
+    sha: String,
+    repo: String,
+    posted: i64,
+    created: i64,
+    finished: i64,
+    failed_step: Option<(String, String)>,
+}
+
+impl Engine {
+    pub fn set_status_poster(&self, poster: Arc<dyn StatusPoster>) {
+        *self.status_poster.lock() = Some(poster);
+    }
+
+    /// Reports the run's status in the background: now, and again after 5 and 30 minutes while it does not get through.
+    pub(crate) fn spawn_status(self: &Arc<Self>, run: Id) {
+        if self.status_poster.lock().is_none() {
+            return;
+        }
+        let me = Arc::clone(self);
+        tokio::spawn(async move {
+            if me.report_status(run).await {
+                return;
+            }
+            for wait in RETRY_ROUNDS_MS {
+                tokio::time::sleep(Duration::from_millis(wait)).await;
+                if me.is_stopping() || me.report_status(run).await {
+                    return;
+                }
+            }
+        });
+    }
+
+    /// Posts what is due for a pull request run: `pending` if nothing went out yet and the run is still going, the
+    /// final status once it has ended. Returns false if a post did not get through (the run is untouched).
+    pub async fn report_status(self: &Arc<Self>, run: Id) -> bool {
+        let Some(poster) = self.status_poster.lock().clone() else { return true };
+        // one report at a time, so the pending one can never land after the final one
+        let _gate = self.status_gate.lock().await;
+        let row = self
+            .store
+            .read(move |c| {
+                let r = c
+                    .query_row(
+                        "SELECT pipeline, state, trigger, sha, src_repo, status_posted, created_at, finished_at
+                         FROM pipeline_runs WHERE id = ?1",
+                        [run.to_bytes()],
+                        |r| {
+                            Ok(Row {
+                                pipeline: r.get(0)?,
+                                state: r.get(1)?,
+                                trigger: r.get(2)?,
+                                sha: r.get(3)?,
+                                repo: r.get(4)?,
+                                posted: r.get(5)?,
+                                created: r.get(6)?,
+                                finished: r.get(7)?,
+                                failed_step: None,
+                            })
+                        },
+                    )
+                    .optional()?;
+                let Some(mut r) = r else { return Ok(None) };
+                r.failed_step = c
+                    .query_row(
+                        "SELECT key, error FROM pipeline_steps WHERE run_id = ?1 AND state = 5 ORDER BY ord, key LIMIT 1",
+                        [run.to_bytes()],
+                        |x| Ok((x.get::<_, String>(0)?, x.get::<_, String>(1)?)),
+                    )
+                    .optional()?;
+                Ok(Some(r))
+            })
+            .await;
+        let row = match row {
+            Ok(Some(r)) => r,
+            Ok(None) => return true,
+            Err(e) => {
+                tracing::warn!("status of run {run}: {e}");
+                return false;
+            }
+        };
+        if row.trigger != PR_TRIGGER || row.posted >= 2 || row.repo.is_empty() || row.sha.len() != 40 {
+            return true;
+        }
+        let (state, description, level) = match PbRun::try_from(row.state) {
+            Ok(PbRun::Succeeded) => {
+                let secs = ((row.finished - row.created).max(0) + 500) / 1000;
+                (StatusState::Success, format!("Passed in {secs} s"), 2)
+            }
+            Ok(PbRun::Failed) => {
+                let why = row.failed_step.as_ref().map_or_else(
+                    || "Failed".to_owned(),
+                    |(k, e)| if e.is_empty() { format!("Failed at step {k}") } else { format!("Failed at step {k}: {e}") },
+                );
+                (StatusState::Failure, short(&why), 2)
+            }
+            Ok(PbRun::Cancelled) => (StatusState::Error, "The run was cancelled".to_owned(), 2),
+            _ if row.posted == 0 => (StatusState::Pending, "Flow is running the pipeline".to_owned(), 1),
+            _ => return true,
+        };
+        let base = if self.cfg.public_url.is_empty() { DEFAULT_URL } else { self.cfg.public_url.trim_end_matches('/') };
+        let status = CommitStatus {
+            repo: row.repo,
+            sha: row.sha,
+            state,
+            context: format!("flow/{}", row.pipeline),
+            description,
+            target_url: format!("{base}/runs/{run}"),
+        };
+        if let Err(e) = poster.post(&status).await {
+            tracing::warn!("status {} of run {run} not posted: {e}", state.as_str());
+            return false;
+        }
+        let done = self
+            .store
+            .write(move |c| {
+                c.execute("UPDATE pipeline_runs SET status_posted = ?2 WHERE id = ?1 AND status_posted < ?2", params![run.to_bytes(), level]).map(|_| ())
+            })
+            .await;
+        if let Err(e) = done {
+            tracing::warn!("status of run {run}: {e}");
+            return false;
+        }
+        true
+    }
+
+    /// Posts every status that is behind, for the pull request runs of the last week: after a restart, or by hand.
+    pub async fn sweep_statuses(self: &Arc<Self>) {
+        if self.status_poster.lock().is_none() {
+            return;
+        }
+        let since = self.now() - SWEEP_WINDOW_MS;
+        let runs = self
+            .store
+            .read(move |c| {
+                let mut s = c.prepare(
+                    "SELECT id FROM pipeline_runs
+                     WHERE trigger = 'pull_request' AND created_at > ?1
+                       AND (status_posted = 0 OR (status_posted = 1 AND state IN (4, 5, 6)))
+                     ORDER BY id",
+                )?;
+                s.query_map([since], |r| id_col(r, 0))?.collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .await
+            .unwrap_or_default();
+        for r in runs {
+            self.report_status(r).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::short;
+
+    #[test]
+    fn a_description_is_one_line_of_at_most_140_characters() {
+        assert_eq!(short("a\nb   c"), "a b c");
+        let long = "x".repeat(300);
+        let s = short(&long);
+        assert_eq!(s.chars().count(), 140);
+        assert!(s.ends_with("..."));
+        assert_eq!(short(&"é".repeat(140)).chars().count(), 140);
+    }
+}

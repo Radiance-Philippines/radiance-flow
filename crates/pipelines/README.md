@@ -23,6 +23,8 @@ on:                               # optional; default: manual only
     branches: [main]
     paths: ["app/**", "*.toml"]   # optional: run only if a changed file matches (or paths_ignore, never both)
     # paths_ignore: ["docs/**"]   # optional: skip if every changed file matches
+  pull_request:                   # pre-merge CI (docs/STEPS.md section 5): a PR into these BASE branches runs it
+    branches: [main]              # same shape and validation as push, incl. paths / paths_ignore
   manual: true                    # default true
 params:                           # ordered
   day:     { type: string, default: "", pattern: '^(\d{4}-\d{2}-\d{2})?$', description: "..." }
@@ -83,6 +85,9 @@ Notes on reading the YAML:
   runs. Core builds `changed` from the push body: the union of `commits[].added/modified/removed`. It is untrusted (so
   the pipeline runs) when there is no `commits` array, it is empty, it has more than 20 commits or `size > 20` (GitHub
   caps the list), the push is `forced`, or the branch was `created`. With no path filters nothing changes.
+- `on.pull_request` has the same shape and validation as `on.push`; `branches` are the PR's base branches.
+  `OnDef::matches_pull_request(base)` and `OnDef::pull_request_path_verdict(changed)` decide. Core builds `changed`
+  from the pulls files API and passes `None` (run) when the list failed or is not complete.
 - A pipeline skipped by a path filter is reported by `sync_repo` as `SyncOutcome::Skipped("skipped: ...")`, not a failure.
 - `job`, `queue` and `runs_on` are literal: no templates.
 
@@ -98,7 +103,7 @@ Notes on reading the YAML:
 | `matrix.<key>` | this child's matrix value |
 | `trigger.<dotted.path>` | looked up in the trigger JSON (`trigger.body.ref`, `trigger.kind`, `trigger.sha`; numeric segments index arrays). Objects and arrays render as compact JSON. A path that is not there renders as an empty string |
 | `run.id`, `run.number`, `pipeline.name` | |
-| `source.repo`, `source.ref`, `source.sha` | the repo, ref and commit the pipeline DEFINITION was loaded from (`RunState.source`). Flow fetched the YAML from GitHub itself, so these are trusted: allowed on machines, never taint. A push run: the pushed commit. A manual or API run: the stored definition's last synced commit. A pipeline not from a repo: empty strings. Only these three keys exist. The engine drops (renders as empty, and logs) a `sha` that is not 40 lowercase hex digits, a `ref` that is not `refs/heads/<name>` (`name` 1-200 of `A-Za-z0-9._/-`) and a `repo` that is not `owner/name` (`A-Za-z0-9._-`); `Source::checked` does it |
+| `source.repo`, `source.ref`, `source.sha` | the repo, ref and commit the pipeline DEFINITION was loaded from (`RunState.source`). Flow fetched the YAML from GitHub itself, so these are trusted: allowed on machines, never taint. A push run: the pushed commit. A manual or API run: the stored definition's last synced commit. A pipeline not from a repo: empty strings. Only these three keys exist. A pull request run: `repo` is the base repo, `sha` the head commit, `ref` `refs/pull/<n>/head`. The engine drops (renders as empty, and logs) a `sha` that is not 40 lowercase hex digits, a `ref` that is neither `refs/heads/<name>` (`name` 1-200 of `A-Za-z0-9._/-`) nor `refs/pull/<n>/head` (`n` 1-9 digits) and a `repo` that is not `owner/name` (`A-Za-z0-9._-`); `Source::checked` does it |
 | `secrets.<name>` | from the caller's `secrets` map; unknown name is a render error |
 
 Rendering never panics; a bad expression is an error. In `plan`, a render error becomes `FailStep`.
@@ -117,6 +122,13 @@ Static checks (`validate`):
 
 Missing step outputs: if the step Succeeded but lacks the key, it is a render error. If the step did not succeed
 (failed, skipped, cancelled) the value is an empty string, so a `when: always` cleanup step can still render.
+
+### Untrusted runs (pull requests)
+
+`RunState.untrusted_source` marks a run whose YAML is not merged yet (the engine sets it for the trigger
+`pull_request`). `plan` then: fails a `job:` step ("job steps don't run on pull requests"), fails an `approval: true`
+step ("approvals don't run on pull requests"), and makes `secrets.*` a render error everywhere except the `env` of a
+`uses` step. `trigger.*` stays forbidden on machine steps as always.
 
 ### Taint and secrets
 

@@ -14,6 +14,9 @@ use crate::error::{Error, Result};
 use crate::id::Id;
 use crate::jobs::{NewJob, id_col, page_size};
 
+mod status;
+pub use status::{CommitStatus, PostFuture, StatusPoster, StatusState};
+
 fn step_to_pb(s: StepState) -> i32 {
     (match s {
         StepState::Waiting => pb::StepState::Waiting,
@@ -135,6 +138,30 @@ fn load_run(c: &rusqlite::Connection, id: Id) -> rusqlite::Result<Option<(RunRow
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(Some((run, steps)))
+}
+
+/// The trigger kind of a pre-merge CI run: its YAML is a pull request's, not yet merged, so it is untrusted.
+pub(crate) const PR_TRIGGER: &str = "pull_request";
+
+/// What a new run is made from: the pipeline's YAML and where that YAML was loaded from.
+struct RunSeed {
+    name: String,
+    yaml: String,
+    sha: String,
+    src_repo: String,
+    src_ref: String,
+}
+
+/// A pull request event, as `sync_pull_request` needs it.
+#[derive(Debug, Clone)]
+pub struct PullRequest {
+    /// The BASE repo, `owner/name`.
+    pub repo: String,
+    pub number: u64,
+    /// The pull request's base branch (`main`).
+    pub base_branch: String,
+    /// The head commit (40 hex): its `.flow/*.yml` is what runs.
+    pub head_sha: String,
 }
 
 /// What `sync_repo` did with one `.flow/*.yml` file.
@@ -358,6 +385,65 @@ impl Engine {
         Ok(out)
     }
 
+    /// Pre-merge CI: runs the pipelines of a pull request's head commit whose `on.pull_request` asks for its base
+    /// branch. `files` are the `.flow/*.yml` read at the head sha, `changed` the PR's changed paths (`None` when the
+    /// list is not complete: the path filters then let it run). The saved pipeline definitions are never touched: each
+    /// run carries its own YAML snapshot and is marked untrusted (see docs/STEPS.md section 5).
+    pub async fn sync_pull_request(
+        self: &Arc<Self>,
+        pr: &PullRequest,
+        files: Vec<(String, String)>,
+        changed: Option<Vec<String>>,
+        body: serde_json::Value,
+    ) -> Result<Vec<(String, SyncOutcome)>> {
+        let sha_ok = pr.head_sha.len() == 40 && pr.head_sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        if !sha_ok || pr.number == 0 || pr.number > 999_999_999 || pr.base_branch.is_empty() {
+            return Err(Error::Invalid("pull request: number, base branch or head sha".into()));
+        }
+        let src_ref = format!("refs/pull/{}/head", pr.number);
+        let mut out = Vec::new();
+        for (path, yaml) in files {
+            let def = match self.validate_yaml(&yaml) {
+                Ok(d) => d,
+                Err(e) => {
+                    out.push((path, SyncOutcome::Failed(e.join("; "))));
+                    continue;
+                }
+            };
+            if !def.on.matches_pull_request(&pr.base_branch) {
+                out.push((path, SyncOutcome::NotTriggered));
+                continue;
+            }
+            let verdict = def.on.pull_request_path_verdict(changed.as_deref());
+            if let Some(why) = verdict.skip_reason() {
+                out.push((path, SyncOutcome::Skipped(why.to_owned())));
+                continue;
+            }
+            match self.start_pr_run(pr, &src_ref, &def.name, yaml, body.clone()).await {
+                Ok(run) => out.push((path, SyncOutcome::Started(run.id))),
+                Err(e) => out.push((path, SyncOutcome::Failed(e.to_string()))),
+            }
+        }
+        Ok(out)
+    }
+
+    async fn start_pr_run(self: &Arc<Self>, pr: &PullRequest, src_ref: &str, name: &str, yaml: String, body: serde_json::Value) -> Result<pb::PipelineRun> {
+        // a saved pipeline of that name must be this repo's own: a pull request never shows up under another's name
+        let n = name.to_string();
+        let saved = self
+            .store
+            .read(move |c| c.query_row("SELECT source, repo FROM pipelines WHERE name = ?1", [n], |r| Ok((r.get::<_, i32>(0)?, r.get::<_, String>(1)?))).optional())
+            .await?;
+        if let Some((src, repo)) = saved
+            && (src != PipelineSource::Repo as i32 || !repo.eq_ignore_ascii_case(&pr.repo))
+        {
+            return Err(Error::Invalid(format!("pipeline {name} is not a pipeline of {}", pr.repo)));
+        }
+        let seed = RunSeed { name: name.to_string(), yaml, sha: pr.head_sha.clone(), src_repo: pr.repo.clone(), src_ref: src_ref.to_string() };
+        let request_id = Some(format!("pr-{}-{}-{name}", pr.number, pr.head_sha));
+        self.create_run(seed, BTreeMap::new(), PR_TRIGGER, body, "github", request_id).await
+    }
+
     pub async fn run_pipeline(self: &Arc<Self>, req: pb::RunPipelineRequest, actor: &str, trigger: &str) -> Result<pb::PipelineRun> {
         let params = req.params.into_iter().collect();
         let rid = if req.request_id.is_empty() { None } else { Some(req.request_id) };
@@ -390,6 +476,23 @@ impl Engine {
             })
             .await?
             .ok_or_else(|| Error::NotFound(format!("pipeline {name}")))?;
+        let seed = RunSeed { name: name.to_string(), yaml, sha, src_repo, src_ref };
+        self.create_run(seed, given, trigger, body, started_by, request_id).await
+    }
+
+    /// Creates the run row for `seed` (its YAML is validated first), then advances it.
+    async fn create_run(
+        self: &Arc<Self>,
+        seed: RunSeed,
+        given: BTreeMap<String, String>,
+        trigger: &str,
+        body: serde_json::Value,
+        started_by: &str,
+        request_id: Option<String>,
+    ) -> Result<pb::PipelineRun> {
+        let RunSeed { name, yaml, sha, src_repo, src_ref } = seed;
+        let name = name.as_str();
+        let pull_request = trigger == PR_TRIGGER;
         let def = self.validate_yaml(&yaml).map_err(|e| Error::Invalid(e.join("; ")))?;
         let params = pl::resolve_params(&def, &given).map_err(|e| Error::Invalid(errors_text(&e).join("; ")))?;
         let hash = pl::params_hash(&params);
@@ -411,11 +514,22 @@ impl Engine {
                 {
                     return Ok(Id::from_bytes(&b).map(|i| (i, false)));
                 }
-                let number: i64 = c.query_row(
-                    "UPDATE pipelines SET next_number = next_number + 1 WHERE name = ?1 RETURNING next_number - 1",
-                    [&n],
-                    |r| r.get(0),
-                )?;
+                let counter = |c: &rusqlite::Connection| {
+                    c.query_row(
+                        "UPDATE pipelines SET next_number = next_number + 1 WHERE name = ?1 RETURNING next_number - 1",
+                        [&n],
+                        |r| r.get::<_, i64>(0),
+                    )
+                };
+                let number: i64 = if pull_request {
+                    // a pull request may run a pipeline that is not saved (and is never saved for it): count from its runs
+                    match counter(c).optional()? {
+                        Some(x) => x,
+                        None => c.query_row("SELECT COALESCE(MAX(number), 0) + 1 FROM pipeline_runs WHERE pipeline = ?1", [&n], |r| r.get(0))?,
+                    }
+                } else {
+                    counter(c)?
+                };
                 c.execute(
                     "INSERT INTO pipeline_runs(id, pipeline, number, state, params, params_hash, trigger, trigger_body, created_at,
                        started_by, sha, yaml, request_id, src_repo, src_ref)
@@ -429,6 +543,9 @@ impl Engine {
         if fresh {
             self.emit("flow.runs", "started", serde_json::json!({"id": rid.to_string(), "pipeline": name}));
             self.advance_run(rid).await?;
+            if pull_request {
+                self.spawn_status(rid);
+            }
         }
         self.get_run(&rid.to_string()).await
     }
@@ -452,6 +569,7 @@ impl Engine {
         for r in runs {
             self.advance_run_logged(r).await;
         }
+        self.sweep_statuses().await;
     }
 
     pub(crate) async fn run_is_active(self: &Arc<Self>, run: Id) -> bool {
@@ -553,6 +671,7 @@ impl Engine {
             source,
             steps: steps.iter().map(|s| s.run.clone()).collect(),
             cancelled: row.cancelled,
+            untrusted_source: row.trigger == PR_TRIGGER,
         };
         let actions = pl::plan(&def, &state, &self.cfg.secrets);
         let step_index: HashMap<&str, usize> = def.steps.keys().enumerate().map(|(i, k)| (k.as_str(), i)).collect();
@@ -731,6 +850,9 @@ impl Engine {
             self.outbound_event(kind, serde_json::json!({"id": run.to_string(), "pipeline": row.pipeline, "number": row.number, "outputs": outputs}));
             let _ = self.notices.send(crate::engine::Notice::ScheduleDone(run));
             self.run_locks.lock().remove(&run);
+            if row.trigger == PR_TRIGGER {
+                self.spawn_status(run);
+            }
         } else {
             self.emit("flow.runs", "changed", serde_json::json!({"id": run.to_string(), "pipeline": row.pipeline}));
         }
@@ -819,6 +941,7 @@ impl Engine {
             source: pl::Source::default(),
             steps: steps.iter().map(|s| s.run.clone()).collect(),
             cancelled: row.cancelled,
+            untrusted_source: row.trigger == PR_TRIGGER,
         };
         let next = pl::rerun_failed(&state);
         let resets: Vec<(String, i64)> = next

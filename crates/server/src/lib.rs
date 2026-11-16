@@ -52,6 +52,10 @@ pub async fn build(flow: FlowToml, apps: &AppsToml, engine: Arc<Engine>) -> Resu
         Some(p) => Some(github::GitHub::new(read_secret(p).map_err(|e| format!("{}: {e}", p.display()))?).map_err(|e| e.to_string())?),
         None => None,
     };
+    if let Some(g) = &github {
+        // pre-merge CI: the commit statuses of pull request runs go out through the same token
+        engine.set_status_poster(Arc::new(g.clone()));
+    }
     let api = Arc::new(api::Api {
         engine: Arc::clone(&engine),
         hub: Arc::clone(&hub),

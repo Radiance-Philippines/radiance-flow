@@ -65,30 +65,10 @@ pub fn validate(def: &PipelineDef, opts: &ValidateOptions) -> Vec<Error> {
         v.err(top("name"), format!("pipeline name `{}` must match ^[a-z0-9][a-z0-9._-]{{0,63}}$", def.name));
     }
     if let Some(push) = &def.on.push {
-        if push.branches.is_empty() {
-            v.err(def.lines.child("on", "push"), "on.push.branches must list at least one branch");
-        }
-        for b in &push.branches {
-            if b.is_empty() || b.chars().any(char::is_whitespace) {
-                v.err(def.lines.child("on", "push"), format!("bad branch pattern `{b}`"));
-            }
-        }
-        let line = def.lines.child("on", "push");
-        if !push.paths.is_empty() && !push.paths_ignore.is_empty() {
-            v.err(line, "on.push.paths and on.push.paths_ignore cannot be used together");
-        }
-        for (key, list) in [("paths", &push.paths), ("paths_ignore", &push.paths_ignore)] {
-            if list.len() > MAX_PATH_GLOBS {
-                v.err(line, format!("on.push.{key} lists {} globs, at most {MAX_PATH_GLOBS}", list.len()));
-            }
-            for g in list {
-                if g.is_empty() {
-                    v.err(line, format!("on.push.{key} has an empty glob"));
-                } else if g.chars().count() > MAX_PATH_GLOB_LEN {
-                    v.err(line, format!("on.push.{key} glob is longer than {MAX_PATH_GLOB_LEN} characters"));
-                }
-            }
-        }
+        validate_trigger(&mut v, "push", &push.branches, &push.paths, &push.paths_ignore);
+    }
+    if let Some(pr) = &def.on.pull_request {
+        validate_trigger(&mut v, "pull_request", &pr.branches, &pr.paths, &pr.paths_ignore);
     }
     if def.steps.is_empty() {
         v.err(top("steps"), "a pipeline needs at least one step");
@@ -126,6 +106,34 @@ pub fn validate(def: &PipelineDef, opts: &ValidateOptions) -> Vec<Error> {
     }
     validate_outputs(&mut v);
     v.errors
+}
+
+/// `on.push` and `on.pull_request` share their branch and path-filter rules.
+fn validate_trigger(v: &mut V<'_>, kind: &str, branches: &[String], paths: &[String], paths_ignore: &[String]) {
+    let line = v.def.lines.child("on", kind);
+    if branches.is_empty() {
+        v.err(line, format!("on.{kind}.branches must list at least one branch"));
+    }
+    for b in branches {
+        if b.is_empty() || b.chars().any(char::is_whitespace) {
+            v.err(line, format!("bad branch pattern `{b}`"));
+        }
+    }
+    if !paths.is_empty() && !paths_ignore.is_empty() {
+        v.err(line, format!("on.{kind}.paths and on.{kind}.paths_ignore cannot be used together"));
+    }
+    for (key, list) in [("paths", paths), ("paths_ignore", paths_ignore)] {
+        if list.len() > MAX_PATH_GLOBS {
+            v.err(line, format!("on.{kind}.{key} lists {} globs, at most {MAX_PATH_GLOBS}", list.len()));
+        }
+        for g in list {
+            if g.is_empty() {
+                v.err(line, format!("on.{kind}.{key} has an empty glob"));
+            } else if g.chars().count() > MAX_PATH_GLOB_LEN {
+                v.err(line, format!("on.{kind}.{key} glob is longer than {MAX_PATH_GLOB_LEN} characters"));
+            }
+        }
+    }
 }
 
 fn validate_param(v: &mut V<'_>, name: &str, p: &ParamDef) {
@@ -604,6 +612,19 @@ mod tests {
         assert!(has(&errs("name: ok\non:\n  push: {}\nsteps:\n  a: { job: j }\n"), "at least one branch"));
         assert!(has(&errs("name: ok\non:\n  push: { branches: [] }\nsteps:\n  a: { job: j }\n"), "at least one branch"));
         assert!(errs("name: ok\non:\n  push: { branches: [main, \"rel/*\"] }\nsteps:\n  a: { job: j }\n").is_empty());
+    }
+
+    #[test]
+    fn pull_request_rules_match_push() {
+        let y = |p: &str| format!("name: ok\non:\n  pull_request: {p}\nsteps:\n  a: {{ job: j }}\n");
+        assert!(errs(&y("{ branches: [main], paths: [\"app/**\"] }")).is_empty());
+        assert!(errs(&y("{ branches: [main], paths_ignore: [\"docs/**\"] }")).is_empty());
+        assert!(has(&errs(&y("{}")), "on.pull_request.branches must list at least one branch"));
+        assert!(has(&errs(&y("{ branches: [main], paths: [a], paths_ignore: [b] }")), "cannot be used together"));
+        assert!(has(&errs(&y("{ branches: [main], paths: [\"\"] }")), "empty glob"));
+        assert!(has(&errs(&y("{ branches: [\"a b\"] }")), "bad branch pattern"));
+        let both = "name: ok\non:\n  push: { branches: [main] }\n  pull_request: { branches: [main] }\nsteps:\n  a: { job: j }\n";
+        assert!(errs(both).is_empty());
     }
 
     #[test]

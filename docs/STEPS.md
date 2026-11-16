@@ -87,3 +87,55 @@ GitHub base URL from `FLOW_GITHUB_API` (default https://api.github.com) so tests
 - **Run view:** the same graph, read-only, with live status per step (useFlowLive) and the log/outputs panel on click.
 - Phone: the canvas pans and zooms, and a step list below it is the fallback. Screenshots at laptop, tablet and phone,
   then owner-ui-gate.
+
+## 5. Pre-merge CI: pipelines on pull requests (radiance-flow#12)
+Owner, 2026-11-17: "asan na ang premerge sa CI?", with Flow ruled the official CI/CD for everything. A pull request
+runs the repo's pipelines and Flow reports pass/fail on the PR as a commit status, like a GitHub Actions PR gate.
+
+```yaml
+on:
+  pull_request:
+    branches: [main]            # the PR's BASE branch (glob * allowed)
+    paths: ["app/**"]           # or paths_ignore: [...], never both; same rules as on.push
+```
+- **Hook:** a repo hook (target `Acme/app`) also takes the GitHub `pull_request` event. Subscribe the webhook to
+  *Pull requests* as well as *Pushes*. Actions that run: `opened`, `synchronize`, `reopened`, `ready_for_review`;
+  every other action answers 200 and is ignored. A draft PR is skipped until `ready_for_review`. A **fork** PR
+  (`head.repo.full_name` is not `base.repo.full_name`, or the head repo is gone) is refused: 200 and a log line,
+  because its code is not ours. Any other event type (not `push`, `pull_request` or `ping`) on a repo hook is also
+  answered 200 and ignored.
+- **Hook filters:** a repo hook's filters apply to **push** events only. The existing filter
+  `ref equals refs/heads/main` on the store-vps hook can stay: it still guards pushes, and PR payloads (which have no
+  top-level `ref`) skip it. Nothing has to be removed.
+- **YAML:** `.flow/*.yml` is read at the PR **head sha**. The saved pipeline definitions are never stored or
+  overwritten for a PR (a PR to a pipeline that is not saved yet runs fine and saves nothing). The run keeps its own
+  YAML snapshot in `pipeline_runs.yaml` (the column every run has had since schema v1: a run never reads the saved
+  definition after it starts), which is what `advance_run` plans from. If a pipeline of that name is saved, it must be
+  this repo's own, else the file fails ("not a pipeline of Acme/app"). Run numbers come from the saved pipeline's counter,
+  or from its earlier runs when it is not saved. One run per `(PR number, head sha, pipeline)`: a redelivery is the same run.
+- **Source:** trigger kind `pull_request`; `source.repo` = the base repo, `source.sha` = the head sha,
+  `source.ref` = `refs/pull/<n>/head` (accepted by the `source.*` check: `^refs/pull/[0-9]{1,9}/head$`).
+- **Changed paths:** only fetched when a matching pipeline has `paths` / `paths_ignore`:
+  `GET /repos/{repo}/pulls/{n}/files?per_page=100`, up to 30 pages (a renamed file counts under both names). If the
+  API fails or the 30 pages are all full, the list is "not complete" and the pipeline **runs**.
+- **Untrusted (`RunState.untrusted_source`)**, because the code is not merged:
+  - only `run` and `uses` steps dispatch; a `job:` step fails with "job steps don't run on pull requests", so
+    allow-listed machine jobs (site.deploy and the like) never run PR code;
+  - `approval: true` fails with "approvals don't run on pull requests" (nobody can approve code into a deploy from a PR);
+  - `secrets.*` renders only in the `env` of a `uses` step (our compiled steps, e.g. `checkout` with `GITHUB_TOKEN`);
+    in a `run` step, in `with`, in a matrix, anywhere else it is a render error;
+  - `trigger.*` stays forbidden on machine steps (the machine rule).
+  A `run` step is still a script on ribs02 in the `[scripts]` sandbox (no network unless `network: true`), so keep
+  PR pipelines to builds and tests, and only people who can push a branch of the repo can start one.
+- **Commit statuses:** `POST /repos/{repo}/statuses/{head_sha}`, context `flow/<pipeline name>`, target
+  `<public_url or https://flow.radianceph.com>/runs/<run id>`, description at most 140 characters. `pending` when the
+  run starts; `success`, `failure` (names the failed step and its error) or `error` (cancelled) when it ends. A
+  pipeline file that cannot start (bad YAML, name taken) posts `error` with context `flow/<file name>` so the PR is
+  never green by silence. The token needs *Commit statuses: write* and *Pull requests: read* (for the files list) as
+  well as *Contents: read*.
+  - **Reliability:** `pipeline_runs.status_posted` (schema v4: 0 nothing, 1 pending, 2 final). A report re-reads the
+    run and posts only what is due, one at a time, so it is safe to repeat and the pending status cannot land after the
+    final one. It goes out where the run starts and where `advance_run` finishes it; the GitHub client retries 5xx, 429
+    and network errors after 1, 4 and 16 s; a report that still fails is tried again after 5 and 30 minutes, and
+    `resume_runs` sweeps every PR run of the last 7 days whose status is behind at startup. A failed post never
+    fails or delays the run.

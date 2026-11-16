@@ -59,7 +59,8 @@ fn is_name(s: &str, extra: &[char]) -> bool {
 
 impl Source {
     /// The same source with every malformed part replaced by an empty string, and a note for each part dropped.
-    /// A `sha` must be 40 lowercase hex digits, a `ref` `refs/heads/<name>` (`name` is 1-200 of `A-Za-z0-9._/-`),
+    /// A `sha` must be 40 lowercase hex digits, a `ref` `refs/heads/<name>` (`name` is 1-200 of `A-Za-z0-9._/-`) or
+    /// `refs/pull/<n>/head` (`n` is 1-9 digits),
     /// a `repo` `owner/name` (`A-Za-z0-9._-`).
     #[must_use]
     pub fn checked(&self) -> (Source, Vec<String>) {
@@ -75,10 +76,16 @@ impl Source {
         };
         let sha_ok = self.sha.len() == 40 && self.sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
         keep("sha", &self.sha, sha_ok, &mut out.sha);
-        let ref_ok = self
+        let branch_ok = self
             .git_ref
             .strip_prefix("refs/heads/")
             .is_some_and(|n| (1..=200).contains(&n.len()) && is_name(n, &['.', '_', '/', '-']));
+        let pull_ok = self
+            .git_ref
+            .strip_prefix("refs/pull/")
+            .and_then(|r| r.strip_suffix("/head"))
+            .is_some_and(|n| (1..=9).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit()));
+        let ref_ok = branch_ok || pull_ok;
         keep("ref", &self.git_ref, ref_ok, &mut out.git_ref);
         let repo_ok = self.repo.split_once('/').is_some_and(|(o, n)| {
             !o.is_empty() && !n.is_empty() && self.repo.len() <= 200 && is_name(o, &['.', '_', '-']) && is_name(n, &['.', '_', '-'])
@@ -99,6 +106,10 @@ pub struct RunState {
     /// In creation order. A matrix step's children appear in matrix order; `steps.X.outputs.k` follows that order.
     pub steps: Vec<StepRun>,
     pub cancelled: bool,
+    /// The run executes code that is not merged yet (a pull request's `.flow/*.yml`). The planner then dispatches only
+    /// `run` / `uses` steps, never an approval, and renders `secrets.*` only into the `env` of a `uses` step.
+    #[serde(default)]
+    pub untrusted_source: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -305,6 +316,9 @@ fn decide(
             if !runs_when(sd.when, uf) {
                 return Some(Action::Skip { key: r.key.clone(), upstream_failed: uf, reason: skip_reason(sd.when, uf) });
             }
+            if sd.approval && st.untrusted_source {
+                return Some(Action::FailStep { key: r.key.clone(), error: "approvals don't run on pull requests".to_owned() });
+            }
             if sd.approval && !r.approved {
                 return Some(Action::AwaitApproval { key: r.key.clone() });
             }
@@ -329,9 +343,12 @@ fn build_job(
     sd: &StepDef,
     r: &StepRun,
 ) -> Result<RenderedJob, String> {
+    if st.untrusted_source && sd.run.is_none() && sd.uses.is_none() {
+        return Err("job steps don't run on pull requests".to_owned());
+    }
     let mt = matrix_tainted(def, st, secrets, sd);
     let ctx = Ctx { def, state: st, secrets, matrix: &r.matrix, matrix_tainted: &mt };
-    let mut acc = Acc::default();
+    let mut acc = Acc::new(st);
     let mut params = BTreeMap::new();
     let mut name = sd.job.clone();
     let payload = if let Some(script) = &sd.run {
@@ -348,7 +365,10 @@ fn build_job(
     } else if let Some(step) = &sd.uses {
         name = "flow.uses".to_owned();
         let with = render_map(&ctx, &mut acc, "with", &sd.with)?;
+        // the one place a pull request's run may read a secret: the env of one of our compiled steps
+        acc.deny_secrets = false;
         let env = render_map(&ctx, &mut acc, "env", &sd.env)?;
+        acc.deny_secrets = st.untrusted_source;
         Some(json!({
             "kind": "uses",
             "step": step,
@@ -411,7 +431,7 @@ fn matrix_tainted(
     let mut out = BTreeSet::new();
     for (k, src) in &sd.matrix {
         if let MatrixSource::Template(t) = src {
-            let mut acc = Acc::default();
+            let mut acc = Acc::new(st);
             let _ = ctx.render(t.trim(), &mut acc);
             if acc.tainted {
                 out.insert(k.clone());
@@ -481,7 +501,7 @@ fn expand_matrix(
         let raw = match src {
             MatrixSource::Literal(l) => l.clone(),
             MatrixSource::Template(t) => {
-                let text = ctx.render(t.trim(), &mut Acc::default()).map_err(|e| format!("matrix `{k}`: {e}"))?;
+                let text = ctx.render(t.trim(), &mut Acc::new(st)).map_err(|e| format!("matrix `{k}`: {e}"))?;
                 json_array(&text).map_err(|e| format!("matrix `{k}`: {e}"))?
             }
         };
@@ -1095,5 +1115,73 @@ mod tests {
             }))
         );
         assert_eq!(job.secrets_used, ["ghp_x"]);
+    }
+
+    // ---- pull request runs: unmerged code is untrusted ----
+
+    fn pr_state() -> RunState {
+        let mut s = st(vec![]);
+        s.run_id = "01RUN".into();
+        s.untrusted_source = true;
+        s.source = Source { repo: "o/r".into(), git_ref: "refs/pull/7/head".into(), sha: "b".repeat(40) };
+        s
+    }
+
+    fn failed_with(acts: &[Action]) -> String {
+        acts.iter()
+            .find_map(|a| if let Action::FailStep { error, .. } = a { Some(error.clone()) } else { None })
+            .unwrap_or_else(|| panic!("no FailStep in {acts:?}"))
+    }
+
+    #[test]
+    fn pull_request_source_ref_is_accepted() {
+        let ok = Source { repo: "o/r".into(), git_ref: "refs/pull/123456789/head".into(), sha: "a".repeat(40) };
+        let (c, bad) = ok.checked();
+        assert!(bad.is_empty(), "{bad:?}");
+        assert_eq!(c.git_ref, "refs/pull/123456789/head");
+        for r in ["refs/pull/1234567890/head", "refs/pull//head", "refs/pull/1/merge", "refs/pull/x1/head", "refs/pull/1/head/x"] {
+            let (c, bad) = Source { git_ref: r.into(), ..Source::default() }.checked();
+            assert!(c.git_ref.is_empty() && bad.len() == 1, "{r}");
+        }
+    }
+
+    #[test]
+    fn a_job_step_does_not_run_on_a_pull_request() {
+        let d = def_of("name: p\nsteps:\n  d: { job: site.deploy, runs_on: [store-vps] }\n");
+        assert_eq!(failed_with(&plan(&d, &pr_state(), &no_secrets())), "job steps don't run on pull requests");
+        // the same pipeline on a trusted run dispatches
+        assert!(plan(&d, &st(vec![]), &no_secrets()).iter().any(|a| matches!(a, Action::Dispatch { .. })));
+    }
+
+    #[test]
+    fn an_approval_does_not_run_on_a_pull_request() {
+        let d = def_of("name: p\nsteps:\n  d: { run: echo hi, approval: true }\n");
+        let acts = plan(&d, &pr_state(), &no_secrets());
+        assert_eq!(failed_with(&acts), "approvals don't run on pull requests");
+        assert!(!acts.iter().any(|a| matches!(a, Action::AwaitApproval { .. } | Action::Dispatch { .. })));
+        let acts = plan(&d, &st(vec![]), &no_secrets());
+        assert!(acts.iter().any(|a| matches!(a, Action::AwaitApproval { .. })));
+    }
+
+    #[test]
+    fn a_secret_renders_only_in_the_env_of_a_uses_step_on_a_pull_request() {
+        let secrets: BTreeMap<String, String> = [("github".to_owned(), "ghp_x".to_owned())].into();
+        // uses env: allowed
+        let d = def_of("name: p\nsteps:\n  c:\n    uses: checkout\n    env: { GITHUB_TOKEN: '${{ secrets.github }}' }\n");
+        let acts = plan(&d, &pr_state(), &secrets);
+        let Action::Dispatch { job, .. } = &acts[1] else { panic!("{acts:?}") };
+        assert_eq!(job.secrets_used, ["ghp_x"]);
+        // uses with: refused
+        let d = def_of("name: p\nsteps:\n  c:\n    uses: http\n    with: { url: 'https://x/${{ secrets.github }}' }\n");
+        assert!(failed_with(&plan(&d, &pr_state(), &secrets)).contains("secrets.github is not allowed here"));
+        // a run step's env: refused
+        let d = def_of("name: p\nsteps:\n  b:\n    run: echo hi\n    env: { T: '${{ secrets.github }}' }\n");
+        assert!(failed_with(&plan(&d, &pr_state(), &secrets)).contains("secrets.github is not allowed here"));
+        // the same run step is fine on a trusted run
+        let acts = plan(&d, &st(vec![]), &secrets);
+        assert!(acts.iter().any(|a| matches!(a, Action::Dispatch { .. })));
+        // a matrix over a secret is refused as well
+        let d = def_of("name: p\nsteps:\n  m:\n    run: echo hi\n    matrix: { s: '${{ secrets.github }}' }\n");
+        assert!(failed_with(&plan(&d, &pr_state(), &secrets)).contains("not allowed here"));
     }
 }

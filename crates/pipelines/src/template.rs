@@ -105,6 +105,14 @@ fn parse_expr(e: &str) -> Result<Expr, String> {
 pub(crate) struct Acc {
     pub tainted: bool,
     pub secrets: BTreeSet<String>,
+    /// `secrets.*` is a render error (a run of unmerged pull request code).
+    pub deny_secrets: bool,
+}
+
+impl Acc {
+    pub(crate) fn new(state: &RunState) -> Self {
+        Acc { deny_secrets: state.untrusted_source, ..Acc::default() }
+    }
 }
 
 pub(crate) struct Ctx<'a> {
@@ -159,6 +167,11 @@ impl Ctx<'_> {
                 self.matrix.get(k).cloned().ok_or_else(|| format!("no matrix value `{k}` here"))
             }
             Expr::Secret(n) => {
+                if acc.deny_secrets {
+                    return Err(format!(
+                        "secrets.{n} is not allowed here: on a pull request a secret may only be in the env of a `uses` step"
+                    ));
+                }
                 let v = self.secrets.get(n).ok_or_else(|| format!("unknown secret `{n}`"))?;
                 if !v.is_empty() {
                     acc.secrets.insert(v.clone());

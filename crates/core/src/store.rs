@@ -16,7 +16,7 @@ use tokio::sync::oneshot;
 use crate::error::{Error, Result};
 
 const GROUP_MAX: usize = 512;
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 type Value = Box<dyn Any + Send>;
 type Op = Box<dyn FnOnce(&Connection) -> rusqlite::Result<Value> + Send>;
@@ -275,9 +275,18 @@ fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
     if v < 3 {
         tx.execute_batch(SCHEMA_V3)?;
     }
+    if v < 4 {
+        tx.execute_batch(SCHEMA_V4)?;
+    }
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()
 }
+
+/// v4: pre-merge CI. `status_posted` is how far a pull request run's commit status got on GitHub: 0 nothing, 1 the
+/// `pending` one, 2 the final one. (A run's own YAML snapshot is `pipeline_runs.yaml`, there since v1.)
+const SCHEMA_V4: &str = r"
+ALTER TABLE pipeline_runs ADD COLUMN status_posted INTEGER NOT NULL DEFAULT 0;
+";
 
 /// v3: a run keeps the repo and ref its pipeline definition was loaded from (with `sha`, they are `source.*`).
 const SCHEMA_V3: &str = r"

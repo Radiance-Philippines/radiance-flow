@@ -22,7 +22,7 @@ pub use engine::{Config, Engine, WatchEvent};
 pub use error::{Error, Result};
 pub use id::{Id, IdGen};
 pub use jobs::NewJob;
-pub use pipeline::SyncOutcome;
+pub use pipeline::{CommitStatus, PostFuture, PullRequest, StatusPoster, StatusState, SyncOutcome};
 pub use notices::DELIVER_JOB;
 pub use radiance_flow_proto::v1 as pb;
 pub use runners::sha256_hex;

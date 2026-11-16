@@ -35,14 +35,31 @@ pub struct PipelineDef {
 pub struct OnDef {
     #[serde(default)]
     pub push: Option<PushDef>,
+    /// Pre-merge CI: a pull request into one of these base branches runs the pipeline (see docs/STEPS.md §5).
+    #[serde(default)]
+    pub pull_request: Option<PullRequestDef>,
     #[serde(default = "yes")]
     pub manual: bool,
 }
 
 impl Default for OnDef {
     fn default() -> Self {
-        Self { push: None, manual: true }
+        Self { push: None, pull_request: None, manual: true }
     }
+}
+
+fn verdict(paths: &[String], paths_ignore: &[String], changed: Option<&[String]>) -> PathVerdict {
+    let Some(changed) = changed else {
+        return PathVerdict::Run;
+    };
+    let hit = |globs: &[String], f: &String| globs.iter().any(|g| glob_match(g, f));
+    if !paths.is_empty() && !changed.iter().any(|f| hit(paths, f)) {
+        return PathVerdict::NoPathMatches;
+    }
+    if !paths_ignore.is_empty() && changed.iter().all(|f| hit(paths_ignore, f)) {
+        return PathVerdict::AllPathsIgnored;
+    }
+    PathVerdict::Run
 }
 
 impl OnDef {
@@ -55,17 +72,19 @@ impl OnDef {
     /// Do the push's path filters let it run? `changed` is the pushed commits' changed files, or `None` when that
     /// list cannot be trusted to be complete (then the push always runs). No filters set: always runs.
     pub fn path_verdict(&self, changed: Option<&[String]>) -> PathVerdict {
-        let (Some(push), Some(changed)) = (self.push.as_ref(), changed) else {
-            return PathVerdict::Run;
-        };
-        let hit = |globs: &[String], f: &String| globs.iter().any(|g| glob_match(g, f));
-        if !push.paths.is_empty() && !changed.iter().any(|f| hit(&push.paths, f)) {
-            return PathVerdict::NoPathMatches;
-        }
-        if !push.paths_ignore.is_empty() && changed.iter().all(|f| hit(&push.paths_ignore, f)) {
-            return PathVerdict::AllPathsIgnored;
-        }
-        PathVerdict::Run
+        self.push.as_ref().map_or(PathVerdict::Run, |p| verdict(&p.paths, &p.paths_ignore, changed))
+    }
+
+    /// Does a pull request whose BASE branch is `base` (`main` or `refs/heads/main`) start this pipeline?
+    pub fn matches_pull_request(&self, base: &str) -> bool {
+        let branch = base.strip_prefix("refs/heads/").unwrap_or(base);
+        self.pull_request.as_ref().is_some_and(|p| p.branches.iter().any(|b| glob_match(b, branch)))
+    }
+
+    /// The same as [`OnDef::path_verdict`] for `on.pull_request`: `changed` is the PR's changed files, or `None` when
+    /// the list is not complete (then the pipeline runs).
+    pub fn pull_request_path_verdict(&self, changed: Option<&[String]>) -> PathVerdict {
+        self.pull_request.as_ref().map_or(PathVerdict::Run, |p| verdict(&p.paths, &p.paths_ignore, changed))
     }
 }
 
@@ -93,6 +112,20 @@ impl PathVerdict {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PushDef {
+    #[serde(default, deserialize_with = "text_list")]
+    pub branches: Vec<String>,
+    /// Run only if at least one changed file matches one of these globs.
+    #[serde(default, deserialize_with = "text_list")]
+    pub paths: Vec<String>,
+    /// Skip if every changed file matches one of these globs.
+    #[serde(default, deserialize_with = "text_list")]
+    pub paths_ignore: Vec<String>,
+}
+
+/// `on.pull_request`: `branches` are the pull request's BASE branches.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PullRequestDef {
     #[serde(default, deserialize_with = "text_list")]
     pub branches: Vec<String>,
     /// Run only if at least one changed file matches one of these globs.
@@ -521,5 +554,34 @@ mod tests {
         let def = parse("name: a\nparams:\n  p: { default: x }\nsteps:\n  one:\n    job: j\n  two:\n    job: k\n").unwrap();
         assert_eq!(def.step_line("two"), Some(7));
         assert_eq!(def.param_line("p"), Some(3));
+    }
+
+    fn pr(body: &str) -> OnDef {
+        parse(&format!("name: a\non:\n  pull_request: {body}\nsteps:\n  x: {{ job: j }}\n")).unwrap().on
+    }
+
+    #[test]
+    fn pull_request_parses_and_matches_the_base_branch() {
+        let o = pr("{ branches: [main, \"rel/*\"], paths: [\"app/**\"] }");
+        let p = o.pull_request.as_ref().unwrap();
+        assert_eq!(p.branches, ["main", "rel/*"]);
+        assert_eq!(p.paths, ["app/**"]);
+        assert!(o.matches_pull_request("main") && o.matches_pull_request("refs/heads/rel/1"));
+        assert!(!o.matches_pull_request("dev"));
+        assert!(!o.matches_push("main"), "on.pull_request is not on.push");
+        assert!(!OnDef::default().matches_pull_request("main"));
+        assert!(parse("name: a\non:\n  pull_request: { branches: [m], path: [x] }\nsteps:\n  x: { job: j }\n").is_err());
+    }
+
+    #[test]
+    fn pull_request_path_filters() {
+        let o = pr("{ branches: [main], paths: [\"app/**\"] }");
+        assert_eq!(o.pull_request_path_verdict(Some(&files(&["app/x"]))), PathVerdict::Run);
+        assert_eq!(o.pull_request_path_verdict(Some(&files(&["README.md"]))), PathVerdict::NoPathMatches);
+        assert_eq!(o.pull_request_path_verdict(None), PathVerdict::Run);
+        let o = pr("{ branches: [main], paths_ignore: [\"docs/**\"] }");
+        assert_eq!(o.pull_request_path_verdict(Some(&files(&["docs/a"]))), PathVerdict::AllPathsIgnored);
+        // the push filters do not apply to a PR and the other way round
+        assert_eq!(o.path_verdict(Some(&files(&["docs/a"]))), PathVerdict::Run);
     }
 }

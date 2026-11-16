@@ -344,6 +344,10 @@ pub struct Engine {
     pub(crate) metrics: Mutex<Metrics>,
     pub(crate) run_locks: Mutex<HashMap<Id, Arc<tokio::sync::Mutex<()>>>>,
     pub(crate) topic_tx: Mutex<HashMap<String, broadcast::Sender<Arc<pb::Event>>>>,
+    /// Where pre-merge CI statuses go (set by the server when a token for GitHub is configured).
+    pub(crate) status_poster: Mutex<Option<Arc<dyn crate::pipeline::StatusPoster>>>,
+    /// One commit-status report at a time.
+    pub(crate) status_gate: tokio::sync::Mutex<()>,
     pub started_ms: i64,
     pub(crate) stopping: std::sync::atomic::AtomicBool,
 }
@@ -376,6 +380,8 @@ impl Engine {
             metrics: Mutex::new(Metrics::new(now)),
             run_locks: Mutex::new(HashMap::new()),
             topic_tx: Mutex::new(HashMap::new()),
+            status_poster: Mutex::new(None),
+            status_gate: tokio::sync::Mutex::new(()),
             started_ms: now,
             stopping: std::sync::atomic::AtomicBool::new(false),
         });
