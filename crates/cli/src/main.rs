@@ -58,6 +58,11 @@ enum Cmd {
         #[arg(long)]
         out: PathBuf,
     },
+    /// A compiled common step (checkout, tar, sha256, release, http, wait-http): inputs from FLOW_WITH_*, outputs to $FLOW_OUTPUT.
+    Step {
+        /// checkout | tar | sha256 | release | http | wait-http
+        name: String,
+    },
     /// Flow's own web app (flow.radianceph.com).
     Web {
         #[command(subcommand)]
@@ -159,6 +164,7 @@ fn main() -> ExitCode {
                 Ok(())
             }
             Cmd::Token { cmd: TokenCmd::Hash } => ops::token_hash(),
+            Cmd::Step { name } => radiance_flow_steps::run_process(&name).await.map_err(|e| format!("step {name}: {e}")),
             Cmd::Bench(a) => bench::run(a).await,
             Cmd::Doctor { config } => ops::doctor(&config),
             Cmd::Backup { config, to, keep } => ops::backup(&config, &to, keep),

@@ -18,6 +18,7 @@ radiance-flow-events = { path = "crates/events" }
 radiance-flow-server = { path = "crates/server" }
 radiance-flow-worker = { path = "crates/worker" }
 radiance-flow-client = { path = "crates/client" }
+radiance-flow-steps = { path = "crates/steps" }
 
 tonic = { version = "0.14", default-features = false, features = ["transport", "codegen", "router", "server", "channel", "gzip"] }
 tonic-prost = "0.14"

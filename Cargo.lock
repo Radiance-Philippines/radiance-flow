@@ -1777,6 +1777,7 @@ dependencies = [
  "radiance-flow-pipelines",
  "radiance-flow-proto",
  "radiance-flow-server",
+ "radiance-flow-steps",
  "radiance-flow-worker",
  "ring",
  "rusqlite",
@@ -1921,6 +1922,21 @@ dependencies = [
  "tonic-prost",
  "tower",
  "tracing",
+]
+
+[[package]]
+name = "radiance-flow-steps"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "bytes",
+ "futures-util",
+ "hex",
+ "reqwest",
+ "ring",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

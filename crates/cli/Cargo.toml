@@ -17,6 +17,7 @@ radiance-flow-server.workspace = true
 radiance-flow-worker.workspace = true
 radiance-flow-client.workspace = true
 radiance-flow-pipelines.workspace = true
+radiance-flow-steps.workspace = true
 tokio.workspace = true
 clap.workspace = true
 mimalloc.workspace = true

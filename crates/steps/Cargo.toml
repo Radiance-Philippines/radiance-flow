@@ -1,0 +1,25 @@
+[package]
+name = "radiance-flow-steps"
+description = "The compiled common steps: checkout, tar, sha256, release, http, wait-http"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tokio.workspace = true
+reqwest.workspace = true
+ring.workspace = true
+hex.workspace = true
+serde_json.workspace = true
+futures-util.workspace = true
+bytes.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
