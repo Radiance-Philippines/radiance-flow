@@ -8,7 +8,7 @@
 //! command as the worker's own user with no sandbox and exists so tests can run without systemd and without root.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -208,6 +208,11 @@ pub struct Layout {
     pub tag: String,
 }
 
+/// Where the steps' environment files live: tmpfs, root-only (0700). Not the run folder: on Fedora (systemd 259,
+/// SELinux enforcing) PID 1 cannot read an `EnvironmentFile=` labelled `var_t` under /srv/build ("Failed to load
+/// environment files: Permission denied", found on ribs02 by `real_sandbox`). On tmpfs secrets never touch a disk either.
+pub const ENV_DIR: &str = "/run/radiance-flow-scripts";
+
 impl Layout {
     pub fn new(work_root: &Path, run_id: &str, tag: &str) -> Self {
         let run = work_root.join(run_id);
@@ -216,7 +221,7 @@ impl Layout {
             home: run.join("home"),
             deno: run.join("deno"),
             output: run.join(format!("out-{tag}")),
-            envfile: run.join(format!("env-{tag}")),
+            envfile: Path::new(ENV_DIR).join(format!("{run_id}-{tag}.env")),
             run,
             tag: tag.to_owned(),
         }
@@ -512,8 +517,10 @@ impl ScriptRunner {
         }
         write(&layout.output, b"", 0o600)?;
         if matches!(self.launcher, Launcher::Systemd { .. }) {
-            // root's, mode 0600, in the root-owned run folder: only PID 1 reads it
+            // root's, mode 0600, in the root-only tmpfs folder ENV_DIR: only PID 1 reads it
             let text = environment_file(&plan.env).map_err(err)?;
+            std::fs::create_dir_all(ENV_DIR)?;
+            std::fs::set_permissions(ENV_DIR, std::fs::Permissions::from_mode(0o700))?;
             write(&layout.envfile, text.as_bytes(), 0o600)?;
         }
         if as_root {
@@ -835,7 +842,7 @@ mod tests {
                 "CPUQuota=200%",
                 "TasksMax=1024",
                 "RuntimeMaxSec=600",
-                "EnvironmentFile=/srv/build/flow-scripts/01RUN/env-01JOB-7",
+                "EnvironmentFile=/run/radiance-flow-scripts/01RUN-01JOB-7.env",
                 "PrivateNetwork=yes",
             ]
         );

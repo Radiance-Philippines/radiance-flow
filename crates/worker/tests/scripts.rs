@@ -375,20 +375,20 @@ echo "id=$(id -u)" >> "$FLOW_OUTPUT"
     assert!(!shown.is_empty() && !shown.contains(secret), "systemctl show leaks the value: {shown}");
     let ps = std::process::Command::new("ps").args(["-eo", "args"]).output().unwrap();
     assert!(!String::from_utf8_lossy(&ps.stdout).contains(secret), "ps shows the value");
-    h.state.wait("the 4th result", |s| s.results().len() == 4).await;
+    h.state.wait("the third result", |s| s.results().len() == 3).await;
     let r4 = result_of(&h, "01SE");
     assert!(r4.ok, "{r4:?}");
     assert_eq!(r4.outputs["sec"], secret);
-    let left: Vec<String> = std::fs::read_dir(work_root.join("01SBRUN"))
+    let left: Vec<String> = std::fs::read_dir(radiance_flow_worker::scripts::ENV_DIR)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
-    assert!(left.iter().all(|n| !n.starts_with("env-")), "the env file is gone: {left:?}");
+    assert!(left.iter().all(|n| !n.starts_with("01SBRUN-")), "the env file is gone: {left:?}");
 
     // a timeout stops the transient unit
     let script = "sleep 300";
     assign_live(&h, "01SD", "flow.run", 5, &run_payload("01SBRUN", script, &serde_json::json!({})), now_ms() + 3000).await;
-    h.state.wait("the third result", |s| s.results().len() == 5).await;
+    h.state.wait("the fourth result", |s| s.results().len() == 4).await;
     let r3 = result_of(&h, "01SD");
     assert!(!r3.ok && r3.error.starts_with("timed out after"), "{r3:?}");
     tokio::time::sleep(Duration::from_secs(1)).await;
