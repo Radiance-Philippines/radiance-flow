@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# Radiance Flow website jobs on ribs02 (radiance-flow#12). The ribs02 runner's worker.toml runs this as ghrunner,
+# with the mode fixed in the command and only typed parameters from the job (FLOW_PARAM_*):
+#   flow-site build    site=<name> sha=<40 hex>   clone the site repo at sha (must be on main), scripts/ci-build.sh,
+#                                                site-deploy release; writes tag=… and sha=… to $FLOW_OUTPUT
+#   flow-site deploy   site=<name> tag=<tag>     site-deploy deploy <tag> (it takes the per-domain lock itself)
+# The GitHub token (fine-grained, the site repos only, contents read/write) is read from a file, never an argument.
+set -euo pipefail
+
+HOME_DIR=/srv/build/runners/home
+SITE_DEPLOY="$HOME_DIR/bin/site-deploy"
+TOKEN_FILE="$HOME_DIR/.config/radiance-flow/github-token"
+WORK_ROOT="$HOME_DIR/flow-work"
+
+die() { echo "✗ $*" >&2; exit 2; }
+mode="${1:-}"
+site="${FLOW_PARAM_SITE:-}"
+case "$site" in
+    radianceph) repo=Radiance-Philippines/radianceph; site_env=deploy/radianceph.com.env ;;
+    *) die "unknown site '$site'" ;;
+esac
+[[ -r "$TOKEN_FILE" ]] || die "no GitHub token at $TOKEN_FILE"
+GITHUB_TOKEN="$(tr -d '[:space:]' < "$TOKEN_FILE")"
+export GITHUB_TOKEN GITHUB_REPOSITORY="$repo" SITE_ENV="$site_env" SITE_DEPLOY HOME="$HOME_DIR"
+[[ -n "${FLOW_OUTPUT:-}" ]] || die "FLOW_OUTPUT is not set (run this through the Flow worker)"
+
+install -d -m 700 "$WORK_ROOT"
+work="$(mktemp -d "$WORK_ROOT/$site.XXXXXX")"
+trap 'rm -rf "$work"' EXIT
+trap 'exit 143' TERM INT   # a timeout or cancel still cleans the work folder
+export TMPDIR="$work/tmp"
+mkdir -p "$TMPDIR"
+
+api() { curl -fsS -H "Authorization: Bearer $GITHUB_TOKEN" -H "Accept: application/vnd.github+json" "https://api.github.com/repos/$repo/$1"; }
+# git reads the token from the environment through this helper; it never appears in a command line
+git_auth=(-c "credential.helper=" -c 'credential.helper=!f() { echo username=x-access-token; echo "password=$GITHUB_TOKEN"; }; f')
+
+case "$mode" in
+    build)
+        sha="${FLOW_PARAM_SHA:-}"
+        [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || die "sha must be 40 hex characters"
+        # only commits on main get built and released
+        status="$(api "compare/$sha...main" | jq -r .status)"
+        [[ "$status" == identical || "$status" == ahead ]] || die "$sha is not on main of $repo ($status)"
+        cd "$work"
+        git init -q src && cd src
+        git "${git_auth[@]}" fetch -q --depth 1 "https://github.com/$repo.git" "$sha"
+        git checkout -q --detach FETCH_HEAD
+        [[ "$(git rev-parse HEAD)" == "$sha" ]] || die "checked out $(git rev-parse HEAD), wanted $sha"
+        echo "› building $repo@${sha:0:7} for $site"
+        export GITHUB_SHA="$sha"
+        nice -n 19 scripts/ci-build.sh "$work/site.tar.gz"
+        tag="$("$SITE_DEPLOY" release "$work/site.tar.gz")"
+        echo "› released $tag"
+        { echo "tag=$tag"; echo "sha=$sha"; } >> "$FLOW_OUTPUT"
+        ;;
+    deploy)
+        tag="${FLOW_PARAM_TAG:-}"
+        [[ "$tag" =~ ^[a-z][a-z0-9]*-[0-9]{8}-[0-9]{6}-[0-9a-f]{7}$ ]] || die "not a release tag: '$tag'"
+        # site-deploy reads the site's env file from the repo (main), as the Actions deploy job's sparse checkout did
+        mkdir -p "$work/src/deploy" && cd "$work/src"
+        curl -fsS -H "Authorization: Bearer $GITHUB_TOKEN" -H "Accept: application/vnd.github.raw" \
+            "https://api.github.com/repos/$repo/contents/$site_env?ref=main" -o "$site_env"
+        "$SITE_DEPLOY" deploy "$tag"
+        echo "live=$tag" >> "$FLOW_OUTPUT"
+        ;;
+    *) die "mode must be build or deploy" ;;
+esac

@@ -290,6 +290,16 @@ mod tests {
     use super::*;
     use std::os::unix::fs::OpenOptionsExt;
 
+    /// deploy/ribs02/worker.site.toml is appended to ribs02's worker.toml as is: it must stay valid.
+    #[test]
+    fn the_ribs02_site_jobs_parse() {
+        let text = format!("url = \"http://100.115.18.3:50052\"\ntoken_file = \"/etc/radiance-flow/worker.token\"\n{}", include_str!("../../../deploy/ribs02/worker.site.toml"));
+        let c = Config::parse(&text).unwrap();
+        let names: Vec<&str> = c.jobs.iter().map(|j| j.name.as_str()).collect();
+        assert_eq!(names, ["site.build", "site.deploy"]);
+        assert!(c.jobs.iter().all(|j| j.user == "ghrunner" && j.command[0] == "/opt/radiance-flow/flow-site"));
+    }
+
     const BASE: &str = r#"
 url = "http://100.115.18.3:50052"
 token_file = "/etc/radiance-flow/worker.token"
