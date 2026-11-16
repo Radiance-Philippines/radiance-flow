@@ -188,3 +188,23 @@
         animation: none !important;
     }
 }
+
+/* the canvas (React Flow): a step that Validate refused draws its incoming edges red; the cards and controls are soft */
+.flow-edge-bad .react-flow__edge-path {
+    stroke: var(--destructive);
+    stroke-width: 2;
+}
+
+.react-flow__controls {
+    border-radius: 0.75rem;
+    overflow: hidden;
+}
+
+.react-flow__minimap {
+    border-radius: 0.75rem;
+    overflow: hidden;
+}
+
+.react-flow__node {
+    font-family: inherit;
+}

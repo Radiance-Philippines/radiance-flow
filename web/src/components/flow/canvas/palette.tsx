@@ -1,0 +1,163 @@
+import { GripVertical, Hand } from 'lucide-react';
+import { useState } from 'react';
+import { ICONS } from '@/components/flow/canvas/step-node';
+import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
+import {
+    COMMON_STEPS,
+    type NewStep,
+    type Shell,
+    SHELLS,
+} from '@/lib/canvas/yaml-graph';
+import { cn } from '@/lib/utils';
+
+export const DRAG_TYPE = 'application/x-flow-step';
+
+/** What a palette item carries: a new step, or an approval to put on a step */
+export type Dropped = NewStep | { type: 'approval' };
+
+const HINT: Record<string, string> = {
+    job: 'An allow-listed job a runner takes',
+    script: 'Your own script, in a sandbox',
+    checkout: 'Fetch a commit of a repo',
+    tar: 'Pack a folder as tar.gz',
+    sha256: 'Hash files',
+    release: 'A GitHub Release with files',
+    http: 'One HTTP request',
+    'wait-http': 'Wait until a URL answers',
+    approval: 'Needs a person’s OK before it runs',
+};
+
+function Item({
+    kind,
+    title,
+    disabled,
+    dropped,
+    onAdd,
+    children,
+}: {
+    kind: string;
+    title: string;
+    disabled: boolean;
+    dropped: Dropped;
+    onAdd: (what: Dropped) => void;
+    children?: React.ReactNode;
+}) {
+    const Icon = ICONS[kind] ?? Hand;
+
+    return (
+        <li>
+            <button
+                type="button"
+                draggable={!disabled}
+                disabled={disabled}
+                data-test={`palette-${kind}`}
+                title={HINT[kind]}
+                onDragStart={(e) => {
+                    e.dataTransfer.setData(DRAG_TYPE, JSON.stringify(dropped));
+                    e.dataTransfer.effectAllowed = 'copy';
+                }}
+                onClick={() => onAdd(dropped)}
+                className={cn(
+                    'flex w-full items-center gap-2 rounded-lg border bg-card px-2.5 py-2 text-left text-sm transition-colors',
+                    disabled
+                        ? 'cursor-not-allowed opacity-50'
+                        : 'cursor-grab hover:bg-accent active:cursor-grabbing',
+                )}
+            >
+                <GripVertical
+                    className="size-3.5 shrink-0 text-muted-foreground"
+                    aria-hidden
+                />
+                <Icon className="size-4 shrink-0" />
+                <span className="truncate">{title}</span>
+            </button>
+            {children}
+        </li>
+    );
+}
+
+/**
+ * The step kinds, to drag onto the canvas (or press: a step added by a press follows the selected step). Approval is a
+ * flag on a step in the YAML (`approval: true`), so its item is dropped onto a step, or pressed with a step selected.
+ */
+export function Palette({
+    disabled,
+    onAdd,
+    approvalHint,
+}: {
+    disabled: boolean;
+    onAdd: (what: Dropped) => void;
+    approvalHint?: string;
+}) {
+    const [shell, setShell] = useState<Shell>('bash');
+
+    return (
+        <div className="flex flex-col gap-3" data-test="palette">
+            <ul className="flex flex-col gap-1.5" aria-label="Step kinds">
+                <Item
+                    kind="job"
+                    title="Job"
+                    disabled={disabled}
+                    dropped={{ type: 'job' }}
+                    onAdd={onAdd}
+                />
+                <Item
+                    kind="script"
+                    title="Script"
+                    disabled={disabled}
+                    dropped={{ type: 'script', shell }}
+                    onAdd={onAdd}
+                >
+                    <ToggleGroup
+                        type="single"
+                        size="sm"
+                        variant="outline"
+                        value={shell}
+                        onValueChange={(v) => v && setShell(v as Shell)}
+                        aria-label="Shell of the script"
+                        className="mt-1 w-full"
+                        disabled={disabled}
+                    >
+                        {SHELLS.map((s) => (
+                            <ToggleGroupItem
+                                key={s}
+                                value={s}
+                                className="flex-1 text-xs"
+                            >
+                                {s}
+                            </ToggleGroupItem>
+                        ))}
+                    </ToggleGroup>
+                </Item>
+            </ul>
+            <p className="text-xs font-medium text-muted-foreground">
+                Common steps
+            </p>
+            <ul className="flex flex-col gap-1.5" aria-label="Common steps">
+                {COMMON_STEPS.map((name) => (
+                    <Item
+                        key={name}
+                        kind={name}
+                        title={name}
+                        disabled={disabled}
+                        dropped={{ type: 'uses', name }}
+                        onAdd={onAdd}
+                    />
+                ))}
+            </ul>
+            <p className="text-xs font-medium text-muted-foreground">Gate</p>
+            <ul className="flex flex-col gap-1.5" aria-label="Gate">
+                <Item
+                    kind="approval"
+                    title="Approval"
+                    disabled={disabled}
+                    dropped={{ type: 'approval' }}
+                    onAdd={onAdd}
+                />
+            </ul>
+            {approvalHint && (
+                <p className="text-xs text-muted-foreground">{approvalHint}</p>
+            )}
+        </div>
+    );
+}

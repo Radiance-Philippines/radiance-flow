@@ -4,13 +4,14 @@ import {
     ArrowLeft,
     Ban,
     Check,
-    ChevronRight,
     ExternalLink,
     RotateCcw,
     ThumbsDown,
     ThumbsUp,
 } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
+import { RunCanvas } from '@/components/flow/canvas/lazy';
+import { runNodes } from '@/lib/canvas/run-graph';
 import {
     Boundary,
     ConfirmDialog,
@@ -40,129 +41,6 @@ import { cn } from '@/lib/utils';
 import flow from '@/lib/routes';
 
 const LIVE = ['QUEUED', 'RUNNING', 'WAITING_APPROVAL'];
-
-const EDGE: Record<string, string> = {
-    SUCCEEDED: 'border-green-600/60',
-    RUNNING: 'border-sky-500/70',
-    FAILED: 'border-red-600/70',
-    WAITING_APPROVAL: 'border-amber-500/80',
-    WAITING: 'border-dashed',
-    SKIPPED: 'border-dashed opacity-70',
-    CANCELLED: 'border-dashed opacity-70',
-};
-
-/** Steps in columns by depth: a step sits one column right of the deepest step it needs */
-function layout(steps: StepRun[]): StepRun[][] {
-    const byStep = new Map<string, StepRun[]>();
-
-    for (const s of steps) {
-        byStep.set(s.step ?? s.key, [
-            ...(byStep.get(s.step ?? s.key) ?? []),
-            s,
-        ]);
-    }
-
-    const depth = new Map<string, number>();
-    const of = (id: string, seen: string[] = []): number => {
-        if (depth.has(id)) {
-            return depth.get(id) ?? 0;
-        }
-
-        const needs = byStep.get(id)?.[0]?.needs ?? [];
-        const d = seen.includes(id)
-            ? 0
-            : needs.length === 0
-              ? 0
-              : 1 + Math.max(...needs.map((n) => of(n, [...seen, id])));
-        depth.set(id, d);
-
-        return d;
-    };
-    const columns: StepRun[][] = [];
-
-    for (const s of steps) {
-        const d = of(s.step ?? s.key);
-        (columns[d] ??= []).push(s);
-    }
-
-    return columns.filter(Boolean);
-}
-
-function StepCard({
-    step,
-    selected,
-    onPick,
-}: {
-    step: StepRun;
-    selected: boolean;
-    onPick: () => void;
-}) {
-    const key = stateKey(step.state);
-
-    return (
-        <button
-            type="button"
-            onClick={onPick}
-            aria-pressed={selected}
-            data-test={`step-${step.key}`}
-            className={cn(
-                'flex w-52 flex-col gap-1.5 rounded-xl border-2 bg-card p-3 text-left text-sm transition-shadow hover:shadow-md',
-                EDGE[key] ?? '',
-                selected && 'ring-2 ring-[#f38a35]',
-            )}
-        >
-            <span className="truncate font-medium">{step.key}</span>
-            <StateBadge state={step.state} />
-            {(step.needs?.length ?? 0) > 0 && (
-                <span className="truncate text-xs text-muted-foreground">
-                    needs {step.needs?.join(', ')}
-                </span>
-            )}
-        </button>
-    );
-}
-
-function Graph({
-    steps,
-    picked,
-    onPick,
-}: {
-    steps: StepRun[];
-    picked: string | null;
-    onPick: (key: string) => void;
-}) {
-    const columns = useMemo(() => layout(steps), [steps]);
-
-    return (
-        <div
-            className="overflow-x-auto rounded-xl border bg-muted/30 p-4"
-            data-test="step-graph"
-        >
-            <div className="flex w-max items-start gap-2">
-                {columns.map((col, i) => (
-                    <div key={i} className="flex items-start gap-2">
-                        {i > 0 && (
-                            <ChevronRight
-                                className="mt-6 size-5 shrink-0 text-muted-foreground"
-                                aria-hidden
-                            />
-                        )}
-                        <div className="flex flex-col gap-3">
-                            {col.map((s) => (
-                                <StepCard
-                                    key={s.key}
-                                    step={s}
-                                    selected={picked === s.key}
-                                    onPick={() => onPick(s.key)}
-                                />
-                            ))}
-                        </div>
-                    </div>
-                ))}
-            </div>
-        </div>
-    );
-}
 
 function StepPanel({ run, step }: { run: Run; step: StepRun }) {
     const owner = useOwner();
@@ -288,6 +166,14 @@ function View({ run }: { run: Run }) {
     const [cancel, setCancel] = useState(false);
     const step = steps.find((s) => s.key === picked) ?? null;
     const reason = owner ? undefined : OWNER_ONLY_REASON;
+    const group = useMemo(
+        () =>
+            runNodes(steps).find(
+                (g) => g.key === picked || g.children.some((c) => c.key === picked),
+            ),
+        [steps, picked],
+    );
+    const siblings = group?.children ?? [];
 
     // a run that was empty when the page came: pick a step once there is one
     useEffect(() => {
@@ -368,7 +254,32 @@ function View({ run }: { run: Run }) {
                     No steps yet; Flow is planning this run.
                 </p>
             ) : (
-                <Graph steps={steps} picked={picked} onPick={setPicked} />
+                <RunCanvas steps={steps} picked={picked} onPick={setPicked} />
+            )}
+            {siblings.length > 1 && (
+                <div
+                    className="flex flex-wrap items-center gap-1.5"
+                    data-test="matrix-children"
+                >
+                    <span className="text-sm text-muted-foreground">
+                        {siblings.length} runs of {group?.id}:
+                    </span>
+                    {siblings.map((c) => (
+                        <button
+                            key={c.key}
+                            type="button"
+                            aria-pressed={picked === c.key}
+                            onClick={() => setPicked(c.key)}
+                            className={cn(
+                                'inline-flex items-center gap-1.5 rounded-full border bg-card px-2.5 py-1 font-mono text-xs',
+                                picked === c.key && 'ring-2 ring-[#f38a35]',
+                            )}
+                        >
+                            <StateBadge state={c.state} />
+                            {c.key.slice(c.key.indexOf('[') + 1, -1) || c.key}
+                        </button>
+                    ))}
+                </div>
             )}
             {step && <StepPanel key={step.key} run={run} step={step} />}
             {run.outputs && Object.keys(run.outputs).length > 0 && (

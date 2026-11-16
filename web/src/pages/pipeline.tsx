@@ -13,9 +13,12 @@ import {
     Save,
     ShieldCheck,
     Trash2,
+    Workflow,
     XCircle,
 } from 'lucide-react';
-import { useState } from 'react';
+import { useRef, useState } from 'react';
+import { CanvasEditor } from '@/components/flow/canvas/lazy';
+import type { XY } from '@/lib/canvas/layout';
 import { DataTable } from '@/components/data-table';
 import { PipelineWizard } from '@/components/flow/pipeline-wizard';
 import { RunForm } from '@/components/flow/run-form';
@@ -51,7 +54,11 @@ function Panel({
     runs?: Answer<Paged<Run>> | null;
 }) {
     const owner = useOwner();
-    const [tab, setTab] = useState<'yaml' | 'run' | 'runs'>('yaml');
+    const [tab, setTab] = useState<'canvas' | 'yaml' | 'run' | 'runs'>(
+        'canvas',
+    );
+    // the YAML has no positions: where the canvas put each step, kept while the tab is away
+    const layout = useRef<Record<string, XY>>({});
     const saved = pipeline?.yaml ?? starter;
     const [yaml, setYaml] = useState(saved);
     const [check, setCheck] = useState<Check>(null);
@@ -66,7 +73,8 @@ function Panel({
 
     useFlowLive(['flow.runs'], { only: ['runs'], enabled: tab === 'runs' });
 
-    const validate = async () => {
+    /** Ask Flow whether the YAML is good; true when it is (the answer is shown either way) */
+    const validate = async (): Promise<boolean> => {
         setChecking(true);
 
         try {
@@ -83,18 +91,29 @@ function Panel({
                 errors: r.data.errors ?? [],
                 offline: r.data.offline,
             });
+
+            return r.data.ok === true;
         } catch {
             setCheck({
                 ok: false,
                 errors: ['The admin didn’t answer.'],
                 offline: true,
             });
+
+            return false;
         } finally {
             setChecking(false);
         }
     };
 
-    const save = () =>
+    // Validate first (its problems land on the steps they are about), then Put
+    const save = async () => {
+        if (await validate()) {
+            put();
+        }
+    };
+
+    const put = () =>
         router.put(
             flow.pipelines.save.url(),
             {
@@ -125,6 +144,7 @@ function Panel({
                 value={tab}
                 onChange={setTab}
                 items={[
+                    { value: 'canvas', title: 'Canvas', icon: Workflow },
                     { value: 'yaml', title: 'YAML', icon: FileCode2 },
                     ...(pipeline
                         ? [
@@ -143,7 +163,7 @@ function Panel({
                 ]}
             />
 
-            {tab === 'yaml' && (
+            {(tab === 'yaml' || tab === 'canvas') && (
                 <div className="flex flex-col gap-4">
                     {repo && (
                         <Callout
@@ -159,15 +179,33 @@ function Panel({
                             </p>
                         </Callout>
                     )}
-                    <YamlEditor
-                        value={yaml}
-                        onChange={(v) => {
-                            setYaml(v);
-                            setCheck(null);
-                        }}
-                        readOnly={!owner}
-                        errorLines={errorLineNumbers(check?.errors ?? [])}
-                    />
+                    {tab === 'yaml' ? (
+                        <YamlEditor
+                            value={yaml}
+                            onChange={(v) => {
+                                setYaml(v);
+                                setCheck(null);
+                            }}
+                            readOnly={!owner}
+                            errorLines={errorLineNumbers(check?.errors ?? [])}
+                        />
+                    ) : (
+                        <CanvasEditor
+                            yaml={yaml}
+                            onYaml={(v) => {
+                                setYaml(v);
+                                setCheck(null);
+                            }}
+                            readOnly={!owner}
+                            errors={
+                                check && !check.ok && !check.offline
+                                    ? check.errors
+                                    : null
+                            }
+                            layout={layout}
+                            onOpenYaml={() => setTab('yaml')}
+                        />
+                    )}
 
                     {check && (
                         <div data-test="validation">
@@ -212,15 +250,15 @@ function Panel({
                     <div className="flex flex-wrap gap-2">
                         <Button
                             variant="outline"
-                            onClick={validate}
+                            onClick={() => void validate()}
                             disabled={checking}
                         >
                             <ShieldCheck className="size-4" />{' '}
                             {checking ? 'Checking…' : 'Validate'}
                         </Button>
                         <Button
-                            onClick={save}
-                            disabled={!owner || busy || !dirty}
+                            onClick={() => void save()}
+                            disabled={!owner || busy || checking || !dirty}
                             title={owner ? undefined : OWNER_ONLY_REASON}
                         >
                             {repo ? (
@@ -355,8 +393,8 @@ export default function FlowPipeline({
             title={name ?? 'New pipeline'}
             description={
                 name
-                    ? 'Read the YAML, validate it, run it, and see its runs.'
-                    : 'Write the YAML, or press Step-by-step editor. Validate before you save.'
+                    ? 'Read the canvas or the YAML, validate it, run it, and see its runs.'
+                    : 'Draw the steps on the canvas, or write the YAML. Validate before you save.'
             }
             actions={
                 <Button variant="outline" asChild>
