@@ -1,7 +1,7 @@
 //! Flow → Hostinger (owner's ruling: "the store VPS calls a signed HTTPS URL"). Each HTTPS runner gets an in-process
 //! line to the engine; every job sent on it becomes `POST <site>/_flow/run`, signed with HMAC over the method, the
 //! path, the time and the body's SHA-256. The PHP side answers with NDJSON lines (log, heartbeat, checkpoint, output,
-//! then result). The open request is the lease. If the connection drops first, PHP keeps going (ignore_user_abort)
+//! then result). The open request is the lease. If the connection drops first, PHP keeps going (`ignore_user_abort`)
 //! and reports through Connect `Work/Complete` with the lease; the lease stays until the job's deadline.
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -22,6 +22,18 @@ pub fn signature(secret: &str, method: &str, path: &str, time: &str, body: &[u8]
     let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
     let msg = format!("{method}\n{path}\n{time}\n{body_hash}");
     format!("sha256={}", hex::encode(hmac::sign(&key, msg.as_bytes()).as_ref()))
+}
+
+/// Where to call a runner: a URL with its own path (https://admin.radianceph.com/api/flow/run) is used as it is;
+/// a bare site (https://posv3.radianceph.com) gets the default path. Returns (scheme://host[:port], path); the path
+/// is what the signature covers.
+pub fn endpoint(url: &str, default_path: &str) -> (String, String) {
+    let after_scheme = url.find("://").map_or(0, |i| i + 3);
+    match url[after_scheme..].find('/') {
+        Some(i) if url.len() > after_scheme + i + 1 => (url[..after_scheme + i].to_string(), url[after_scheme + i..].to_string()),
+        Some(i) => (url[..after_scheme + i].to_string(), default_path.to_string()),
+        None => (url.to_string(), default_path.to_string()),
+    }
 }
 
 pub struct HttpsCaller {
@@ -112,14 +124,14 @@ impl HttpsCaller {
         let Some(job) = a.job.clone() else { return };
         let Ok(jid) = Id::parse(&job.id).ok_or(()) else { return };
         let Some((_, url, secret, _)) = self.engine.https_runners().into_iter().find(|(id, ..)| *id == runner) else { return };
-        let path = self.cfg.path.clone();
+        let (base, path) = endpoint(&url, &self.cfg.path);
         let body = serde_json::to_vec(&a).unwrap_or_default();
         let time = (self.engine.now() / 1000).to_string();
         let sig = signature(&secret, "POST", &path, &time, &body);
         let left = (a.deadline - self.engine.now()).max(1_000) as u64 + 5_000;
         let req = self
             .http
-            .post(format!("{url}{path}"))
+            .post(format!("{base}{path}"))
             .timeout(Duration::from_millis(left))
             .header("Content-Type", "application/json")
             .header("Accept", "application/x-ndjson")
@@ -241,5 +253,20 @@ impl HttpsCaller {
             }
             _ => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn endpoints() {
+        let d = "/_flow/run";
+        assert_eq!(super::endpoint("https://posv3.radianceph.com", d), ("https://posv3.radianceph.com".into(), d.into()));
+        assert_eq!(super::endpoint("https://posv3.radianceph.com/", d), ("https://posv3.radianceph.com".into(), d.into()));
+        assert_eq!(
+            super::endpoint("https://admin.radianceph.com/api/flow/run", d),
+            ("https://admin.radianceph.com".into(), "/api/flow/run".into())
+        );
+        assert_eq!(super::endpoint("http://127.0.0.1:8080/x/y", d), ("http://127.0.0.1:8080".into(), "/x/y".into()));
     }
 }

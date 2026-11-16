@@ -20,7 +20,7 @@ pub struct Api {
 }
 
 fn spec_queue(s: Option<&pb::JobSpec>) -> String {
-    s.map(|s| if s.queue.is_empty() { "default".to_string() } else { s.queue.clone() }).unwrap_or_else(|| "default".into())
+    s.map_or_else(|| "default".into(), |s| if s.queue.is_empty() { "default".to_string() } else { s.queue.clone() })
 }
 
 impl Api {

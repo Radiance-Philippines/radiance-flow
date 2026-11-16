@@ -1,6 +1,6 @@
 //! The Radiance Flow engine (owner, 2026-11-16: "rust based radiance queue/jobs radiance implementation of horizon but
 //! most optimized"): jobs with leases, fencing, retries and checkpoints; batches; runners; schedules; pipelines;
-//! durable events; metrics, alerts and the audit log, on one SQLite database in WAL mode.
+//! durable events; metrics, alerts and the audit log, on one `SQLite` database in WAL mode.
 pub mod clock;
 pub mod engine;
 pub mod error;

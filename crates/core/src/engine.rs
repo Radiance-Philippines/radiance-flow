@@ -1,5 +1,5 @@
 //! The engine: one tokio-driven event loop around in-memory hot state (ready deques per queue and priority, a delayed
-//! heap, a lease-deadline heap, unique keys, runners and their connections) and the SQLite log in `store`. Nothing
+//! heap, a lease-deadline heap, unique keys, runners and their connections) and the `SQLite` log in `store`. Nothing
 //! polls: a dispatch, a finished attempt or a freed slot wakes the dispatcher; the timer task sleeps until the next
 //! delayed job, lease deadline or schedule.
 use std::cmp::Reverse;
@@ -49,7 +49,7 @@ pub struct Config {
     /// Pipeline `${{ secrets.x }}` values (masked in logs and outputs).
     pub secrets: BTreeMap<String, String>,
     pub version: String,
-    /// The base URL hooks are reached at (for Hook.url), e.g. https://flow.radianceph.com
+    /// The base URL hooks are reached at (for Hook.url), e.g. <https://flow.radianceph.com>
     pub public_url: String,
 }
 

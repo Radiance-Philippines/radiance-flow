@@ -48,6 +48,8 @@ POST /radiance.flow.v1.Events/PublishBatch
 ## 2. Flow → Hostinger: `POST <site>/_flow/run` (owner's ruling: "the store VPS calls a signed HTTPS URL")
 
 Flow calls the site for every job sent to an HTTPS runner (the admin's Runners → HTTPS runner: URL + signing secret).
+A bare site URL gets `/_flow/run` (POS v3); a URL with its own path is called as it is (the admin:
+`https://admin.radianceph.com/api/flow/run`). The signature covers the path actually called.
 
 **The request:**
 

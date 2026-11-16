@@ -326,6 +326,7 @@ impl Engine {
             job_names: clean_list(&req.job_names),
             capacity: if req.capacity > 0 { req.capacity.min(16) } else { 3 },
             admin: RunnerState::Online as i32,
+            // a bare site gets /_flow/run; a URL with its own path (the admin's /api/flow/run) is called as it is
             url: req.url.trim_end_matches('/').to_string(),
             secret: secret.clone(),
             version: String::new(),

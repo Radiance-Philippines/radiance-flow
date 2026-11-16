@@ -1,4 +1,4 @@
-//! Flow's durable log: one SQLite database in WAL mode with `synchronous=FULL`, written by ONE writer thread that
+//! Flow's durable log: one `SQLite` database in WAL mode with `synchronous=FULL`, written by ONE writer thread that
 //! commits groups of operations (as many as are waiting, at most 512) in one transaction. Callers that must not
 //! answer before their data is on disk (`Dispatch`, `Lease`, `Complete`, `Publish`) await the group's commit; each
 //! operation runs in its own savepoint, so one failing operation never undoes the others in its group. Reads use
@@ -115,16 +115,13 @@ impl Store {
     where
         F: FnOnce(&Connection) -> rusqlite::Result<T>,
     {
-        let conn = match self.readers.lock().pop() {
-            Some(c) => c,
-            None => {
-                let c = Connection::open_with_flags(
-                    &self.path,
-                    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI,
-                )?;
-                pragmas(&c, false)?;
-                c
-            }
+        let conn = if let Some(c) = self.readers.lock().pop() { c } else {
+            let c = Connection::open_with_flags(
+                &self.path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI,
+            )?;
+            pragmas(&c, false)?;
+            c
         };
         let out = f(&conn).map_err(Error::from);
         let mut pool = self.readers.lock();

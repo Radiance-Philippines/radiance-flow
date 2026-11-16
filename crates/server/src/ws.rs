@@ -1,5 +1,5 @@
 //! The WebSocket at /ws (owner: "replace SSE with real websocket / grpc / protobuf"): binary protobuf frames
-//! (live.proto). POS v3 screens subscribe with their Live_hub ticket ({s, p, e}: their shop's live line, their own
+//! (live.proto). POS v3 screens subscribe with their `Live_hub` ticket ({s, p, e}: their shop's live line, their own
 //! person's events); the admin's Flow page subscribes with a "flow" ticket to flow.* (it only watches). The Origin
 //! is checked on connect; every line has a bounded send buffer and a slow line is dropped (it resumes by offset).
 use std::collections::HashMap;

@@ -95,7 +95,7 @@ fn pick_for(st: &mut State, runner: Id, queues: &[String], allow: &[String], now
         if let Some((p, i, _)) = found {
             drop_at.push((p, i));
         }
-        drop_at.sort_by(|a, b| b.1.cmp(&a.1));
+        drop_at.sort_by_key(|x| std::cmp::Reverse(x.1));
         for (p, i) in drop_at {
             if let Some(dq) = q.ready.get_mut(&p) {
                 dq.remove(i);
@@ -763,14 +763,11 @@ impl Engine {
         self.kick();
         let wait = u64::try_from(req.wait_ms.clamp(0, 30_000)).unwrap_or(0);
         let out = tokio::time::timeout(std::time::Duration::from_millis(wait.max(1)), rx).await;
-        match out {
-            Ok(Ok(jobs)) => Ok(pb::LeaseResponse { jobs }),
-            _ => {
-                // timed out: drop our waiter (it may have been answered just now; then the answer is in the channel)
-                let mut st = self.st.lock();
-                st.waiters.retain(|w| !w.tx.is_closed());
-                Ok(pb::LeaseResponse { jobs: Vec::new() })
-            }
+        if let Ok(Ok(jobs)) = out { Ok(pb::LeaseResponse { jobs }) } else {
+            // timed out: drop our waiter (it may have been answered just now; then the answer is in the channel)
+            let mut st = self.st.lock();
+            st.waiters.retain(|w| !w.tx.is_closed());
+            Ok(pb::LeaseResponse { jobs: Vec::new() })
         }
     }
 

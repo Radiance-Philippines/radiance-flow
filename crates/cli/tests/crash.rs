@@ -57,11 +57,10 @@ fn serve(cfg: &std::path::Path) -> Server {
 
 async fn wait_up(url: &str) -> Client {
     for _ in 0..100 {
-        if let Ok(c) = Client::connect(url, Some(ADMIN.to_string())).await {
-            if c.monitor().overview(pb::Empty {}).await.is_ok() {
+        if let Ok(c) = Client::connect(url, Some(ADMIN.to_string())).await
+            && c.monitor().overview(pb::Empty {}).await.is_ok() {
                 return c;
             }
-        }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     panic!("flow did not come up");

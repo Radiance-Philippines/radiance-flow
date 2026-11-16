@@ -34,7 +34,7 @@ pub struct FlowToml {
     pub engine: EngineToml,
     #[serde(default)]
     pub https_runner: HttpsRunnerToml,
-    /// Pipeline `${{ secrets.x }}`: a value, or "file:/path".
+    /// Pipeline `${{ secrets.x }}`: a value, or "<file:/path>".
     #[serde(default)]
     pub secrets: BTreeMap<String, String>,
     /// For repo pipelines (.flow/*.yml): read at a pushed sha, and online edits committed back.
@@ -207,7 +207,7 @@ pub struct TokenEntry {
 #[serde(deny_unknown_fields)]
 pub struct TicketEntry {
     pub app: String,
-    /// "pos": POS v3's Live_hub ticket {s, p, e} → topic pos.live, key = shop, audience = person.
+    /// "pos": POS v3's `Live_hub` ticket {s, p, e} → topic pos.live, key = shop, audience = person.
     /// "flow": {t: [topics], e, sub} → the admin's live view (flow.* topics) and durable topics it names.
     pub kind: String,
     pub secret_file: PathBuf,

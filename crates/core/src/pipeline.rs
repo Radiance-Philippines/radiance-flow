@@ -1,4 +1,4 @@
-//! Running pipelines: the run's state lives in pipeline_runs / pipeline_steps; after every change (a step's job
+//! Running pipelines: the run's state lives in `pipeline_runs` / `pipeline_steps`; after every change (a step's job
 //! finished, an approval, a re-run) `advance` reconciles the running steps with their jobs, asks the planner
 //! (crates/pipelines) what is next and applies it: new step rows, jobs dispatched with a request id per step and
 //! generation (so a crash between dispatch and the step update never makes a second job), approvals, skips, the end.
@@ -452,31 +452,28 @@ impl Engine {
                 .await?;
             for ((i, _), f) in live.into_iter().zip(found) {
                 let s = &mut steps[i];
-                match f {
-                    Some((state, outputs, err, fin, kind)) => match JobState::try_from(state) {
-                        Ok(JobState::Completed) => {
-                            s.run.state = StepState::Succeeded;
-                            s.run.outputs = outputs.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-                            s.run.untrusted_outputs = kind == Some(pb::RunnerKind::Https as i32);
-                            s.finished_at = fin;
-                        }
-                        Ok(JobState::Failed) => {
-                            s.run.state = StepState::Failed;
-                            s.run.error = Some(err);
-                            s.finished_at = fin;
-                        }
-                        Ok(JobState::Cancelled) => {
-                            s.run.state = StepState::Cancelled;
-                            s.run.error = Some(if err.is_empty() { "cancelled".into() } else { err });
-                            s.finished_at = fin;
-                        }
-                        _ => continue,
-                    },
-                    None => {
-                        s.run.state = StepState::Failed;
-                        s.run.error = Some("the step's job was deleted".into());
-                        s.finished_at = now;
+                if let Some((state, outputs, err, fin, kind)) = f { match JobState::try_from(state) {
+                    Ok(JobState::Completed) => {
+                        s.run.state = StepState::Succeeded;
+                        s.run.outputs = outputs.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+                        s.run.untrusted_outputs = kind == Some(pb::RunnerKind::Https as i32);
+                        s.finished_at = fin;
                     }
+                    Ok(JobState::Failed) => {
+                        s.run.state = StepState::Failed;
+                        s.run.error = Some(err);
+                        s.finished_at = fin;
+                    }
+                    Ok(JobState::Cancelled) => {
+                        s.run.state = StepState::Cancelled;
+                        s.run.error = Some(if err.is_empty() { "cancelled".into() } else { err });
+                        s.finished_at = fin;
+                    }
+                    _ => continue,
+                } } else {
+                    s.run.state = StepState::Failed;
+                    s.run.error = Some("the step's job was deleted".into());
+                    s.finished_at = now;
                 }
                 changed.insert(s.run.key.clone(), true);
             }
@@ -824,7 +821,7 @@ fn run_proto(id: Id, row: &RunRow, steps: &[StepRow], def: Option<&pl::PipelineD
                     finished_at: s.finished_at,
                     error: s.run.error.clone().unwrap_or_default(),
                     continue_on_error: d.is_some_and(|d| d.continue_on_error) || s.continue_on_error,
-                    needs: d.map(|d| d.needs.clone()).unwrap_or_else(|| s.needs.clone()),
+                    needs: d.map_or_else(|| s.needs.clone(), |d| d.needs.clone()),
                     approved_by: s.approved_by.clone(),
                 }
             })

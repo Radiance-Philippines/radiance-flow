@@ -332,11 +332,10 @@ impl Engine {
         let busy = active.is_some() || run_live;
         if busy && overlap != Overlap::Allow {
             let queued = overlap == Overlap::Queue;
-            if queued {
-                if let Some(m) = self.st.lock().schedules.get_mut(name) {
+            if queued
+                && let Some(m) = self.st.lock().schedules.get_mut(name) {
                     m.queued = true;
                 }
-            }
             let o = if queued { "queued" } else { "skipped-overlap" };
             self.record_fire(name, due_at, now, o, String::new()).await;
             return Ok(pb::ScheduleFire { schedule: name.into(), due_at, fired_at: now, outcome: o.into(), ..Default::default() });

@@ -44,7 +44,8 @@ message Registration {
 
 message HttpsRunnerRequest {
   string name = 1;
-  string url = 2;           // https://posv3.radianceph.com (Flow calls <url>/_flow/run)
+  string url = 2;           // https://posv3.radianceph.com (Flow calls <url>/_flow/run), or a full endpoint with its
+                            // own path, e.g. https://admin.radianceph.com/api/flow/run
   repeated string labels = 3;
   repeated string queues = 4;
   repeated string job_names = 5;

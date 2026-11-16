@@ -84,6 +84,22 @@ cast_possible_wrap = "allow"
 cast_precision_loss = "allow"
 similar_names = "allow"
 struct_excessive_bools = "allow"
+# style-only pedantic lints, allowed on purpose (no effect on behaviour): short names in arithmetic and tests, async
+# kept on every Api method so one macro wraps them all, row tuples in SQL code, doc wording
+many_single_char_names = "allow"
+unused_async = "allow"
+type_complexity = "allow"
+needless_pass_by_value = "allow"
+default_trait_access = "allow"
+assigning_clones = "allow"
+format_push_string = "allow"
+doc_markdown = "allow"
+manual_let_else = "allow"
+single_match_else = "allow"
+return_self_not_must_use = "allow"
+unused_self = "allow"
+case_sensitive_file_extension_comparisons = "allow"
+question_mark = "allow"
 
 [profile.release]
 lto = "fat"

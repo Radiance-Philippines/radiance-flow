@@ -390,7 +390,7 @@ impl Engine {
         Ok(pb::HookSecret { id: id.to_string(), secret, url: h.url })
     }
 
-    /// Records a delivery. A repeated delivery id for the same inbound hook fails with AlreadyExists (a replay).
+    /// Records a delivery. A repeated delivery id for the same inbound hook fails with `AlreadyExists` (a replay).
     pub async fn record_delivery(self: &Arc<Self>, hook: &str, outbound: bool, status: i32, outcome: &str, r: &str, delivery: &str) -> Result<()> {
         let hid = Id::parse(hook).unwrap_or(Id::NIL);
         let now = self.now();

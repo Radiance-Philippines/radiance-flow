@@ -1,5 +1,5 @@
 //! Record ids are ULIDs (owner, 2026-11-16: "ULIDs for both"): 48 bits of unix milliseconds and 80 random bits, so ids
-//! sort by creation time and SQLite's primary-key B-tree only ever appends. Stored as 16-byte BLOBs, shown as the
+//! sort by creation time and `SQLite`'s primary-key B-tree only ever appends. Stored as 16-byte BLOBs, shown as the
 //! 26-character Crockford base32 text. Ids made in the same millisecond by one generator keep rising (the random part
 //! is incremented), so the order of a burst is kept too.
 use std::fmt;
