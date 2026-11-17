@@ -4,7 +4,7 @@ Owner, 2026-11-17: "may versioning ba at pede mag rollback? pede kaya mag ka A/B
 si posv3?" → "Pareho, staging muna". Research 2026-11-17 (read-only; radiance-pos origin/main, ribs02).
 
 ## Staging (first)
-- **Where:** ribs02 `/srv/staging/posv3` (Hostinger layout reproduced so `deploy/activate.sh` runs unmodified),
+- **Where:** ribs02 `/srv/data/staging/posv3` (Hostinger layout reproduced so `deploy/activate.sh` runs unmodified),
   user `posv3stg`, own `posv3-staging-fpm.service` (`IPAddressDeny=any`, `IPAddressAllow=127.0.0.0/8`,
   `sendmail_path=/bin/false`, ProtectSystem=strict), Caddy on 127.0.0.1:18400, tailnet only through
   `tailscale serve --https=8444` → `https://ribs02.tail188e40.ts.net:8444/<slug>/`.
@@ -30,3 +30,15 @@ shop is open) → post-check → alert. **Rollback** job: `activate.sh <previous
 (activate.sh keeps 3 releases; add `core/<line>.previous`). Data rollback = the pre-promote snapshot, owner's word.
 
 Open owner decisions: soak length; a real shop joining canary; refresh allow-list.
+
+## Safety rules (PM review, 2026-11-17)
+**Backups are read-only to staging.** `deploy/staging-refresh.sh` only reads `/srv/data/backups/posv3` (`zstd -dc` into a
+temp file inside the staging tree, then a rename into place). It never deletes, moves, renames or writes anything under
+the backups; only staging copies (`tenants/<slug>/pos.sqlite*`, `.env`) are replaced. A shop's newest daily copy must be
+from today (Manila); if not, that shop fails loudly (`fail` in status.json, the old staging file stays, non-zero exit).
+Radiance ID is off in every staging shop whatever the copied `.env` says (`RADIANCE_ID=off`, and `RPOS_STAGING=1`
+forces it off in code); the sanitizer empties the Radiance ID cache tables and replaces every `!radiance-id` marker.
+Staging lives on `/srv/data/staging/posv3` (not the root LV). Staging deploys use the real `activate.sh` with
+`RPOS_STAGING_DEPLOY=1`, which skips the shops-closed guard only where `<home>/STAGING` exists, and leave
+`core/current.previous` for the Rollback job. The refresh unit, php-fpm and the staging scripts all run with
+`IPAddressDeny=any` / `IPAddressAllow=127.0.0.0/8`.
