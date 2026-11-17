@@ -666,6 +666,7 @@ impl Engine {
         for b in bad {
             tracing::warn!("pipeline run {run}: {b}");
         }
+        let (secrets, vars) = self.resolve_scoped(&row.pipeline, &row.src_repo).await;
         let mut state = RunState {
             run_id: run.to_string(),
             number: row.number,
@@ -675,8 +676,9 @@ impl Engine {
             steps: steps.iter().map(|s| s.run.clone()).collect(),
             cancelled: row.cancelled,
             untrusted_source: row.trigger == PR_TRIGGER,
+            vars,
         };
-        let actions = pl::plan(&def, &state, &self.cfg.secrets);
+        let actions = pl::plan(&def, &state, &secrets);
         let step_index: HashMap<&str, usize> = def.steps.keys().enumerate().map(|(i, k)| (k.as_str(), i)).collect();
         let mut new_rows: Vec<StepRow> = Vec::new();
         let mut dispatch: Vec<(String, NewJob)> = Vec::new();
@@ -946,6 +948,7 @@ impl Engine {
             steps: steps.iter().map(|s| s.run.clone()).collect(),
             cancelled: row.cancelled,
             untrusted_source: row.trigger == PR_TRIGGER,
+            vars: BTreeMap::new(),
         };
         let next = pl::rerun_failed(&state);
         let resets: Vec<(String, i64)> = next

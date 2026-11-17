@@ -13,6 +13,7 @@ pub mod pipeline;
 pub mod recover;
 pub mod runners;
 pub mod schedules;
+pub mod secrets;
 pub mod store;
 pub mod web;
 pub mod work;
@@ -26,5 +27,6 @@ pub use pipeline::{CommitStatus, PostFuture, PullRequest, StatusPoster, StatusSt
 pub use notices::DELIVER_JOB;
 pub use radiance_flow_proto::v1 as pb;
 pub use runners::sha256_hex;
+pub use secrets::SecretKey;
 pub use web::WebSession;
 pub use work::End;

@@ -147,3 +147,37 @@ on:
     and network errors after 1, 4 and 16 s; a report that still fails is tried again after 5 and 30 minutes, and
     `resume_runs` sweeps every PR run of the last 7 days whose status is behind at startup. A failed post never
     fails or delays the run.
+
+## 6. Secrets and variables (radiance-flow#21)
+Like GitHub Actions: set values once in the web app (**Secrets and variables** in the nav) and read them in a pipeline as
+`${{ secrets.NAME }}` and `${{ vars.NAME }}`. No hand-edited `.env` or plaintext secret file is needed.
+
+- **Setting them.** The owner opens Secrets and variables, picks a scope, then **New secret** / **New variable**. A secret
+  is write-only: the value field is a password input, never prefilled, and **Replace** asks for the whole new value.
+  Variables show their value. Staff can see names (and variables) but every change is owner-only. The API is the
+  `Secrets` service (`proto/radiance/flow/v1/secrets.proto`, gRPC and Connect): lists need the `monitor` scope, every
+  change the `admin` scope, and each change is in the audit log as `secret.create|replace|delete` /
+  `variable.create|replace|delete` with who and the `scope NAME`, never the value.
+- **Names** match `^[A-Z_][A-Z0-9_]{0,63}$`; they are accepted in any case, stored in capitals, and unique per scope
+  without regard to case (`tok` and `TOK` are the same name; `secrets.tok` and `secrets.TOK` read the same value).
+  A secret is at most 16 KiB, a variable 4096 bytes.
+- **Scopes:** `org`, `repo:<owner/name>` (the repository a `.flow` pipeline was loaded from, matched without regard to
+  case; for a pull request run, the base repository) and `pipeline:<name>`.
+- **Precedence**, first found wins: the pipeline's scope, then the run's repository, then `org`, then flow.toml's
+  `[secrets]` (**deprecated**, kept as the last fallback; variables have no flow.toml fallback). A secret that cannot be
+  decrypted (no key, wrong key) is left out and logged by name only; the step then fails with `unknown secret`.
+- **At rest** secrets are AES-256-GCM (`ring`) with a random 96-bit nonce per value; the associated data is
+  `scope|name`, so a ciphertext copied to another name or scope does not decrypt. The 32-byte key is 64 hex digits in a
+  file read once at start. `radiance-flow secrets-key new --out /etc/radiance-flow/secrets.key` writes one with mode
+  0600, never prints it and never overwrites a file. Keep a copy: without the key the saved secrets are unreadable.
+  Flow refuses a key file that group or others can read. Without any key, saving a secret is refused with a clear error
+  (and the page says so); variables still work.
+- **Key location** (`flow.toml`): `[secrets_store] key_file = "/etc/radiance-flow/secrets.key"`; or, with systemd
+  `LoadCredential=secrets-key:/etc/radiance-flow/secrets.key`, Flow reads `$CREDENTIALS_DIRECTORY/secrets-key` when
+  `key_file` is not set (see `deploy/radiance-flow.service`). A configured `key_file` that is missing or unreadable stops
+  the start. `radiance-flow doctor` reports whether the key loaded.
+- **Masking and pull requests are unchanged.** A rendered secret's value is in the job's `secrets_used` (to be masked);
+  `secrets.*` is refused in pull request runs except in the `env` of a `uses` step. `vars.*` is not secret: never
+  masked, and allowed in pull request runs; it follows the same placement rules as every template (not inside `run` text;
+  fine in `env`, `with` and pipeline `outputs`). An unknown `vars.X` fails the step with
+  `unknown variable`; validation checks the syntax of `vars.X` but cannot know which variables exist.

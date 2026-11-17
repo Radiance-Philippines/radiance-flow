@@ -744,6 +744,15 @@ mod tests {
     }
 
     #[test]
+    fn vars_are_known_to_validation() {
+        assert!(step("run: echo \"$R\"\nenv: { R: '${{ vars.region }}' }").is_empty());
+        assert!(step("uses: http\nwith: { url: 'https://x/${{ vars.region }}' }").is_empty());
+        assert!(errs("name: ok\nsteps:\n  a: { job: j }\noutputs:\n  r: '${{ vars.region }}'\n").is_empty());
+        assert!(has(&step("run: echo \"$R\"\nenv: { R: '${{ vars.1bad }}' }"), "unknown expression"));
+        assert!(has(&step("run: echo ${{ vars.region }}"), "can't contain"));
+    }
+
+    #[test]
     fn run_is_literal() {
         assert!(has(&step("run: echo ${{ params.p }}"), "can't contain"));
         assert!(has(&step("run: |\n  echo\n  echo ${{ secrets.t }}"), "can't contain"));

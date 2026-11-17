@@ -361,7 +361,7 @@ async fn schema_v4_adds_status_posted_to_an_existing_database() {
         // back to a v3 database: no status_posted
         let conn = rusqlite::Connection::open(&db).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 4);
+        assert!(v >= 4, "{v}");
         conn.execute_batch("ALTER TABLE pipeline_runs DROP COLUMN status_posted; PRAGMA user_version = 3;").unwrap();
         assert!(conn.prepare("SELECT status_posted FROM pipeline_runs").is_err());
     }
@@ -372,7 +372,7 @@ async fn schema_v4_adds_status_posted_to_an_existing_database() {
     drop(e);
     let conn = rusqlite::Connection::open(&db).unwrap();
     let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-    assert_eq!(v, 4);
+    assert_eq!(v, 5);
     let posted: i64 = conn.query_row("SELECT status_posted FROM pipeline_runs", [], |r| r.get(0)).unwrap();
     assert_eq!(posted, 0, "old rows start at 0");
     // the run's YAML snapshot column (v1) is what a pull request run carries

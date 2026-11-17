@@ -85,6 +85,12 @@ export const flow = {
             destroy: action('webhooks.outbound.destroy'),
         },
     },
+    secrets: {
+        index: route(() => '/secrets'),
+        put: action('secrets.put'),
+        destroy: action('secrets.destroy'),
+        variables: { put: action('variables.put'), destroy: action('variables.destroy') },
+    },
     events: route(() => '/events'),
     runners: {
         index: route(() => '/runners'),

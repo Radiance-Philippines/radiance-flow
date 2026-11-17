@@ -110,6 +110,10 @@ pub struct RunState {
     /// `run` / `uses` steps, never an approval, and renders `secrets.*` only into the `env` of a `uses` step.
     #[serde(default)]
     pub untrusted_source: bool,
+    /// `vars.*`: the variables in effect for this run (pipeline, then repository, then organisation scope), keyed by
+    /// upper-case name. Not secret.
+    #[serde(default)]
+    pub vars: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1117,7 +1121,44 @@ mod tests {
         assert_eq!(job.secrets_used, ["ghp_x"]);
     }
 
+    #[test]
+    fn store_secrets_are_found_by_upper_case_name_and_masked_and_vars_are_not() {
+        let d = def_of(
+            "name: p\nsteps:\n  c:\n    uses: checkout\n    env: { T: '${{ secrets.github }}', V: '${{ vars.region }}' }\n    with: { r: '${{ vars.REGION }}' }\n",
+        );
+        let mut s = st(vec![]);
+        s.vars = [("REGION".to_owned(), "manila".to_owned())].into();
+        // a store secret is keyed in upper case, flow.toml's keeps its case; the store wins
+        let secrets: BTreeMap<String, String> =
+            [("github".to_owned(), "from-toml".to_owned()), ("GITHUB".to_owned(), "from-store".to_owned())].into();
+        let acts = plan(&d, &s, &secrets);
+        let Action::Dispatch { job, .. } = &acts[1] else { panic!("{acts:?}") };
+        let p = job.payload.clone().unwrap();
+        assert_eq!(p["env"]["T"], "from-store");
+        assert_eq!((p["env"]["V"].as_str(), p["with"]["r"].as_str()), (Some("manila"), Some("manila")));
+        // the secret is masked, the variable is not, and a variable does not taint
+        assert_eq!(job.secrets_used, ["from-store"]);
+        assert!(!job.tainted);
+    }
+
+    #[test]
+    fn an_unknown_variable_fails_the_step_by_name() {
+        let d = def_of("name: p\nsteps:\n  c:\n    run: echo\n    env: { V: '${{ vars.nope }}' }\n");
+        let acts = plan(&d, &st(vec![]), &BTreeMap::new());
+        assert!(failed_with(&acts).contains("unknown variable `nope`"), "{acts:?}");
+    }
+
     // ---- pull request runs: unmerged code is untrusted ----
+
+    #[test]
+    fn variables_are_allowed_on_a_pull_request_run() {
+        let d = def_of("name: p\nsteps:\n  c:\n    run: echo\n    env: { V: '${{ vars.region }}' }\n");
+        let mut s = pr_state();
+        s.vars = [("REGION".to_owned(), "manila".to_owned())].into();
+        let acts = plan(&d, &s, &BTreeMap::new());
+        let Action::Dispatch { job, .. } = &acts[1] else { panic!("{acts:?}") };
+        assert_eq!(job.payload.as_ref().unwrap()["env"]["V"], "manila");
+    }
 
     fn pr_state() -> RunState {
         let mut s = st(vec![]);

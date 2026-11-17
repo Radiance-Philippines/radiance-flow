@@ -48,6 +48,8 @@ pub struct Config {
     pub machine_labels: Vec<String>,
     /// Pipeline `${{ secrets.x }}` values (masked in logs and outputs).
     pub secrets: BTreeMap<String, String>,
+    /// The key that encrypts the secrets saved in the database (none: they cannot be saved or read).
+    pub secret_key: Option<crate::secrets::SecretKey>,
     pub version: String,
     /// The base URL hooks are reached at (for Hook.url), e.g. <https://flow.radianceph.com>
     pub public_url: String,
@@ -80,6 +82,7 @@ impl Default for Config {
             timezone: "Asia/Manila".into(),
             machine_labels: vec!["machine".into(), "ribs02".into(), "store-vps".into()],
             secrets: BTreeMap::new(),
+            secret_key: None,
             version: env!("CARGO_PKG_VERSION").into(),
             public_url: String::new(),
         }

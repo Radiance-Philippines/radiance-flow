@@ -131,6 +131,15 @@ grpc_service!(pb::admin_server::Admin {
     close_alert(pb::AlertRef) -> pb::Empty => admin_close_alert;
 });
 
+grpc_service!(pb::secrets_server::Secrets {
+    list_secrets(pb::ListSecretsRequest) -> pb::ListSecretsResponse => secrets_list_secrets;
+    put_secret(pb::PutSecretRequest) -> pb::SecretEntry => secrets_put_secret;
+    delete_secret(pb::SecretRef) -> pb::Empty => secrets_delete_secret;
+    list_variables(pb::ListVariablesRequest) -> pb::ListVariablesResponse => secrets_list_variables;
+    put_variable(pb::PutVariableRequest) -> pb::Variable => secrets_put_variable;
+    delete_variable(pb::VariableRef) -> pb::Empty => secrets_delete_variable;
+});
+
 type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'static>>;
 
 grpc_service!(pb::events_server::Events {

@@ -52,6 +52,14 @@ fn check_secret(path: &Path, what: &str, problems: &mut Vec<String>) {
     }
 }
 
+/// `radiance-flow secrets-key new`: a new key file (0600, never overwritten). The key is not printed.
+pub fn secrets_key_new(out: &Path) -> Result<(), String> {
+    radiance_flow_core::SecretKey::write_new(out)?;
+    println!("wrote {} (mode 0600). The key is not shown. Keep a copy somewhere safe: without it the saved secrets can't be read.", out.display());
+    println!("flow.toml:\n[secrets_store]\nkey_file = \"{}\"", out.display());
+    Ok(())
+}
+
 pub fn doctor(config: &Path) -> Result<(), String> {
     let mut problems = Vec::new();
     let mut ok = Vec::new();
@@ -81,8 +89,9 @@ pub fn doctor(config: &Path) -> Result<(), String> {
     if let Some(p) = &flow.github_token_file {
         check_secret(p, "GitHub token", &mut problems);
     }
-    if let Err(e) = flow.engine_config() {
-        problems.push(e);
+    match flow.engine_config() {
+        Ok(c) => ok.push(if c.secret_key.is_some() { "secrets store key loaded".to_string() } else { "secrets store: no key (secrets can't be saved in the web app)".to_string() }),
+        Err(e) => problems.push(e),
     }
     if flow.db.exists() {
         match Connection::open_with_flags(&flow.db, OpenFlags::SQLITE_OPEN_READ_ONLY) {
