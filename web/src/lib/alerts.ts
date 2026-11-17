@@ -115,6 +115,34 @@ export async function resolveTarget(a: Alert, call: Call = api as Call): Promise
     }
 }
 
+const ZONED = /\bat (\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}) \(([A-Za-z_]+(?:\/[A-Za-z_+-]+)*)\)/g;
+const MANILA = 'Asia/Manila';
+
+/** How far `tz` is ahead of UTC at the instant `ms` */
+function offsetMs(ms: number, tz: string): number {
+    const parts = new Intl.DateTimeFormat('en-US', {
+        timeZone: tz,
+        hourCycle: 'h23',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+    }).formatToParts(new Date(ms));
+    const get = (t: string) => Number(parts.find((p) => p.type === t)?.value ?? 0);
+
+    return Date.UTC(get('year'), get('month') - 1, get('day'), get('hour'), get('minute'), get('second')) - Math.floor(ms / 1000) * 1000;
+}
+
+/** The instant when a wall clock in `tz` read y-m-d h:mi */
+export function zonedMs(y: number, mo: number, d: number, h: number, mi: number, tz: string): number {
+    const guess = Date.UTC(y, mo - 1, d, h, mi);
+    const first = guess - offsetMs(guess, tz);
+
+    return guess - offsetMs(first, tz);
+}
+
 const EPOCH_MS = /\b\d{13}\b/g;
 const EPOCH_S_AFTER_AT = /\bat (\d{10})\b/g;
 const JOB_REF = /\s*\(job [0-9A-Za-z]{26}\)/g;
@@ -126,6 +154,15 @@ const JOB_REF = /\s*\(job [0-9A-Za-z]{26}\)/g;
  */
 export function plainMessage(message?: string): string {
     return (message ?? '')
+        .replace(ZONED, (whole, y: string, mo: string, d: string, h: string, mi: string, tz: string) => {
+            try {
+                const at = when(zonedMs(Number(y), Number(mo), Number(d), Number(h), Number(mi), tz) / 1000);
+
+                return `at ${at}${tz === MANILA ? '' : ` (${tz})`}`;
+            } catch {
+                return whole;
+            }
+        })
         .replace(EPOCH_MS, (n) => when(Number(n) / 1000))
         .replace(EPOCH_S_AFTER_AT, (_, n: string) => `at ${when(Number(n))}`)
         .replace(JOB_REF, '');

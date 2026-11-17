@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useLocation } from 'react-router';
 import { Link } from '@/components/link';
 import {
@@ -42,6 +42,10 @@ const items = [
  * the screen scrolls sideways: the active tab is brought into view (centred, without moving the page, the way the
  * Pills strip does it) and a soft fade on the edge that has more tabs behind it says there is more.
  */
+/** Each page draws its own nav: where the strip was scrolled to is kept here so tabs don't jump from page to page */
+let keptScroll = 0;
+const FADE = 28;
+
 export function FlowNav() {
     const { pathname } = useLocation();
     const strip = useRef<HTMLElement>(null);
@@ -54,29 +58,45 @@ export function FlowNav() {
             return;
         }
 
+        keptScroll = el.scrollLeft;
+
         const left = el.scrollLeft > 4;
         const right = el.scrollLeft + el.clientWidth < el.scrollWidth - 4;
 
         setMore((m) => (m.left === left && m.right === right ? m : { left, right }));
     }, []);
 
+    // back where the strip was on the last page, before anything is painted
+    useLayoutEffect(() => {
+        if (strip.current) {
+            strip.current.scrollLeft = keptScroll;
+        }
+    }, []);
+
     useEffect(() => {
-        const centre = () => {
+        // only when the active tab is hidden (or under an edge fade): by the least that shows it
+        const reveal = () => {
             const el = strip.current;
             const on = el?.querySelector<HTMLElement>('[aria-current="page"]');
 
             if (el && on && el.scrollWidth > el.clientWidth) {
                 const s = el.getBoundingClientRect();
                 const o = on.getBoundingClientRect();
+                const behind = s.left + FADE - o.left;
+                const beyond = o.right - (s.right - FADE);
 
-                el.scrollLeft += o.left + o.width / 2 - (s.left + s.width / 2);
+                if (behind > 0) {
+                    el.scrollLeft -= behind;
+                } else if (beyond > 0) {
+                    el.scrollLeft += beyond;
+                }
             }
 
             edges();
         };
 
-        centre();
-        void document.fonts?.ready.then(centre);
+        reveal();
+        void document.fonts?.ready.then(reveal);
         window.addEventListener('resize', edges);
 
         return () => window.removeEventListener('resize', edges);

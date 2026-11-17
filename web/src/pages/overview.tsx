@@ -8,6 +8,7 @@ import {
     Hourglass,
     Layers,
     List,
+    Lock,
     PlayCircle,
     Radio,
     TimerReset,
@@ -28,6 +29,7 @@ import {
     StateBadge,
     TilesSkeleton,
     useFlowLive,
+    useOwner,
 } from '@/components/flow/flow-ui';
 import type {
     Alert,
@@ -40,6 +42,13 @@ import { EmptyState } from '@/components/network-ui';
 import { LineChart, SERIES_COLORS } from '@/components/chart';
 import { uptime } from '@/components/radiance';
 import { Button } from '@/components/ui/button';
+import {
+    Dialog,
+    DialogContent,
+    DialogDescription,
+    DialogHeader,
+    DialogTitle,
+} from '@/components/ui/dialog';
 import { kindOf, plainMessage, QUEUE_PARAM } from '@/lib/alerts';
 import { cn } from '@/lib/utils';
 import type { Answer } from '@/components/flow/types';
@@ -187,12 +196,57 @@ function Throughput({ points }: { points: MetricPoint[] }) {
 
 const SHOWN = 5;
 
+const ALERT_COLUMNS: ColumnDef<Alert>[] = [
+    {
+        id: 'kind',
+        header: 'Alert',
+        cell: ({ row: { original: a } }) => (
+            <div className="flex min-w-0 flex-col">
+                <span className="font-medium">{kindOf(a.kind).label}</span>
+                <span className="text-xs text-muted-foreground">{a.subject}</span>
+            </div>
+        ),
+    },
+    {
+        id: 'message',
+        header: 'What happened',
+        cell: ({ row: { original: a } }) => (
+            <span className="block text-sm break-words whitespace-normal text-muted-foreground">
+                {plainMessage(a.message)}
+            </span>
+        ),
+    },
+    {
+        id: 'at',
+        header: 'When',
+        cell: ({ row: { original: a } }) => <span className="whitespace-nowrap">{fAgo(a.at)}</span>,
+    },
+    {
+        id: 'close',
+        header: '',
+        cell: ({ row: { original: a } }) => <AlertActions alert={a} />,
+    },
+];
+
+/** Staff see Close switched off; this says why in words anyone can read (a hover title is not enough on a phone) */
+function OwnerNote() {
+    if (useOwner()) {
+        return null;
+    }
+
+    return (
+        <p className="flex items-center gap-2 text-sm text-muted-foreground" data-test="alerts-owner-only">
+            <Lock className="size-4 shrink-0" /> Only the owner can close alerts.
+        </p>
+    );
+}
+
 const MARKED = 'bg-amber-500/15 ring-2 ring-amber-500/60 ring-inset';
 
 function Alerts({ alerts }: { alerts: Alert[] }) {
     // the alert whose detail is open (a sheet over the Overview, like a job's)
     const [open, setOpen] = useState<Alert | null>(null);
-    // "Show all N": the rest of the open alerts, in place (the nav's Alerts item is the way to the Alerts page)
+    // "Show all N": every open alert in a dialog, ten to a page (the nav's Alerts item is the way to the Alerts page)
     const [all, setAll] = useState(false);
 
     return (
@@ -212,13 +266,13 @@ function Alerts({ alerts }: { alerts: Alert[] }) {
                         variant="outline"
                         className="ml-auto"
                         data-test="alerts-all"
-                        onClick={() => setAll(!all)}
+                        onClick={() => setAll(true)}
                     >
-                        <List className="size-4" />{' '}
-                        {all ? `Show the first ${SHOWN}` : `Show all ${alerts.length}`}
+                        <List className="size-4" /> Show all {alerts.length}
                     </Button>
                 )}
             </h2>
+            {alerts.length > 0 && <OwnerNote />}
             {alerts.length === 0 ? (
                 <p className="flex items-center gap-2 text-sm text-muted-foreground">
                     <CheckCircle2 className="size-4 text-green-600" /> Nothing
@@ -227,7 +281,7 @@ function Alerts({ alerts }: { alerts: Alert[] }) {
                 </p>
             ) : (
                 <ul className="flex flex-col gap-2">
-                    {(all ? alerts : alerts.slice(0, SHOWN)).map((a) => (
+                    {alerts.slice(0, SHOWN).map((a) => (
                         <li
                             key={a.id}
                             className="flex flex-wrap items-start gap-x-3 gap-y-2 rounded-lg border bg-muted/40 p-3 text-sm sm:flex-nowrap"
@@ -260,6 +314,42 @@ function Alerts({ alerts }: { alerts: Alert[] }) {
                     ))}
                 </ul>
             )}
+            <Dialog open={all} onOpenChange={setAll}>
+                <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-[min(64rem,calc(100vw-2rem))]">
+                    <DialogHeader>
+                        <DialogTitle>All open alerts</DialogTitle>
+                        <DialogDescription>
+                            {alerts.length} open. Closing one removes it from this list. Pick one to see it in full.
+                        </DialogDescription>
+                    </DialogHeader>
+                    <OwnerNote />
+                    <DataTable
+                        rows={alerts}
+                        columns={ALERT_COLUMNS}
+                        getRowId={(a) => a.id}
+                        prefix="alerts_"
+                        perPage={10}
+                        search={false}
+                        noun={['alert', 'alerts']}
+                        onRowClick={(a) => {
+                            setAll(false);
+                            setOpen(a);
+                        }}
+                        empty={<p className="px-4 py-10 text-center text-sm text-muted-foreground">No open alerts.</p>}
+                        renderCard={(a) => (
+                            <div className="flex flex-col gap-1.5 rounded-xl border bg-card p-3 text-sm">
+                                <span className="font-medium">
+                                    {kindOf(a.kind).label}{' '}
+                                    <span className="font-normal text-muted-foreground">· {a.subject}</span>
+                                </span>
+                                <span className="text-muted-foreground [overflow-wrap:anywhere]">{plainMessage(a.message)}</span>
+                                <span className="text-xs text-muted-foreground">{fAgo(a.at)}</span>
+                                <AlertActions alert={a} />
+                            </div>
+                        )}
+                    />
+                </DialogContent>
+            </Dialog>
             <AlertSheet
                 id={open?.id ?? null}
                 known={open}
