@@ -42,8 +42,16 @@ fn has(bytes: &[u8], needle: &str) -> bool {
     bytes.windows(needle.len()).any(|w| w == needle.as_bytes())
 }
 
+/// Scans every file in the database directory (db, WAL, shm, whatever is there). Files can appear and vanish
+/// between the directory listing and the read (WAL/shm come and go), so a missing file or a failed listing
+/// entry is skipped; any other read error is a real failure.
 fn db_files_have(dir: &Path, needle: &str) -> bool {
-    std::fs::read_dir(dir).unwrap().any(|f| has(&std::fs::read(f.unwrap().path()).unwrap(), needle))
+    let entries = std::fs::read_dir(dir).unwrap();
+    entries.filter_map(Result::ok).any(|f| match std::fs::read(f.path()) {
+        Ok(bytes) => has(&bytes, needle),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => panic!("cannot read {}: {e}", f.path().display()),
+    })
 }
 
 async fn attempts(e: &Arc<Engine>, job: &str) -> Vec<pb::Attempt> {
