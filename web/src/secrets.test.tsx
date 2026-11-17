@@ -123,7 +123,7 @@ describe('Secrets and variables', () => {
         flow({ ...base, 'Secrets/ListSecrets': json({ secrets: [], page: { next: '', total: '0' } }) });
         open({ name: 'Dran', role: 'owner' });
 
-        expect(await screen.findByText(/Flow has no encryption key/)).toBeInTheDocument();
+        expect(await screen.findByText(/Secrets can’t be saved until Flow’s encryption key is set up/)).toBeInTheDocument();
         expect(screen.getByRole('button', { name: /new secret/i })).toBeDisabled();
     });
 
@@ -138,7 +138,7 @@ describe('Secrets and variables', () => {
         flow({ ...base, 'Secrets/ListSecrets': json({ code: 'internal', message: 'boom' }, 500) });
         open({ name: 'Dran', role: 'owner' });
 
-        expect(await screen.findAllByText(/Flow said no|Flow is unreachable/)).not.toHaveLength(0);
+        expect(await screen.findAllByText(/Flow couldn’t load this|Flow is unreachable/)).not.toHaveLength(0);
         expect(screen.getAllByRole('button', { name: /try again/i }).length).toBeGreaterThan(0);
     });
 });

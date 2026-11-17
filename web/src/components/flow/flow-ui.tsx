@@ -191,14 +191,20 @@ export function Unavailable({ answer }: { answer: FlowError }) {
         <Callout
             tone={answer.offline ? 'warn' : 'error'}
             icon={answer.offline ? WifiOff : AlertTriangle}
-            title={answer.offline ? 'Flow is unreachable' : 'Flow said no'}
+            title={answer.offline ? 'Flow is unreachable' : 'Flow couldn’t load this'}
             className="data-[offline=true]:border-dashed"
         >
             <p data-test={answer.offline ? 'flow-offline' : 'flow-error'}>
                 {answer.offline
                     ? 'Your browser can’t reach Flow right now, so there is nothing to show. Jobs already in Flow keep running; try again in a moment.'
-                    : answer.error}
+                    : 'Flow ran into a problem and could not load this. Try again in a moment; if it keeps happening, tell Radiance.'}
             </p>
+            {!answer.offline && answer.error !== '' && (
+                <details className="text-xs" data-test="flow-error-details">
+                    <summary className="cursor-pointer">Technical details</summary>
+                    <p className="mt-1 [overflow-wrap:anywhere]">{answer.error}</p>
+                </details>
+            )}
             <Button
                 size="sm"
                 variant="outline"

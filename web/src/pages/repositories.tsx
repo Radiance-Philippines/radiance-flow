@@ -20,6 +20,7 @@ import { Callout, EmptyState } from '@/components/network-ui';
 import { Button } from '@/components/ui/button';
 import { OWNER_ONLY_REASON } from '@/hooks/use-is-owner';
 import { router } from '@/lib/router';
+import { eventName } from '@/lib/words';
 import flow from '@/lib/routes';
 import { cn } from '@/lib/utils';
 
@@ -86,7 +87,7 @@ function AppCard({ app }: { app: GithubApp }) {
         ['App', `${app.name ?? app.slug} (id ${app.appId})`],
         ['Organisation', app.org || '—'],
         ['Installed on', `${num(app.installations)} installation${num(app.installations) === 1 ? '' : 's'}, ${num(app.repos)} repositories`],
-        ['Last delivery', num(app.lastEventAt) > 0 ? `${app.lastEvent ?? 'event'}, ${fAgo(app.lastEventAt)}` : 'none yet'],
+        ['Last delivery', num(app.lastEventAt) > 0 ? `${eventName(app.lastEvent)}, ${fAgo(app.lastEventAt)}` : 'none yet'],
         ['Webhook', app.webhookUrl ?? '—'],
     ];
 
@@ -181,7 +182,7 @@ const COLUMNS: ColumnDef<RepoSummary>[] = [
     {
         id: 'event',
         header: 'Last event',
-        cell: ({ row }) => (num(row.original.lastEventAt) > 0 ? `${row.original.lastEvent}, ${fAgo(row.original.lastEventAt)}` : '—'),
+        cell: ({ row }) => (num(row.original.lastEventAt) > 0 ? `${eventName(row.original.lastEvent)}, ${fAgo(row.original.lastEventAt)}` : '—'),
     },
 ];
 
@@ -280,7 +281,7 @@ export default function FlowRepositories({
                                             <span className="text-xs text-muted-foreground">
                                                 {num(r.pipelines)} saved pipelines
                                                 {r.lastRunState ? ` · last run ${fAgo(r.lastRunAt)}` : ''}
-                                                {num(r.lastEventAt) > 0 ? ` · last event ${r.lastEvent ?? ''}, ${fAgo(r.lastEventAt)}` : ''}
+                                                {num(r.lastEventAt) > 0 ? ` · last event ${eventName(r.lastEvent)}, ${fAgo(r.lastEventAt)}` : ''}
                                             </span>
                                         </Link>
                                     )}

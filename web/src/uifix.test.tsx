@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -6,6 +6,7 @@ import { AppRoutes } from '@/app';
 import { FlowNav } from '@/components/flow/flow-nav';
 import { setupOf } from '@/components/flow/github-types';
 import { kindOf, plainMessage } from '@/lib/alerts';
+import { eventName, fireOutcome } from '@/lib/words';
 import { resetConnection } from '@/lib/connection';
 import { MeProvider } from '@/lib/page-data';
 import { markSignedIn, resetSession, type Me } from '@/lib/session';
@@ -68,7 +69,19 @@ describe('friendly words', () => {
         expect(text).toMatch(/missed its run at \w{3}, \w{3} \d+, \d+:\d{2} (AM|PM)|missed its run at \w{3} \w{3} \d+/);
         expect(plainMessage('late at 1763424000')).not.toContain('1763424000');
         expect(plainMessage(`x failed for good (job ${JOB}): boom`)).toBe('x failed for good: boom');
-        expect(plainMessage('schedule n missed its run at 2026-11-17 02:00 (Asia/Manila) (Flow was down)')).toContain('2026-11-17 02:00');
+        // a time Flow wrote itself: plain local time, the zone only when it is not Manila
+        const manila = plainMessage('schedule n missed its run at 2026-11-16 02:00 (Asia/Manila) (Flow was down)');
+
+        expect(manila).toBe('schedule n missed its run at Mon, Nov 16, 2:00 AM (Flow was down)');
+        expect(plainMessage('missed at 2026-11-16 02:00 (UTC) (Flow was down)')).toBe('missed at Mon, Nov 16, 10:00 AM (UTC) (Flow was down)');
+    });
+
+    it('names events and schedule outcomes in plain words', () => {
+        expect(eventName('pull_request')).toBe('Pull request');
+        expect(eventName('push')).toBe('Push');
+        expect(eventName('some_new_event')).toBe('Some new event');
+        expect(fireOutcome('dispatched')).toBe('ran');
+        expect(fireOutcome('missed')).toBe('missed');
     });
 
     it('does not say "Last event" twice about a repository', () => {
@@ -104,6 +117,13 @@ describe('the Overview alerts', () => {
         await waitFor(() => expect(document.querySelector('[data-test="alert-row"] [data-test="alert-close"]')).toBeEnabled());
     });
 
+    it('tells staff in words, not just a hover title, that only the owner closes alerts', async () => {
+        flow(overview([alert(1)]));
+        open('/', staff);
+
+        expect(await screen.findByText('Only the owner can close alerts.')).toBeInTheDocument();
+    });
+
     it('uses the friendly kind and a readable message, never the raw kind or job id', async () => {
         flow(overview([alert(1), alert(2, { kind: 'schedule.missed', subject: 'nightly', message: 'schedule nightly missed its run at 1763424000000 (Flow was down)' })]));
         open('/', owner);
@@ -115,7 +135,7 @@ describe('the Overview alerts', () => {
         expect(document.body.textContent).not.toContain(JOB);
     });
 
-    it('shows "Show all N" only above five alerts and then lists them all in place', async () => {
+    it('shows "Show all N" only above five alerts and then lists them all in a dialog, ten to a page', async () => {
         flow(overview([alert(1), alert(2)]));
         const { unmount } = open('/', owner);
 
@@ -137,7 +157,12 @@ describe('the Overview alerts', () => {
         expect(all).toHaveTextContent('Show all 7');
         expect(document.querySelectorAll('[data-test="alert-row"]')).toHaveLength(5);
         await userEvent.click(all);
-        expect(document.querySelectorAll('[data-test="alert-row"]')).toHaveLength(7);
+
+        const dialog = await screen.findByRole('dialog');
+
+        expect(within(dialog).getByText('All open alerts')).toBeInTheDocument();
+        expect(within(dialog).getByText(/Showing 1.7 of 7 alerts/)).toBeInTheDocument();
+        expect(document.querySelectorAll('[data-test="alert-row"]')).toHaveLength(5);
     });
 
     it('has no search box on the queues table and marks the queue an alert links to', async () => {
@@ -263,9 +288,12 @@ describe('the secrets page words', () => {
         });
         open('/secrets', owner);
 
-        const hint = await screen.findByText('How to use in a pipeline:');
+        const hint = await screen.findByText('Using these in a pipeline');
+        const details = hint.closest('details');
 
-        expect(hint.closest('[data-test="how-to-use"]')).toHaveTextContent('${{ secrets.NAME }}');
+        // collapsed until opened
+        expect(details).not.toHaveAttribute('open');
+        expect(details).toHaveTextContent('${{ secrets.NAME }}');
         expect(screen.getByText(/The passwords, tokens and settings your pipelines can use/)).toBeInTheDocument();
     });
 });
@@ -291,7 +319,8 @@ describe('the Flow nav', () => {
 
         const nav = screen.getByRole('navigation', { name: 'Flow' });
 
-        await waitFor(() => expect(nav.scrollLeft).toBe(800));
+        // the least that shows the tab: its right edge (1000) clears the strip's right edge (300) less the fade
+        await waitFor(() => expect(nav.scrollLeft).toBe(728));
         // scrolled away from the start with more behind it: both edges fade once the scroll is reported
         nav.dispatchEvent(new Event('scroll'));
         await waitFor(() => expect(nav).toHaveAttribute('data-more-left', 'true'));

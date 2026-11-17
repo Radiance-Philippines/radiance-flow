@@ -46,6 +46,8 @@ import {
 import { Switch } from '@/components/ui/switch';
 import { Textarea } from '@/components/ui/textarea';
 import { OWNER_ONLY_REASON } from '@/hooks/use-is-owner';
+import { Link } from '@/components/link';
+import { fireOutcome } from '@/lib/words';
 import flow from '@/lib/routes';
 
 type Form = {
@@ -478,7 +480,7 @@ export default function FlowSchedules({
                 <div className="flex min-w-0 flex-col">
                     <span className="font-medium">{s.name}</span>
                     <span className="text-xs text-muted-foreground">
-                        {s.human || s.cron} · {s.timezone || 'Asia/Manila'}
+                        {s.human || `${s.cron} · ${s.timezone || 'Asia/Manila'}`}
                     </span>
                 </div>
             ),
@@ -509,7 +511,7 @@ export default function FlowSchedules({
                     <span>
                         {fAgo(s.lastAt)}{' '}
                         <span className="text-muted-foreground">
-                            ({s.lastStatus})
+                            ({fireOutcome(s.lastStatus)})
                         </span>
                     </span>
                 ) : (
@@ -586,6 +588,8 @@ export default function FlowSchedules({
         },
     ];
 
+    const target = schedules && !isError(schedules) ? schedules.data.find((s) => s.name === selected) : undefined;
+
     const fires: ColumnDef<Fire>[] = [
         {
             id: 'due',
@@ -600,16 +604,29 @@ export default function FlowSchedules({
         {
             id: 'outcome',
             header: 'Outcome',
-            cell: ({ row }) => row.original.outcome,
+            cell: ({ row }) => fireOutcome(row.original.outcome),
         },
         {
             id: 'ref',
             header: 'Job or run',
-            cell: ({ row }) => (
-                <span className="font-mono text-xs">
-                    {row.original.ref?.slice(-10) || '—'}
-                </span>
-            ),
+            cell: ({ row }) => {
+                const ref = row.original.ref;
+
+                if (!ref) {
+                    return '—';
+                }
+
+                // the schedule's own target by name; the link opens that job or run
+                const pipeline = target?.pipeline;
+                const href = pipeline ? flow.pipelines.runs.show.url({ id: ref }) : flow.jobs.show.url({ id: ref });
+                const name = pipeline ? `${pipeline}, run` : (target?.job?.name ?? 'job');
+
+                return (
+                    <Link href={href} className="text-sm underline-offset-2 hover:underline" onClick={(e) => e.stopPropagation()}>
+                        {name}
+                    </Link>
+                );
+            },
         },
         {
             id: 'state',
@@ -649,6 +666,7 @@ export default function FlowSchedules({
                     getRowId={(s) => s.name}
                     search={false}
                     noun={['schedule', 'schedules']}
+                    cardsBelow={900}
                     onRowClick={(s) =>
                         router.get(
                             flow.schedules.index.url({

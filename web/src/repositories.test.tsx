@@ -261,7 +261,7 @@ describe('the Repositories page', () => {
         flow({ 'Github/GetRepo': json({ code: 'not_found', message: 'repository No/such' }, 404) });
         open('/repositories/No/such', owner);
 
-        expect(await screen.findByText('Flow said no')).toBeInTheDocument();
+        expect(await screen.findByText('Flow couldn’t load this')).toBeInTheDocument();
         expect(screen.getByText(/repository No\/such/)).toBeInTheDocument();
     });
 });

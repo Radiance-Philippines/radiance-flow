@@ -17,6 +17,7 @@ import type { QualityRepo } from '@/components/flow/quality-types';
 import { Callout } from '@/components/network-ui';
 import { Pills } from '@/components/pills';
 import { router } from '@/lib/router';
+import { eventName } from '@/lib/words';
 import { Button } from '@/components/ui/button';
 import { SetupBadge } from '@/pages/repositories';
 import flow from '@/lib/routes';
@@ -189,7 +190,7 @@ export default function FlowRepository({
                                     <GitBranch className="size-3.5" /> {d.repo.defaultBranch || 'default branch not known yet'}
                                 </span>
                                 <span className="text-muted-foreground">
-                                    Last event: {num(d.repo.lastEventAt) > 0 ? `${d.repo.lastEvent}, ${fAgo(d.repo.lastEventAt)}` : 'none yet'}
+                                    Last event: {num(d.repo.lastEventAt) > 0 ? `${eventName(d.repo.lastEvent)}, ${fAgo(d.repo.lastEventAt)}` : 'none yet'}
                                 </span>
                                 {d.htmlUrl && (
                                     <Button size="sm" variant="outline" className="ml-auto" asChild>

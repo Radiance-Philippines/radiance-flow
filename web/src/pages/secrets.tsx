@@ -332,19 +332,30 @@ export default function FlowSecrets({ scope, tab: initial, secrets, variables, s
                 )
             }
         >
-            <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground" data-test="how-to-use">
-                <Info className="size-3.5 shrink-0" />
-                <span>How to use in a pipeline:</span>
-                <code className="rounded bg-muted px-1">{'${{ secrets.NAME }}'}</code>
-                <code className="rounded bg-muted px-1">{'${{ vars.NAME }}'}</code>
-            </p>
+            <details className="text-xs text-muted-foreground" data-test="how-to-use">
+                <summary className="flex cursor-pointer items-center gap-2">
+                    <Info className="size-3.5 shrink-0" /> Using these in a pipeline
+                </summary>
+                <p className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1">
+                    <span>Write them in a pipeline as</span>
+                    <code className="rounded bg-muted px-1">{'${{ secrets.NAME }}'}</code>
+                    <span>and</span>
+                    <code className="rounded bg-muted px-1">{'${{ vars.NAME }}'}</code>
+                </p>
+            </details>
             {!ready && (
                 <Callout tone="warn" icon={KeyRound} title="Secrets can’t be saved yet">
                     <p data-test="no-key">
-                        Flow has no encryption key. Variables work; to save secrets, the owner runs
-                        <code className="mx-1 rounded bg-muted px-1">radiance-flow secrets-key new</code>
-                        and sets <code className="mx-1 rounded bg-muted px-1">[secrets_store] key_file</code> in flow.toml.
+                        Secrets can’t be saved until Flow’s encryption key is set up. Radiance does this once on the server.
+                        Variables work in the meantime.
                     </p>
+                    <details className="text-xs">
+                        <summary className="cursor-pointer">Technical details</summary>
+                        <p className="mt-1">
+                            Run<code className="mx-1 rounded bg-muted px-1">radiance-flow secrets-key new</code>
+                            and set <code className="mx-1 rounded bg-muted px-1">[secrets_store] key_file</code> in flow.toml.
+                        </p>
+                    </details>
                 </Callout>
             )}
             {scopes === undefined ? (
