@@ -9,7 +9,9 @@ One small Rust service, on store-vps, that every Radiance app uses for:
 - **webhooks**, inbound and outbound;
 - **WebSocket live lines** for browsers.
 
-The admin view is at admin.radianceph.com → Flow.
+**Building an app that needs a queue, cron, events, live updates (chat, notifications), webhooks or CI/CD? Start
+with [docs/APPS.md](docs/APPS.md).** The web app is https://flow.radianceph.com (sign in through admin.radianceph.com →
+Open Flow).
 
 Owner's request and rulings: issue #1 (2026-11-16).
 

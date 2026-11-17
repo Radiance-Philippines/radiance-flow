@@ -5,7 +5,7 @@ The contract is `proto/radiance/flow/v1/*.proto`. It is the same contract over t
 | Who | Transport | Where |
 |---|---|---|
 | store-loco, machine runners, Rust apps | gRPC: binary protobuf over HTTP/2 (`crates/client`) | unix socket `/run/radiance-flow/grpc.sock`, or tailnet `100.115.18.3:50052` |
-| PHP on Hostinger (POS v3, the admin) | Connect unary: `POST /radiance.flow.v1.<Service>/<Method>`, proto3 JSON (no protobuf library, no Composer) | `https://live.radianceph.com:8443` after the hub swap |
+| PHP on Hostinger (POS v3, the admin) | Connect unary: `POST /radiance.flow.v1.<Service>/<Method>`, proto3 JSON (no protobuf library, no Composer) | `https://live.radianceph.com:8443` |
 | Browsers (POS v3 screens, the admin's Flow page) | WebSocket `/ws`, binary protobuf `ClientFrame` / `ServerFrame` (`live.proto`) | same host |
 
 ## 1. Connect JSON from PHP
