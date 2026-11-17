@@ -280,7 +280,7 @@ impl Engine {
     /// Fires every due schedule; returns when the next one is due.
     pub(crate) async fn fire_schedules(self: &Arc<Self>, now: i64) -> i64 {
         let mut due: Vec<(String, i64, &'static str)> = Vec::new();
-        let mut missed: Vec<(String, i64)> = Vec::new();
+        let mut missed: Vec<(String, i64, chrono_tz::Tz)> = Vec::new();
         let mut next = now + 60_000;
         {
             let mut st = self.st.lock();
@@ -290,7 +290,7 @@ impl Engine {
                     if m.spec.catch_up == CatchUp::Once as i32 && now - at <= window {
                         due.push((name.clone(), at, "caught-up"));
                     } else {
-                        missed.push((name.clone(), at));
+                        missed.push((name.clone(), at, m.tz));
                     }
                 }
                 if !m.spec.enabled || m.next_at <= 0 {
@@ -306,9 +306,11 @@ impl Engine {
                 }
             }
         }
-        for (name, at) in missed {
+        for (name, at, tz) in missed {
             self.record_fire(&name, at, now, "missed", String::new()).await;
-            self.raise_alert("schedule.missed", &name, &format!("schedule {name} missed its run at {at} (Flow was down)")).await;
+            // a time a person can read, in the schedule's own time zone (never the raw epoch number)
+            let when = chrono::DateTime::from_timestamp_millis(at).map_or_else(String::new, |t| format!(" at {} ({tz})", t.with_timezone(&tz).format("%Y-%m-%d %H:%M")));
+            self.raise_alert("schedule.missed", &name, &format!("schedule {name} missed its run{when} (Flow was down)")).await;
         }
         for (name, at, outcome) in due {
             if let Err(e) = self.fire(&name, at, outcome).await {
