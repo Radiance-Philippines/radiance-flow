@@ -546,11 +546,37 @@ impl Engine {
         if fresh {
             self.emit("flow.runs", "started", serde_json::json!({"id": rid.to_string(), "pipeline": name}));
             self.advance_run(rid).await?;
-            if pull_request {
+            if pull_request || trigger.starts_with("repo:") {
                 self.spawn_status(rid);
             }
         }
         self.get_run(&rid.to_string()).await
+    }
+
+    /// The secrets a run's steps may render: Flow's own, plus `github_app`, the GitHub App's installation token for the
+    /// run's repo (or the personal `github` secret when the App does not cover it). `github` itself becomes the
+    /// installation token only when no personal one is configured, so a pipeline that creates releases with the
+    /// personal token (the App only reads contents) keeps working until it is moved over on purpose.
+    async fn run_secrets(&self, repo: &str) -> BTreeMap<String, String> {
+        let mut secrets = self.cfg.secrets.clone();
+        let personal = secrets.get("github").cloned();
+        let token = match (self.repo_tokens(), repo.is_empty()) {
+            (Some(t), false) => t.token(repo).await,
+            _ => None,
+        };
+        match (token, personal) {
+            (Some(t), p) => {
+                if p.is_none() {
+                    secrets.insert("github".into(), t.clone());
+                }
+                secrets.insert("github_app".into(), t);
+            }
+            (None, Some(p)) => {
+                secrets.insert("github_app".into(), p);
+            }
+            (None, None) => {}
+        }
+        secrets
     }
 
     pub(crate) async fn advance_run_logged(self: &Arc<Self>, run: Id) {
@@ -676,7 +702,8 @@ impl Engine {
             cancelled: row.cancelled,
             untrusted_source: row.trigger == PR_TRIGGER,
         };
-        let actions = pl::plan(&def, &state, &self.cfg.secrets);
+        let secrets = self.run_secrets(&row.src_repo).await;
+        let actions = pl::plan(&def, &state, &secrets);
         let step_index: HashMap<&str, usize> = def.steps.keys().enumerate().map(|(i, k)| (k.as_str(), i)).collect();
         let mut new_rows: Vec<StepRow> = Vec::new();
         let mut dispatch: Vec<(String, NewJob)> = Vec::new();
@@ -854,7 +881,7 @@ impl Engine {
             self.outbound_event(kind, serde_json::json!({"id": run.to_string(), "pipeline": row.pipeline, "number": row.number, "outputs": outputs}));
             let _ = self.notices.send(crate::engine::Notice::ScheduleDone(run));
             self.run_locks.lock().remove(&run);
-            if row.trigger == PR_TRIGGER {
+            if row.trigger == PR_TRIGGER || row.trigger.starts_with("repo:") {
                 self.spawn_status(run);
             }
         } else {

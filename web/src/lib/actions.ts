@@ -76,6 +76,12 @@ const call = (method: Parameters<typeof api>[0], body: Data = {}): Promise<Answe
 const ACTIONS = ['approve', 'reject', 'pause', 'drain', 'resume', 'rotate_token', 'remove'];
 
 export const handlers: Record<string, Handler> = {
+    'github.refresh': async () => {
+        const r = await call('Github/Refresh');
+
+        return { message: `Read ${Number(r.repos ?? 0)} repositories from ${Number(r.installations ?? 0)} installation(s).` };
+    },
+
     'alerts.close': async (id) => {
         await call('Admin/CloseAlert', { id });
 

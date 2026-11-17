@@ -17,6 +17,8 @@ import FlowOverview from '@/pages/overview';
 import FlowPipeline from '@/pages/pipeline';
 import FlowPipelines from '@/pages/pipelines';
 import FlowRegister from '@/pages/register';
+import FlowRepositories from '@/pages/repositories';
+import FlowRepository from '@/pages/repository';
 import FlowRun from '@/pages/run';
 import FlowRunner from '@/pages/runner';
 import FlowRunners from '@/pages/runners';
@@ -221,6 +223,8 @@ export function AppRoutes() {
                 <Route path="pipelines/new" element={<FlowRoute loader={loaders.pipelineNew} page={FlowPipeline} />} />
                 <Route path="pipelines/:name" element={<FlowRoute loader={loaders.pipeline} page={FlowPipeline} />} />
                 <Route path="runs/:id" element={<FlowRoute loader={loaders.run} page={FlowRun} />} />
+                <Route path="repositories" element={<FlowRoute loader={loaders.repositories} page={FlowRepositories} />} />
+                <Route path="repositories/:owner/:name" element={<FlowRoute loader={loaders.repository} page={FlowRepository} />} />
                 <Route path="schedules" element={<FlowRoute loader={loaders.schedules} page={FlowSchedules} />} />
                 <Route path="webhooks" element={<FlowRoute loader={loaders.webhooks} page={FlowWebhooks} />} />
                 <Route path="events" element={<FlowRoute loader={loaders.events} page={FlowEvents} />} />

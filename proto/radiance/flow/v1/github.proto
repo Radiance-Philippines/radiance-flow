@@ -1,0 +1,107 @@
+// GitHub, as Flow sees it (issue #22): the GitHub App Flow created for the organisation, the repositories it is
+// installed on and how each one is set up. Additive: nothing else in the contract changes. The App's keys and
+// secrets are never part of any message here.
+syntax = "proto3";
+
+package radiance.flow.v1;
+
+import "radiance/flow/v1/common.proto";
+
+service Github {
+  rpc GetApp(Empty) returns (GithubApp);                        // monitor
+  rpc ListRepos(ListReposRequest) returns (ListReposResponse);  // monitor
+  rpc GetRepo(RepoRef) returns (RepoDetail);                    // monitor; asks GitHub for the open pull requests
+  rpc Refresh(Empty) returns (RefreshResponse);                 // admin: re-read installations and repositories
+}
+
+message GithubApp {
+  bool configured = 1;           // a GitHub App exists
+  int64 app_id = 2;
+  string slug = 3;
+  string name = 4;
+  string html_url = 5;           // the App's public page
+  string install_url = 6;        // https://github.com/apps/<slug>/installations/new
+  string settings_url = 7;       // where the organisation manages the App
+  string org = 8;                // where "Connect GitHub" creates it
+  string webhook_url = 9;
+  int64 created_at = 10;
+  int32 installations = 11;
+  int32 repos = 12;
+  string connect_url = 13;       // the owner's "Connect GitHub" address on this host
+  bool personal_token = 14;      // github_token_file is still set: the fallback for repos the App does not cover
+  int64 last_event_at = 15;      // the last delivery the App's webhook made
+  string last_event = 16;
+}
+
+message ListReposRequest {
+  string search = 1;
+  Page page = 2;
+}
+
+message RepoSummary {
+  string full_name = 1;
+  int64 installation_id = 2;
+  string account = 3;
+  string default_branch = 4;
+  int32 pipelines = 5;           // saved pipelines that come from this repo
+  int32 flow_files = 6;          // .flow/*.yml files seen at the last read; -1 = not read yet
+  int64 last_event_at = 7;       // the last delivery for this repo
+  string last_event = 8;
+  string last_run_state = 9;     // RunState name of the newest push run, or empty
+  int64 last_run_at = 10;
+}
+
+message ListReposResponse {
+  repeated RepoSummary repos = 1;
+  PageInfo page = 2;
+}
+
+message RepoRef {
+  string full_name = 1;
+}
+
+message RepoPipeline {
+  string name = 1;
+  string path = 2;
+  string sha = 3;
+  string ref = 4;
+  int64 updated_at = 5;
+}
+
+message RepoRun {
+  string id = 1;
+  string pipeline = 2;
+  int64 number = 3;
+  string state = 4;              // RunState name
+  string trigger = 5;
+  string sha = 6;
+  string ref = 7;
+  int64 created_at = 8;
+  int64 finished_at = 9;
+}
+
+message RepoPull {
+  int64 number = 1;
+  string title = 2;
+  string author = 3;
+  string url = 4;
+  string head_sha = 5;
+  string check_state = 6;        // none | running | passed | failed: Flow's runs on the head commit
+  repeated RepoRun runs = 7;
+}
+
+message RepoDetail {
+  RepoSummary repo = 1;
+  repeated RepoPipeline pipelines = 2;
+  repeated RepoRun runs = 3;     // the newest push runs (the default branch's when it is known)
+  repeated RepoPull pulls = 4;   // open pull requests, newest first (at most 20)
+  string pulls_error = 5;        // why the pull requests could not be read
+  string flow_error = 6;         // why .flow could not be read
+  repeated string flow_paths = 7;  // .flow/*.yml at the default branch
+  string html_url = 8;
+}
+
+message RefreshResponse {
+  int32 installations = 1;
+  int32 repos = 2;
+}

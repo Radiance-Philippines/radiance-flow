@@ -60,11 +60,11 @@ pub struct Hooks {
     buckets: Mutex<HashMap<String, (f64, Instant)>>,
 }
 
-fn reply(status: StatusCode, body: serde_json::Value) -> Response {
+pub(crate) fn reply(status: StatusCode, body: serde_json::Value) -> Response {
     (status, [(axum::http::header::CONTENT_TYPE, "application/json")], body.to_string()).into_response()
 }
 
-fn hex_hmac(secret: &str, parts: &[&[u8]]) -> String {
+pub(crate) fn hex_hmac(secret: &str, parts: &[&[u8]]) -> String {
     let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
     let mut ctx = hmac::Context::with_key(&key);
     for p in parts {
@@ -78,7 +78,7 @@ pub fn eq(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-fn header<'a>(h: &'a HeaderMap, name: &str) -> &'a str {
+pub(crate) fn header<'a>(h: &'a HeaderMap, name: &str) -> &'a str {
     h.get(name).and_then(|v| v.to_str().ok()).unwrap_or("")
 }
 
@@ -257,7 +257,7 @@ impl Hooks {
     }
 
     /// A GitHub push for a repo hook: the pipelines in `.flow/` at the pushed commit, then the ones `on.push` asks.
-    async fn repo_push(&self, repo: &str, body: &serde_json::Value) -> Result<String, Error> {
+    pub(crate) async fn repo_push(&self, repo: &str, body: &serde_json::Value) -> Result<String, Error> {
         let gh = self.github.as_ref().ok_or_else(|| Error::Unavailable("no GitHub token configured".into()))?;
         let full = body.pointer("/repository/full_name").and_then(|v| v.as_str()).unwrap_or("");
         if !full.eq_ignore_ascii_case(repo) {
@@ -269,6 +269,11 @@ impl Hooks {
             return Ok(String::new()); // a deleted branch
         }
         let files = gh.flow_files(repo, sha).await?;
+        // what the Repositories page shows as "no .flow folder yet": the default branch's last push says
+        let default = body.pointer("/repository/default_branch").and_then(|v| v.as_str()).unwrap_or("");
+        if default.is_empty() || git_ref == format!("refs/heads/{default}") {
+            let _ = self.engine.gh_set_flow_files(repo, files.len() as i64).await;
+        }
         let results = self.engine.sync_repo(repo, git_ref, sha, files, body.clone()).await?;
         let mut started = Vec::new();
         let mut failed = Vec::new();
@@ -289,7 +294,7 @@ impl Hooks {
     /// A GitHub pull request for a repo hook: the pipelines in `.flow/` at the head commit whose `on.pull_request` asks
     /// for the base branch run as untrusted pre-merge CI. The changed paths are only fetched when a pipeline filters
     /// on them, and a failed or incomplete list means "run".
-    async fn repo_pull_request(&self, pr: &PullRequest, body: &serde_json::Value) -> Result<String, Error> {
+    pub(crate) async fn repo_pull_request(&self, pr: &PullRequest, body: &serde_json::Value) -> Result<String, Error> {
         let gh = self.github.as_ref().ok_or_else(|| Error::Unavailable("no GitHub token configured".into()))?;
         let files = gh.flow_files(&pr.repo, &pr.head_sha).await?;
         let filters = files.iter().any(|(_, y)| {

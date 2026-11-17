@@ -100,6 +100,13 @@ grpc_service!(pb::pipelines_server::Pipelines {
     cancel(pb::RunRef) -> pb::PipelineRun => pipelines_cancel;
 });
 
+grpc_service!(pb::github_server::Github {
+    get_app(pb::Empty) -> pb::GithubApp => github_get_app;
+    list_repos(pb::ListReposRequest) -> pb::ListReposResponse => github_list_repos;
+    get_repo(pb::RepoRef) -> pb::RepoDetail => github_get_repo;
+    refresh(pb::Empty) -> pb::RefreshResponse => github_refresh;
+});
+
 grpc_service!(pb::schedules_server::Schedules {
     put(pb::Schedule) -> pb::Schedule => schedules_put;
     get(pb::ScheduleRef) -> pb::Schedule => schedules_get;
