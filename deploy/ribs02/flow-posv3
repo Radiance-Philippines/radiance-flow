@@ -7,15 +7,17 @@
 #   flow-posv3 refresh                               AS posv3stg: start posv3-staging-refresh.service → outputs counts
 #   flow-posv3 check                                 AS posv3stg: start posv3-staging-check.service → outputs ok, failed
 # The units (ribs02-base staging/posv3) do the work with no network but loopback; this wrapper never runs code from
-# the staging tree (real shop data runs there). `systemctl start` also exits 0 when a unit's condition skipped it, so
-# every mode checks ConditionResult and the file the unit writes instead of trusting the exit code.
+# the staging tree (real shop data runs there). `systemctl start` also exits 0 when a unit was skipped, so every mode checks
+# what the unit leaves behind (core/current, a new status.json, a new check.json), never the unit's properties: systemd
+# unloads a finished oneshot unit, after which `systemctl show` reports defaults (ConditionResult=no, timestamps 0).
 set -euo pipefail
 ROOT=/srv/data/staging/posv3
 IN=/srv/data/staging/posv3-incoming
 REPO=Radiance-Philippines/radiance-pos
 die() { echo "✗ $*" >&2; exit 2; }
 [[ -n "${FLOW_OUTPUT:-}" ]] || die "FLOW_OUTPUT is not set (run this through the Flow worker)"
-ran() { [[ "$(systemctl show -p ConditionResult --value "$1")" == yes ]] || die "$1 did not run (its condition was not met)"; }
+# start <unit>: the unit's exit status (each mode then checks what the unit wrote)
+start() { sudo -n /usr/bin/systemctl start "$1"; }
 fresh() { [[ -r "$1" && $(stat -c %Y "$1") -ge $2 ]]; }
 
 case "${1:-}" in
@@ -50,8 +52,7 @@ case "${1:-}" in
         tar -xzf "$tgz" -C "$IN" --wildcards --strip-components=2 '*/deploy/staging-deploy.sh'
         [[ -f "$IN/staging-deploy.sh" ]] || die "the release has no deploy/staging-deploy.sh"
         printf 'TGZ=%s\nREL=%s\n' "$tgz" "$rel" > "$IN/next.env.new" && mv -f "$IN/next.env.new" "$IN/next.env"
-        sudo -n /usr/bin/systemctl start posv3-staging-deploy.service || die "the staging deploy failed (journalctl -u posv3-staging-deploy)"
-        ran posv3-staging-deploy.service
+        start posv3-staging-deploy.service || die "the staging deploy failed (journalctl -u posv3-staging-deploy)"
         live="$(basename "$(readlink "$ROOT/radiance-pos/core/current" 2>/dev/null || echo none)")"
         [[ "$live" == "$rel" ]] || die "staging runs $live after the deploy, not $rel (journalctl -u posv3-staging-deploy)"
         echo "› live on staging: $rel"
@@ -64,8 +65,7 @@ case "${1:-}" in
         st="$ROOT/status.json"
         started=$(date +%s)
         rc=0
-        sudo -n /usr/bin/systemctl start posv3-staging-refresh.service || rc=$?
-        ran posv3-staging-refresh.service
+        start posv3-staging-refresh.service || rc=$?
         fresh "$st" "$started" || die "no new $st (exit $rc): the refresh broke (journalctl -u posv3-staging-refresh)"
         jq -r '"refreshed=\([.shops[] | select(.ok)] | length)", "failed=\(.failed)", "release=\(.release)"' "$st" >> "$FLOW_OUTPUT"
         jq -r '.shops | to_entries[] | select(.value.ok | not) | "✗ \(.key): \(.value.error)"' "$st" >&2
@@ -77,8 +77,7 @@ case "${1:-}" in
         out="$ROOT/check.json"
         started=$(date +%s)
         rc=0
-        sudo -n /usr/bin/systemctl start posv3-staging-check.service || rc=$?
-        ran posv3-staging-check.service
+        start posv3-staging-check.service || rc=$?
         fresh "$out" "$started" || die "no new $out (exit $rc): the check broke (journalctl -u posv3-staging-check)"
         cat "$out"
         jq -r '"ok=\(.ok)", "failed=\(.failed)", "release=\(.release)"' "$out" >> "$FLOW_OUTPUT" || die "check.json is not JSON"
