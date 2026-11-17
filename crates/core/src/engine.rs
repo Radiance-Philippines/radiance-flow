@@ -89,6 +89,15 @@ impl Default for Config {
     }
 }
 
+/// Where a lease stands on secret masking (#24).
+pub(crate) enum MaskSlot {
+    /// The job was given no secret: nothing to hide.
+    None,
+    /// A recovered lease whose secrets are not looked up yet: output that arrives is held (memory only), not stored.
+    Pending(Vec<u8>),
+    Ready(crate::mask::StreamMask),
+}
+
 pub(crate) struct LeaseMem {
     pub fence: u64,
     pub token: String,
@@ -107,6 +116,7 @@ pub(crate) struct LeaseMem {
     pub setup: Vec<u8>,
     pub log: VecDeque<u8>,
     pub log_dirty: bool,
+    pub mask: MaskSlot,
 }
 
 pub(crate) struct JobMem {

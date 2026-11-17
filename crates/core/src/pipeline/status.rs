@@ -179,10 +179,12 @@ impl Engine {
         if (row.trigger != PR_TRIGGER && !push) || row.posted >= 2 || row.repo.is_empty() || row.sha.len() != 40 {
             return true;
         }
+        // nothing posted to GitHub may carry a secret value of the run (a step's error text can quote one)
+        let masker = crate::mask::Masker::new(self.run_secret_values(run).await.values());
         let base = if self.cfg.public_url.is_empty() { DEFAULT_URL } else { self.cfg.public_url.trim_end_matches('/') }.to_owned();
         // the GitHub App's Check Run, when it covers the repo
         if let Some(checks) = self.check_poster()
-            && let Some(done) = self.report_check(&*checks, run, &row, &base).await
+            && let Some(done) = self.report_check(&*checks, run, &row, &base, &masker).await
         {
             return done;
         }
@@ -212,7 +214,7 @@ impl Engine {
             sha: row.sha,
             state,
             context: format!("flow/{}", row.pipeline),
-            description,
+            description: masker.mask_str(&description),
             target_url: format!("{base}/runs/{run}"),
         };
         if let Err(e) = poster.post(&status).await {
@@ -235,7 +237,7 @@ impl Engine {
     /// The Check Run of a run: created `queued`, moved to `in_progress`, then `completed` with a conclusion, each step
     /// of that ladder posted once (the table `gh_check_runs` remembers where it got to, so a retry or a restart never
     /// repeats one). `None`: the GitHub App does not cover the repo (nothing was posted). `Some(false)`: a post failed.
-    async fn report_check(self: &Arc<Self>, checks: &dyn CheckPoster, run: Id, row: &Row, base: &str) -> Option<bool> {
+    async fn report_check(self: &Arc<Self>, checks: &dyn CheckPoster, run: Id, row: &Row, base: &str, masker: &crate::mask::Masker) -> Option<bool> {
         let (mut check_id, mut have) = match self.gh_check_of(run).await {
             Ok(Some((id, st))) => (Some(id), Some(st)),
             Ok(None) => (None, None),
@@ -264,6 +266,7 @@ impl Engine {
         }
         for status in ladder {
             let (title, summary) = check_text(row, status, conclusion);
+            let (title, summary) = (masker.mask_str(&title), masker.mask_str(&summary));
             let check = CheckRun {
                 repo: row.repo.clone(),
                 sha: row.sha.clone(),

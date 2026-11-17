@@ -11,9 +11,13 @@ use radiance_flow_proto::v1::{self as pb, AttemptState, JobState, ServerMessage,
 use rusqlite::params;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::engine::{ConnMem, Engine, LeaseMem, Notice, RunnerMem, State, Waiter};
+use crate::engine::{ConnMem, Engine, LeaseMem, MaskSlot, Notice, RunnerMem, State, Waiter};
 use crate::error::{Error, Result};
 use crate::id::Id;
+use crate::mask::{self, Masker, StreamMask};
+
+/// Output held for a recovered lease while its secrets are looked up (the rest is dropped, not stored).
+const MAX_HELD: usize = 1 << 20;
 
 /// How an attempt ended.
 #[derive(Debug, Clone)]
@@ -53,6 +57,8 @@ struct Pick {
     /// The "Set up job" section, also sent as the attempt's first live log lines.
     setup: String,
     target: Target,
+    /// The job spec with its secrets filled in, for a pipeline step's job (the stored spec holds placeholders).
+    spec: Option<pb::JobSpec>,
 }
 
 /// What the "Set up job" section says about a runner.
@@ -230,7 +236,11 @@ impl Engine {
                 })
                 .await;
             match saved {
-                Ok(cps) => self.send_picks(picks, cps),
+                Ok(cps) => {
+                    let mut picks = picks;
+                    self.arm_picks(&mut picks).await;
+                    self.send_picks(picks, cps);
+                }
                 Err(e) => {
                     tracing::error!("lease write failed, jobs go back to ready: {e}");
                     let now = self.now();
@@ -394,6 +404,7 @@ impl Engine {
             setup: setup.clone().into_bytes(),
             log: VecDeque::new(),
             log_dirty: true,
+            mask: MaskSlot::None,
         });
         let heavy = job.spec.heavy;
         let qname = job.spec.queue.clone();
@@ -426,6 +437,7 @@ impl Engine {
             first_wait,
             setup,
             target,
+            spec: None,
         })
     }
 
@@ -435,10 +447,13 @@ impl Engine {
         let mut logs = Vec::new();
         {
             let st = self.st.lock();
-            for (p, cp) in picks.into_iter().zip(checkpoints) {
+            for (mut p, cp) in picks.into_iter().zip(checkpoints) {
                 let Some(job) = st.jobs.get(&p.job) else { continue };
                 let mut j = self.job_proto(job);
                 j.checkpoint = cp;
+                if let Some(spec) = p.spec.take() {
+                    j.spec = Some(spec);
+                }
                 logs.push((p.job, p.setup.clone()));
                 events.push(serde_json::json!({"id": p.job.to_string(), "name": job.spec.name, "queue": job.spec.queue,
                     "state": "running", "attempt": p.number, "runner": p.runner}));
@@ -619,29 +634,55 @@ impl Engine {
         Ok((jid, l))
     }
 
-    /// A log chunk; the last 64 KB of each attempt are kept (saved every few seconds and at the end).
+    /// A log chunk; the last 64 KB of each attempt are kept (saved every few seconds and at the end). Secret values the
+    /// job was given are masked before the chunk is kept or emitted (a value split across two chunks too).
     pub fn log(&self, job: &str, lease: &str, data: &[u8]) -> Result<()> {
         let cap = self.cfg.log_tail_bytes;
         let (jid, text) = {
             let mut st = self.st.lock();
             let (jid, l) = Self::lease_ok(&mut st, job, lease)?;
-            l.log.extend(data.iter().copied());
-            while l.log.len() > cap {
-                l.log.pop_front();
+            let out = match &mut l.mask {
+                MaskSlot::None => data.to_vec(),
+                MaskSlot::Ready(m) => m.push(data),
+                MaskSlot::Pending(held) => {
+                    // the secrets of a recovered lease are not looked up yet: hold the bytes, in memory only
+                    if held.len() + data.len() <= MAX_HELD {
+                        held.extend_from_slice(data);
+                    }
+                    return Ok(());
+                }
+            };
+            if out.is_empty() {
+                return Ok(());
             }
-            l.log_dirty = true;
-            (jid, String::from_utf8_lossy(data).into_owned())
+            Self::keep_log(l, &out, cap);
+            (jid, String::from_utf8_lossy(&out).into_owned())
         };
         self.emit(&format!("flow.logs:{jid}"), "log", serde_json::json!({"id": jid.to_string(), "text": text}));
         Ok(())
+    }
+
+    fn keep_log(l: &mut LeaseMem, out: &[u8], cap: usize) {
+        l.log.extend(out.iter().copied());
+        while l.log.len() > cap {
+            l.log.pop_front();
+        }
+        l.log_dirty = true;
     }
 
     /// Outputs set while running (merged; the final result's outputs win).
     pub fn output(&self, job: &str, lease: &str, outputs: &std::collections::HashMap<String, String>) -> Result<()> {
         let mut st = self.st.lock();
         let (_, l) = Self::lease_ok(&mut st, job, lease)?;
+        let masker = match &l.mask {
+            MaskSlot::Ready(m) => Some(Arc::clone(m.masker())),
+            _ => None,
+        };
         for (k, v) in outputs {
-            l.outputs.insert(k.clone(), v.clone());
+            match &masker {
+                Some(m) => l.outputs.insert(m.mask_str(k), m.mask_str(v)),
+                None => l.outputs.insert(k.clone(), v.clone()),
+            };
         }
         Ok(())
     }
@@ -695,18 +736,24 @@ impl Engine {
         end: End,
         tail: Option<Vec<u8>>,
     ) -> Result<bool> {
+        self.arm_job(jid).await;
         let now = self.now();
         let cfg = &self.cfg;
         let mut cancel_msg: Option<(mpsc::Sender<ServerMessage>, pb::CancelJob)> = None;
-        let (write, notice, watch) = {
+        let (write, notice, watch, carry_text) = {
             let mut st = self.st.lock();
             let Some(job) = st.jobs.get_mut(&jid) else { return Ok(false) };
-            let Some(lease) = job.lease.take() else { return Ok(false) };
+            let Some(mut lease) = job.lease.take() else { return Ok(false) };
             if fence.is_some_and(|f| f != lease.fence) {
                 job.lease = Some(lease);
                 return Ok(false);
             }
             let runtime = now - lease.started;
+            // what the job was given is hidden from everything stored below; the held-back log tail is let go
+            let (masker, carry) = match &mut lease.mask {
+                MaskSlot::Ready(m) => (Some(Arc::clone(m.masker())), m.finish()),
+                _ => (None, Vec::new()),
+            };
             let (astate, error, mut outputs) = match &end {
                 End::Ok { outputs } => (AttemptState::Succeeded, String::new(), outputs.clone()),
                 End::Failed { error, .. } => (AttemptState::Failed, error.clone(), BTreeMap::new()),
@@ -714,9 +761,13 @@ impl Engine {
                 End::TimedOut => (AttemptState::TimedOut, format!("timed out after {} s", runtime / 1000), BTreeMap::new()),
                 End::Cancelled => (AttemptState::Cancelled, "cancelled".into(), BTreeMap::new()),
             };
+            let error = masker.as_ref().map_or_else(|| error.clone(), |m| m.mask_str(&error));
             // outputs set while running, then the result's (which win), capped at 64 KB in all
             let mut merged = lease.outputs.clone();
             merged.append(&mut outputs);
+            if let Some(m) = &masker {
+                merged = m.mask_map(&merged);
+            }
             let mut size = 0usize;
             merged.retain(|k, v| {
                 size += k.len() + v.len();
@@ -796,8 +847,10 @@ impl Engine {
             }
             self.metrics.lock().finished(&qname, &jname, &lease.runner_name, runtime, !ok, now);
             let mut log: Vec<u8> = lease.log.iter().copied().collect();
+            let carry_text = String::from_utf8_lossy(&carry).into_owned();
+            log.extend_from_slice(&carry);
             if let Some(t) = tail {
-                log = t;
+                log = masker.as_ref().map_or_else(|| t.clone(), |m| m.mask_bytes(&t));
                 if log.len() > cfg.log_tail_bytes {
                     log.drain(..log.len() - cfg.log_tail_bytes);
                 }
@@ -819,8 +872,11 @@ impl Engine {
             );
             let watch = serde_json::json!({"id": jid.to_string(), "name": jname, "queue": qname,
                 "state": state_name(new_state), "attempt": lease.number, "runner": lease.runner_name, "runtime_ms": runtime});
-            (write, if terminal { Some((new_state, batch, run)) } else { None }, watch)
+            (write, if terminal { Some((new_state, batch, run)) } else { None }, watch, carry_text)
         };
+        if !carry_text.is_empty() {
+            self.emit(&format!("flow.logs:{jid}"), "log", serde_json::json!({"id": jid.to_string(), "text": carry_text}));
+        }
         if let Some((tx, c)) = cancel_msg {
             let _ = tx.try_send(ServerMessage { msg: Some(Msg::Cancel(c)) });
         }
@@ -913,6 +969,128 @@ impl Engine {
             }
             Ok(())
         });
+    }
+}
+
+/// True when a job spec holds secret placeholders (a pipeline step that was given a secret).
+pub(crate) fn spec_has_secrets(spec: &pb::JobSpec) -> bool {
+    mask::has_sentinel(&String::from_utf8_lossy(&spec.payload)) || spec.params.values().any(|v| mask::has_sentinel(v))
+}
+
+/// The secret names a spec holds placeholders for.
+fn spec_secret_names(spec: &pb::JobSpec) -> Vec<String> {
+    let mut names = mask::sentinel_names(&String::from_utf8_lossy(&spec.payload));
+    for v in spec.params.values() {
+        names.extend(mask::sentinel_names(v));
+    }
+    names.sort();
+    names.dedup();
+    names
+}
+
+fn fill_json(v: &mut serde_json::Value, secrets: &BTreeMap<String, String>) {
+    match v {
+        serde_json::Value::String(s) => *s = mask::fill(s, secrets),
+        serde_json::Value::Array(a) => a.iter_mut().for_each(|x| fill_json(x, secrets)),
+        serde_json::Value::Object(o) => o.iter_mut().for_each(|(_, x)| fill_json(x, secrets)),
+        _ => {}
+    }
+}
+
+/// The spec as a runner gets it: the real values where the placeholders are.
+fn fill_spec(spec: &pb::JobSpec, secrets: &BTreeMap<String, String>) -> pb::JobSpec {
+    let mut out = spec.clone();
+    match serde_json::from_slice::<serde_json::Value>(&spec.payload) {
+        Ok(mut v) => {
+            fill_json(&mut v, secrets);
+            out.payload = serde_json::to_vec(&v).unwrap_or_default();
+        }
+        Err(_) => out.payload = mask::fill(&String::from_utf8_lossy(&spec.payload), secrets).into_bytes(),
+    }
+    for v in out.params.values_mut() {
+        *v = mask::fill(v, secrets);
+    }
+    out
+}
+
+impl Engine {
+    /// The mask for a job's secrets: only the values the job was actually given (the names its spec holds).
+    fn masker_for(spec: &pb::JobSpec, secrets: &BTreeMap<String, String>) -> Arc<Masker> {
+        Arc::new(Masker::new(spec_secret_names(spec).iter().filter_map(|n| secrets.get(n))))
+    }
+
+    /// Before jobs go out: a pipeline step's job gets its real secret values here (they are never stored), and its lease
+    /// gets the mask that hides those values in everything the attempt writes.
+    async fn arm_picks(self: &Arc<Self>, picks: &mut [Pick]) {
+        let mut todo: Vec<(usize, Id, Arc<pb::JobSpec>)> = Vec::new();
+        {
+            let st = self.st.lock();
+            for (i, p) in picks.iter().enumerate() {
+                if let Some(j) = st.jobs.get(&p.job)
+                    && let Some(run) = j.run
+                    && spec_has_secrets(&j.spec)
+                {
+                    todo.push((i, run, Arc::clone(&j.spec)));
+                }
+            }
+        }
+        for (i, run, spec) in todo {
+            let secrets = self.run_secret_values(run).await;
+            let masker = Self::masker_for(&spec, &secrets);
+            let filled = fill_spec(&spec, &secrets);
+            let (job, fence) = (picks[i].job, picks[i].fence);
+            {
+                let mut st = self.st.lock();
+                if let Some(l) = st.jobs.get_mut(&job).and_then(|j| j.lease.as_mut()).filter(|l| l.fence == fence) {
+                    l.mask = MaskSlot::Ready(StreamMask::new(masker));
+                }
+            }
+            picks[i].spec = Some(filled);
+        }
+    }
+
+    /// Looks up the secrets of one recovered lease whose mask is still pending (a restart), then lets through what
+    /// the runner sent meanwhile, masked. Does nothing for a lease that has a mask or needs none.
+    pub(crate) async fn arm_job(self: &Arc<Self>, job: Id) {
+        let todo = {
+            let st = self.st.lock();
+            st.jobs.get(&job).and_then(|j| match (&j.lease, j.run) {
+                (Some(l), Some(run)) if matches!(l.mask, MaskSlot::Pending(_)) => Some((run, Arc::clone(&j.spec), l.fence)),
+                _ => None,
+            })
+        };
+        let Some((run, spec, fence)) = todo else { return };
+        let secrets = self.run_secret_values(run).await;
+        let masker = Self::masker_for(&spec, &secrets);
+        let cap = self.cfg.log_tail_bytes;
+        let text = {
+            let mut st = self.st.lock();
+            let Some(l) = st.jobs.get_mut(&job).and_then(|j| j.lease.as_mut()).filter(|l| l.fence == fence) else { return };
+            let MaskSlot::Pending(held) = std::mem::replace(&mut l.mask, MaskSlot::None) else { return };
+            let mut m = StreamMask::new(Arc::clone(&masker));
+            let out = m.push(&held);
+            l.mask = MaskSlot::Ready(m);
+            // what was reported before the mask existed (outputs set while running) is hidden now too
+            l.outputs = masker.mask_map(&l.outputs);
+            if out.is_empty() {
+                return;
+            }
+            Self::keep_log(l, &out, cap);
+            String::from_utf8_lossy(&out).into_owned()
+        };
+        self.emit(&format!("flow.logs:{job}"), "log", serde_json::json!({"id": job.to_string(), "text": text}));
+    }
+
+    /// After a restart: every recovered lease that needs a mask gets one (the engine does it as it starts).
+    #[doc(hidden)]
+    pub async fn arm_recovered(self: &Arc<Self>) {
+        let pending: Vec<Id> = {
+            let st = self.st.lock();
+            st.jobs.iter().filter(|(_, j)| j.lease.as_ref().is_some_and(|l| matches!(l.mask, MaskSlot::Pending(_)))).map(|(id, _)| *id).collect()
+        };
+        for id in pending {
+            self.arm_job(id).await;
+        }
     }
 }
 

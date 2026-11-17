@@ -8,6 +8,7 @@ pub mod events;
 pub mod github;
 pub mod id;
 pub mod jobs;
+pub mod mask;
 pub mod metrics;
 pub mod notices;
 pub mod pipeline;

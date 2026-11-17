@@ -635,6 +635,7 @@ async fn steps_get_the_installation_token_as_github_app_and_as_github_only_witho
     let run = e.runs().await.remove(0);
     let job = e.engine.get_job(&run.steps[0].job_id).await.unwrap().job.unwrap();
     let payload = String::from_utf8_lossy(&job.spec.unwrap().payload).into_owned();
-    assert!(payload.contains("ghs_1"), "the step's env carries the installation token: {payload}");
-    assert_eq!(payload.matches("ghs_1").count(), 2, "both secrets.github and secrets.github_app");
+    // the stored spec never holds the token (#24): it holds placeholders that the lease fills in, so the runner gets it
+    assert!(!payload.contains("ghs_1"), "a token is never stored: {payload}");
+    assert!(payload.contains("flow-secret:github\u{27e7}") && payload.contains("flow-secret:github_app\u{27e7}"), "both secrets.github and secrets.github_app: {payload}");
 }

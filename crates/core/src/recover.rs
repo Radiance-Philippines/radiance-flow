@@ -8,7 +8,8 @@ use prost::Message;
 use radiance_flow_proto::v1::{self as pb, JobSpec, JobState};
 use rusqlite::params;
 
-use crate::engine::{Engine, JobMem, LeaseMem, RunnerMem, State};
+use crate::engine::{Engine, JobMem, LeaseMem, MaskSlot, RunnerMem, State};
+use crate::work::spec_has_secrets;
 use crate::error::Result;
 use crate::id::Id;
 use crate::jobs::id_col;
@@ -235,6 +236,8 @@ pub(crate) fn load(e: &Arc<Engine>) -> Result<()> {
                         setup: Vec::new(),
                         log: Default::default(),
                         log_dirty: false,
+                        // a pipeline step's secrets are looked up again once the engine starts (`arm_recovered`)
+                        mask: if run.is_some() && spec_has_secrets(&spec) { MaskSlot::Pending(Vec::new()) } else { MaskSlot::None },
                     });
                     let heavy = spec.heavy;
                     st.jobs.insert(id, mem);

@@ -579,6 +579,26 @@ impl Engine {
         (secrets, vars)
     }
 
+    /// The secret values in effect for a run (by name), looked up when its job goes out: the store, flow.toml and the
+    /// GitHub token. Empty when the run is gone.
+    pub(crate) async fn run_secret_values(self: &Arc<Self>, run: Id) -> BTreeMap<String, String> {
+        let row = self
+            .store
+            .read(move |c| {
+                c.query_row("SELECT pipeline, src_repo FROM pipeline_runs WHERE id = ?1", [run.to_bytes()], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .optional()
+            })
+            .await
+            .ok()
+            .flatten();
+        match row {
+            Some((pipeline, repo)) => self.run_secrets(&pipeline, &repo).await.0,
+            None => BTreeMap::new(),
+        }
+    }
+
     pub(crate) async fn advance_run_logged(self: &Arc<Self>, run: Id) {
         if let Err(e) = self.advance_run(run).await {
             tracing::warn!("pipeline run {run}: {e}");
@@ -587,6 +607,8 @@ impl Engine {
 
     pub(crate) async fn resume_runs(self: &Arc<Self>) {
         self.refan().await;
+        // leases that survived a restart get their secret masks back before anything else happens
+        self.arm_recovered().await;
         let runs = self
             .store
             .read(|c| {
@@ -704,7 +726,10 @@ impl Engine {
             untrusted_source: row.trigger == PR_TRIGGER,
             vars,
         };
-        let actions = pl::plan(&def, &state, &secrets);
+        // the planner renders placeholders, not secret values: a job spec is stored in the database, a secret never is
+        // (the value is put in when the job goes to a runner, see `Engine::arm_picks`)
+        let shadow: BTreeMap<String, String> = secrets.keys().map(|k| (k.clone(), crate::mask::sentinel(k))).collect();
+        let actions = pl::plan(&def, &state, &shadow);
         let step_index: HashMap<&str, usize> = def.steps.keys().enumerate().map(|(i, k)| (k.as_str(), i)).collect();
         let mut new_rows: Vec<StepRow> = Vec::new();
         let mut dispatch: Vec<(String, NewJob)> = Vec::new();
@@ -767,7 +792,9 @@ impl Engine {
                     ));
                 }
                 Action::AwaitApproval { key } => approvals.push(key.clone()),
-                Action::Finish { succeeded, outputs } => finish = Some((*succeeded, outputs.clone())),
+                Action::Finish { succeeded, outputs } => {
+                    finish = Some((*succeeded, outputs.iter().map(|(k, v)| (k.clone(), crate::mask::scrub_sentinels(v))).collect()));
+                }
                 Action::Skip { .. } | Action::FailStep { .. } => {}
             }
         }

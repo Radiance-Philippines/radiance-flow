@@ -137,6 +137,11 @@ is set (outputs that came from a Hostinger HTTPS runner), or a matrix value that
 `secrets_used` lists the secret **values** that were rendered into the job (sorted, empty values left out) so the
 engine can mask them in logs. Don't log a `RenderedJob`.
 
+Flow's engine (crates/core, `mask.rs`, issue #24) hands `plan` placeholders (`\u27e6flow-secret:NAME\u27e7`) instead of the
+values, so a stored job spec never holds a secret; the real value is put in when the job goes to a runner, and every
+value it was given is replaced by `***` in log chunks (also across chunk boundaries), the output tail, outputs, errors
+and check-run text. Values under 4 bytes are not masked; only the exact value is (not a base64 or URL-encoded copy).
+
 ## Validation
 
 `validate` returns every error it finds (empty = valid): names and ids, `needs` that point nowhere, duplicate
