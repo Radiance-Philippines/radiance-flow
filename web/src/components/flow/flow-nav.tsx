@@ -1,3 +1,4 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useLocation } from 'react-router';
 import { Link } from '@/components/link';
 import {
@@ -15,6 +16,7 @@ import {
 } from 'lucide-react';
 import { motion } from 'motion/react';
 import flow from '@/lib/routes';
+import { cn } from '@/lib/utils';
 
 const items = [
     {
@@ -35,14 +37,64 @@ const items = [
     { title: 'Live lines', href: flow.liveLines(), icon: Activity },
 ];
 
-/** The Flow section's screens, as one row of tabs under the heading (the Servers section's pattern). */
+/**
+ * The Flow section's screens, as one row of tabs under the heading (the Servers section's pattern). A row wider than
+ * the screen scrolls sideways: the active tab is brought into view (centred, without moving the page, the way the
+ * Pills strip does it) and a soft fade on the edge that has more tabs behind it says there is more.
+ */
 export function FlowNav() {
     const { pathname } = useLocation();
+    const strip = useRef<HTMLElement>(null);
+    const [more, setMore] = useState({ left: false, right: false });
+
+    const edges = useCallback(() => {
+        const el = strip.current;
+
+        if (!el) {
+            return;
+        }
+
+        const left = el.scrollLeft > 4;
+        const right = el.scrollLeft + el.clientWidth < el.scrollWidth - 4;
+
+        setMore((m) => (m.left === left && m.right === right ? m : { left, right }));
+    }, []);
+
+    useEffect(() => {
+        const centre = () => {
+            const el = strip.current;
+            const on = el?.querySelector<HTMLElement>('[aria-current="page"]');
+
+            if (el && on && el.scrollWidth > el.clientWidth) {
+                const s = el.getBoundingClientRect();
+                const o = on.getBoundingClientRect();
+
+                el.scrollLeft += o.left + o.width / 2 - (s.left + s.width / 2);
+            }
+
+            edges();
+        };
+
+        centre();
+        void document.fonts?.ready.then(centre);
+        window.addEventListener('resize', edges);
+
+        return () => window.removeEventListener('resize', edges);
+    }, [pathname, edges]);
 
     return (
         <nav
+            ref={strip}
             aria-label="Flow"
-            className="-mx-1 flex max-w-full gap-1 overflow-x-auto rounded-lg bg-muted p-1 sm:mx-0 sm:w-fit"
+            onScroll={edges}
+            data-more-left={more.left || undefined}
+            data-more-right={more.right || undefined}
+            className={cn(
+                '-mx-1 flex max-w-full gap-1 overflow-x-auto rounded-lg bg-muted p-1 sm:mx-0 sm:w-fit',
+                more.left && more.right && '[mask-image:linear-gradient(to_right,transparent,#000_1.5rem,#000_calc(100%-1.5rem),transparent)]',
+                more.left && !more.right && '[mask-image:linear-gradient(to_right,transparent,#000_1.5rem)]',
+                !more.left && more.right && '[mask-image:linear-gradient(to_left,transparent,#000_1.5rem)]',
+            )}
         >
             {items.map((item) => {
                 const active = item.exact

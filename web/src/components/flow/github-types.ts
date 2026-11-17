@@ -100,5 +100,5 @@ export function setupOf(r: RepoSummary): { tone: 'ok' | 'warn' | 'idle'; label: 
         return { tone: 'idle', label: 'No event yet', detail: 'GitHub has not sent anything for this repo yet.' };
     }
 
-    return { tone: 'ok', label: 'Webhook OK', detail: `Last event: ${r.lastEvent ?? 'event'}` };
+    return { tone: 'ok', label: 'Webhook OK', detail: 'GitHub is sending this repository’s events to Flow.' };
 }

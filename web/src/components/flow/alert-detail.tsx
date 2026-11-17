@@ -24,8 +24,9 @@ import {
 } from '@/components/ui/sheet';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Callout } from '@/components/network-ui';
+import { OWNER_ONLY_REASON } from '@/hooks/use-is-owner';
 import { api, plain } from '@/lib/api';
-import { kindOf, resolveTarget, type Target } from '@/lib/alerts';
+import { kindOf, plainMessage, resolveTarget, type Target } from '@/lib/alerts';
 import { onReload, router } from '@/lib/router';
 import flow from '@/lib/routes';
 import { cn } from '@/lib/utils';
@@ -59,7 +60,7 @@ export function AlertKind({ kind, className }: { kind?: string; className?: stri
     );
 }
 
-/** Close (open alert) or Reopen (closed alert): owner only, nothing at all for staff */
+/** Close (open alert) or Reopen (closed alert): owner only; staff see the button switched off, with the reason */
 export function AlertActions({
     alert,
     size = 'sm',
@@ -72,9 +73,7 @@ export function AlertActions({
     const owner = useOwner();
     const [busy, setBusy] = useState(false);
 
-    if (!owner) {
-        return null;
-    }
+    const reason = owner ? undefined : OWNER_ONLY_REASON;
 
     const run = (url: string) =>
         router.post(url, {}, { preserveScroll: true, only: ['data'], onStart: () => setBusy(true), onFinish: () => setBusy(false), onSuccess: onDone });
@@ -83,7 +82,8 @@ export function AlertActions({
         <Button
             size={size}
             variant="outline"
-            disabled={busy}
+            disabled={!owner || busy}
+            title={reason}
             data-test="alert-close"
             onClick={(e) => {
                 e.stopPropagation();
@@ -96,7 +96,8 @@ export function AlertActions({
         <Button
             size={size}
             variant="outline"
-            disabled={busy}
+            disabled={!owner || busy}
+            title={reason}
             data-test="alert-reopen"
             onClick={(e) => {
                 e.stopPropagation();
@@ -208,7 +209,7 @@ export function AlertBody({ alert }: { alert: Alert }) {
             </div>
             <dl className="flex flex-col gap-2">
                 <Row label="Kind">
-                    <code className="text-xs">{alert.kind}</code>
+                    <AlertKind kind={alert.kind} />
                 </Row>
                 <Row label="Subject">{alert.subject || '—'}</Row>
                 <Row label="Opened">
@@ -238,7 +239,7 @@ export function AlertBody({ alert }: { alert: Alert }) {
             <div className="flex flex-col gap-1.5">
                 <h3 className="text-sm font-medium">What happened</h3>
                 <p className="rounded-lg border bg-muted/40 p-3 text-sm whitespace-pre-wrap [overflow-wrap:anywhere]" data-test="alert-message">
-                    {alert.message || '—'}
+                    {plainMessage(alert.message) || '—'}
                 </p>
             </div>
             <div className="flex flex-col gap-1.5">

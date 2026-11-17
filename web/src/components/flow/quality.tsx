@@ -20,6 +20,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { LineChart } from '@/components/chart';
 import { DataTable, visitList } from '@/components/data-table';
 import { Boundary, fAgo, useOwner } from '@/components/flow/flow-ui';
+import { PagedList } from '@/components/flow/paged-list';
 import type {
     FileCoverage,
     FindingRow,
@@ -350,6 +351,7 @@ function Findings({ findings, tool, severity, state }: { findings: FindingsAnswe
             filtersActive={filtered}
             onClearFilters={(reset) => visitList({ ...reset, f_tool: null, f_severity: null, f_state: null }, { only: ['findings', 'tab'] })}
             testid="quality-findings"
+            cardsBelow={900}
             toolbar={
                 <div className="flex flex-wrap gap-2">
                     <Select value={tool ?? 'all'} onValueChange={(v) => visitList({ f_tool: v === 'all' ? null : v, f_page: null }, { only: ['findings', 'tab'] })}>
@@ -374,7 +376,7 @@ function Findings({ findings, tool, severity, state }: { findings: FindingsAnswe
                         <SelectContent>
                             <SelectItem value="all">All severities</SelectItem>
                             {[...SEVERITIES, 'error', 'warning', 'note'].map((s) => (
-                                <SelectItem key={s} value={s}>
+                                <SelectItem key={s} value={s} className="capitalize">
                                     {s}
                                 </SelectItem>
                             ))}
@@ -618,12 +620,12 @@ export function PullQuality({ repo, number }: { repo: string; number: string }) 
                     </div>
                 </Callout>
             )}
-            {state.phase === 'done' && <PullBody d={state.data} />}
+            {state.phase === 'done' && <PullBody d={state.data} number={number} />}
         </div>
     );
 }
 
-function PullBody({ d }: { d: QualityPull }) {
+function PullBody({ d, number }: { d: QualityPull; number: string }) {
     const l = d.latest;
 
     if (!l || l.verdict === 'none') {
@@ -659,20 +661,26 @@ function PullBody({ d }: { d: QualityPull }) {
                 {(d.newFindings ?? []).length === 0 ? (
                     <p className="text-sm text-muted-foreground">No finding that the default branch does not already have.</p>
                 ) : (
-                    <ul className="flex flex-col divide-y rounded-lg border bg-card">
-                        {(d.newFindings ?? []).slice(0, 10).map((f: QualityFinding) => (
-                            <li key={`${f.fingerprint}-${f.path}-${f.line}`} className="flex flex-wrap items-center gap-x-3 gap-y-1 p-2.5 text-sm">
+                    <PagedList
+                        rows={d.newFindings ?? []}
+                        prefix={`pq${number}_`}
+                        noun={['new finding', 'new findings']}
+                        getRowId={(f: QualityFinding) => `${f.fingerprint}-${f.path}-${f.line}`}
+                        renderCard={(f: QualityFinding) => (
+                            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border bg-card p-2.5 text-sm">
                                 <SeverityBadge severity={f.severity} />
                                 <span className="font-mono text-xs break-all">
                                     {f.path}
                                     {num(f.line) > 0 ? `:${num(f.line)}` : ''}
                                 </span>
-                                <span className="min-w-0 flex-1 text-muted-foreground break-words">{f.message}</span>
-                            </li>
-                        ))}
-                    </ul>
+                                <span className="min-w-0 basis-full break-words text-muted-foreground sm:flex-1 sm:basis-0">{f.message}</span>
+                            </div>
+                        )}
+                    />
                 )}
-                {total > 10 && <p className="text-xs text-muted-foreground">The first 10 of {total} are shown; the check run on GitHub has the rest.</p>}
+                {total > (d.newFindings ?? []).length && (
+                    <p className="text-xs text-muted-foreground">Flow keeps the first {(d.newFindings ?? []).length} of {total}; the check run on GitHub has the rest.</p>
+                )}
             </div>
         </>
     );

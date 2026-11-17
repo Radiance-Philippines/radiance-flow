@@ -94,7 +94,7 @@ describe('where an alert points', () => {
         });
         const at = (a: (typeof A)[keyof typeof A]) => resolveTarget(a, call as never);
 
-        expect((await at(A.queue))?.href).toBe('/?queues_q=ribs#queues');
+        expect((await at(A.queue))?.href).toBe('/?queue=ribs#queues');
         expect((await at(A.runner))?.href).toBe(`/runners/${RUNNER}`);
         expect((await at(alert('x', 'runner.pending', 'ribs02-a', '')))?.href).toBe(`/runners/${RUNNER}`);
         expect((await at(A.schedule))?.href).toBe('/schedules?history=nightly');
@@ -134,7 +134,7 @@ describe('the Alerts page', () => {
 
     it.each([
         ['job', A.job, `/jobs/${JOB}`],
-        ['queue', A.queue, '/?queues_q=ribs#queues'],
+        ['queue', A.queue, '/?queue=ribs#queues'],
         ['runner', A.runner, `/runners/${RUNNER}`],
         ['schedule', A.schedule, '/schedules?history=nightly'],
         ['approval', A.approval, `/runs/${RUN}`],
@@ -186,13 +186,19 @@ describe('the Alerts page', () => {
         await waitFor(() => expect(calls.find((c) => c.method === 'Admin/CloseAlert')?.body).toEqual({ id: 'A2' }));
     });
 
-    it('hides Close and Reopen from staff and says why', async () => {
+    it('shows staff Close and Reopen switched off, with the reason', async () => {
         flow([A.queue, alert('A6', 'queue.wait', 'old', 'm', { open: false })]);
         open('/alerts/A2?state=all', staff);
 
         expect(await screen.findByText('Only the owner can close or reopen alerts.')).toBeInTheDocument();
-        expect(document.querySelector('[data-test="alert-close"]')).toBeNull();
-        expect(document.querySelector('[data-test="alert-reopen"]')).toBeNull();
+        const close = document.querySelector('[data-test="alert-detail"] [data-test="alert-close"]') as HTMLButtonElement;
+
+        expect(close).toBeDisabled();
+        expect(close).toHaveAttribute('title', 'Only the owner can do this.');
+        const reopen = document.querySelector('[data-test="alert-reopen"]') as HTMLButtonElement;
+
+        expect(reopen).toBeDisabled();
+        expect(reopen).toHaveAttribute('title', 'Only the owner can do this.');
     });
 
     it('shows the empty state, and Flow being unreachable', async () => {
@@ -229,7 +235,7 @@ describe('the Overview card', () => {
     });
     afterEach(() => vi.restoreAllMocks());
 
-    it('opens an alert from its row and links to the Alerts page', async () => {
+    it('opens an alert from its row', async () => {
         vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
             const method = String(input).replace(/^.*radiance\.flow\.v1\./, '');
             const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
@@ -246,7 +252,8 @@ describe('the Overview card', () => {
         open('/', owner);
 
         const row = await screen.findByRole('button', { name: /Open alert: Runner offline, ribs02-a/ });
-        expect(document.querySelector('[data-test="alerts-all"]')?.getAttribute('href')).toBe('/alerts');
+        // five or fewer: no "Show all" button (the nav's Alerts item is the way to the page)
+        expect(document.querySelector('[data-test="alerts-all"]')).toBeNull();
 
         await userEvent.click(row);
         expect(await screen.findByText('Alert details, kept current while this is open.')).toBeInTheDocument();

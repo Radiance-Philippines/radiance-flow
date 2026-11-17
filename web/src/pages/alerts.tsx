@@ -8,7 +8,7 @@ import type { Alert, Answer, Paged } from '@/components/flow/types';
 import { isError } from '@/components/flow/types';
 import { Pills } from '@/components/pills';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
-import { ALERT_KINDS } from '@/lib/alerts';
+import { ALERT_KINDS, plainMessage } from '@/lib/alerts';
 import type { AlertState } from '@/lib/loaders';
 import flow from '@/lib/routes';
 
@@ -33,7 +33,7 @@ const COLUMNS: ColumnDef<Alert>[] = [
         id: 'message',
         header: 'What happened',
         cell: ({ row: { original: a } }) => (
-            <span className="line-clamp-2 block text-sm break-words whitespace-normal text-muted-foreground">{a.message}</span>
+            <span className="line-clamp-2 block text-sm break-words whitespace-normal text-muted-foreground">{plainMessage(a.message)}</span>
         ),
     },
     { id: 'state', header: 'State', cell: ({ row: { original: a } }) => <AlertStatus alert={a} /> },
@@ -143,7 +143,7 @@ export default function FlowAlerts({
                                 <AlertStatus alert={a} />
                             </span>
                             <span className="text-xs text-muted-foreground [overflow-wrap:anywhere]">{a.subject}</span>
-                            <span className="line-clamp-2 text-muted-foreground [overflow-wrap:anywhere]">{a.message}</span>
+                            <span className="line-clamp-2 text-muted-foreground [overflow-wrap:anywhere]">{plainMessage(a.message)}</span>
                             <span className="flex items-center justify-between gap-2">
                                 <span className="text-xs text-muted-foreground">{fAgo(a.at)}</span>
                                 <AlertActions alert={a} />

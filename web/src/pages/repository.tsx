@@ -1,13 +1,14 @@
 import { Link } from '@/components/link';
 import { useState } from 'react';
-import { ArrowLeft, CheckCircle2, ChevronDown, ChevronUp, CircleDashed, ExternalLink, FileCode2, GitBranch, GitPullRequest, History, LayoutList, Loader2, ShieldCheck, XCircle } from 'lucide-react';
+import { ArrowLeft, CheckCircle2, ChevronDown, ChevronUp, CircleDashed, ExternalLink, FileCode2, GitBranch, GitPullRequest, History, LayoutList, Loader2, PlayCircle, ShieldCheck, XCircle } from 'lucide-react';
+import { PagedList } from '@/components/flow/paged-list';
 import {
     Boundary,
     fAgo,
     FlowShell,
     StateBadge,
 } from '@/components/flow/flow-ui';
-import type { RepoDetail, RepoPull, RepoRun } from '@/components/flow/github-types';
+import type { RepoDetail, RepoPipeline, RepoPull, RepoRun } from '@/components/flow/github-types';
 import { setupOf } from '@/components/flow/github-types';
 import type { Answer } from '@/components/flow/types';
 import { num } from '@/components/flow/types';
@@ -49,22 +50,60 @@ function Section({ icon: Icon, title, children }: { icon: typeof History; title:
     );
 }
 
+const CARD = 'rounded-lg border bg-background';
+
+function OpenRun({ id }: { id: string }) {
+    return (
+        <Button size="sm" variant="outline" asChild>
+            <Link href={flow.pipelines.runs.show.url({ id })} data-test="open-run">
+                <PlayCircle className="size-4" /> Open run
+            </Link>
+        </Button>
+    );
+}
+
 function Runs({ runs }: { runs: RepoRun[] }) {
     return (
-        <ul className="flex flex-col divide-y rounded-lg border">
-            {runs.map((r) => (
-                <li key={r.id}>
-                    <Link href={flow.pipelines.runs.show.url({ id: r.id })} className="flex flex-wrap items-center gap-x-3 gap-y-1 p-3 text-sm hover:bg-muted/50">
-                        <span className="font-medium">
-                            {r.pipeline} #{num(r.number)}
-                        </span>
-                        <StateBadge state={r.state} />
-                        <span className="font-mono text-xs text-muted-foreground">{(r.sha ?? '').slice(0, 7)}</span>
-                        <span className="ml-auto text-xs text-muted-foreground">{fAgo(r.createdAt)}</span>
-                    </Link>
-                </li>
-            ))}
-        </ul>
+        <PagedList
+            rows={runs}
+            prefix="runs_"
+            noun={['run', 'runs']}
+            getRowId={(r) => r.id}
+            renderCard={(r) => (
+                <div className={`${CARD} flex flex-wrap items-center gap-x-3 gap-y-2 p-3 text-sm`}>
+                    <span className="font-medium">
+                        {r.pipeline} #{num(r.number)}
+                    </span>
+                    <StateBadge state={r.state} />
+                    <span className="font-mono text-xs text-muted-foreground">{(r.sha ?? '').slice(0, 7)}</span>
+                    <span className="text-xs text-muted-foreground">{fAgo(r.createdAt)}</span>
+                    <span className="ml-auto">
+                        <OpenRun id={r.id} />
+                    </span>
+                </div>
+            )}
+        />
+    );
+}
+
+function Pipelines({ pipelines }: { pipelines: RepoPipeline[] }) {
+    return (
+        <PagedList
+            rows={pipelines}
+            prefix="pipes_"
+            noun={['pipeline', 'pipelines']}
+            getRowId={(p) => p.name}
+            renderCard={(p) => (
+                <Link href={flow.pipelines.show.url({ name: p.name })} className={`${CARD} flex flex-wrap items-center gap-x-3 gap-y-1 p-3 text-sm hover:bg-muted/50`}>
+                    <FileCode2 className="size-4 text-muted-foreground" />
+                    <span className="font-medium">{p.name}</span>
+                    <span className="font-mono text-xs text-muted-foreground [overflow-wrap:anywhere]">{p.path}</span>
+                    <span className="ml-auto text-xs text-muted-foreground">
+                        {(p.sha ?? '').slice(0, 7)} · {fAgo(p.updatedAt)}
+                    </span>
+                </Link>
+            )}
+        />
     );
 }
 
@@ -72,19 +111,15 @@ function Pull({ p, repo }: { p: RepoPull; repo: string }) {
     const [open, setOpen] = useState(false);
 
     return (
-        <li className="flex flex-wrap items-center gap-x-3 gap-y-1 p-3 text-sm" data-test={`pull-${p.number}`}>
+        <div className={`${CARD} flex flex-wrap items-center gap-x-3 gap-y-2 p-3 text-sm`} data-test={`pull-${p.number}`}>
             <GitPullRequest className="size-4 text-muted-foreground" />
             <a className="font-medium hover:underline" href={p.url} target="_blank" rel="noreferrer">
                 #{num(p.number)} {p.title}
             </a>
             <span className="text-xs text-muted-foreground">{p.author}</span>
-            <span className="ml-auto flex items-center gap-3">
+            <span className="ml-auto flex flex-wrap items-center gap-3">
                 <CheckState state={p.checkState} />
-                {(p.runs ?? [])[0] && (
-                    <Link className="text-xs underline" href={flow.pipelines.runs.show.url({ id: (p.runs ?? [])[0].id })}>
-                        Open run
-                    </Link>
-                )}
+                {(p.runs ?? [])[0] && <OpenRun id={(p.runs ?? [])[0].id} />}
                 <Button size="sm" variant="outline" aria-expanded={open} onClick={() => setOpen(!open)} data-test={`pull-quality-toggle-${p.number}`}>
                     <ShieldCheck className="size-4" /> Code quality {open ? <ChevronUp className="size-4" /> : <ChevronDown className="size-4" />}
                 </Button>
@@ -94,7 +129,7 @@ function Pull({ p, repo }: { p: RepoPull; repo: string }) {
                     <PullQuality repo={repo} number={p.number} />
                 </div>
             )}
-        </li>
+        </div>
     );
 }
 
@@ -119,7 +154,8 @@ export default function FlowRepository({
         <FlowShell
             title={name}
             description="Pipelines in .flow, the latest runs and the open pull requests with their checks."
-            waiting={detail === undefined}
+            ownerWhat={tab === 'quality' ? 'change the quality settings' : undefined}
+            waiting={tab === 'quality' && quality === undefined}
             actions={
                 <Button variant="outline" asChild>
                     <Link href={flow.repositories.index()}>
@@ -174,19 +210,7 @@ export default function FlowRepository({
                                         No .flow folder yet: add .flow/*.yml to the default branch, push, and the pipelines show here.
                                     </p>
                                 ) : (
-                                    <ul className="flex flex-col divide-y rounded-lg border">
-                                        {(d.pipelines ?? []).map((p) => (
-                                            <li key={p.name}>
-                                                <Link href={flow.pipelines.show.url({ name: p.name })} className="flex flex-wrap items-center gap-x-3 p-3 text-sm hover:bg-muted/50">
-                                                    <span className="font-medium">{p.name}</span>
-                                                    <span className="font-mono text-xs text-muted-foreground">{p.path}</span>
-                                                    <span className="ml-auto text-xs text-muted-foreground">
-                                                        {(p.sha ?? '').slice(0, 7)} · {fAgo(p.updatedAt)}
-                                                    </span>
-                                                </Link>
-                                            </li>
-                                        ))}
-                                    </ul>
+                                    <Pipelines pipelines={d.pipelines ?? []} />
                                 )}
                             </Section>
                             <Section icon={History} title="Last runs on the default branch">
@@ -204,11 +228,13 @@ export default function FlowRepository({
                                 ) : (d.pulls ?? []).length === 0 ? (
                                     <p className="text-sm text-muted-foreground">No open pull requests.</p>
                                 ) : (
-                                    <ul className="flex flex-col divide-y rounded-lg border">
-                                        {(d.pulls ?? []).map((p) => (
-                                            <Pull key={p.number} p={p} repo={name} />
-                                        ))}
-                                    </ul>
+                                    <PagedList
+                                        rows={d.pulls ?? []}
+                                        prefix="pulls_"
+                                        noun={['pull request', 'pull requests']}
+                                        getRowId={(p) => String(p.number)}
+                                        renderCard={(p) => <Pull p={p} repo={name} />}
+                                    />
                                 )}
                             </Section>
                         </>

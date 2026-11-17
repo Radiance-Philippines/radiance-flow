@@ -3,6 +3,7 @@ import {
     Braces,
     Building2,
     GitBranch,
+    Info,
     KeyRound,
     Lock,
     PackageOpen,
@@ -312,7 +313,7 @@ export default function FlowSecrets({ scope, tab: initial, secrets, variables, s
     return (
         <FlowShell
             title="Secrets and variables"
-            description="Values your pipelines read as ${{ secrets.NAME }} and ${{ vars.NAME }}. Secrets are encrypted and can’t be read back; variables are plain text."
+            description="The passwords, tokens and settings your pipelines can use. Secrets are encrypted and can’t be read back; variables are plain text."
             ownerWhat="change secrets and variables"
             waiting={secrets === undefined}
             actions={
@@ -331,6 +332,12 @@ export default function FlowSecrets({ scope, tab: initial, secrets, variables, s
                 )
             }
         >
+            <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground" data-test="how-to-use">
+                <Info className="size-3.5 shrink-0" />
+                <span>How to use in a pipeline:</span>
+                <code className="rounded bg-muted px-1">{'${{ secrets.NAME }}'}</code>
+                <code className="rounded bg-muted px-1">{'${{ vars.NAME }}'}</code>
+            </p>
             {!ready && (
                 <Callout tone="warn" icon={KeyRound} title="Secrets can’t be saved yet">
                     <p data-test="no-key">

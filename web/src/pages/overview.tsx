@@ -1,4 +1,3 @@
-import { Link } from '@/components/link';
 import type { ColumnDef } from '@tanstack/react-table';
 import {
     BellRing,
@@ -16,7 +15,8 @@ import {
     XCircle,
 } from 'lucide-react';
 import type { ComponentType } from 'react';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
+import { useLocation } from 'react-router';
 import { DataTable } from '@/components/data-table';
 import { AlertActions, AlertSheet } from '@/components/flow/alert-detail';
 import {
@@ -40,10 +40,9 @@ import { EmptyState } from '@/components/network-ui';
 import { LineChart, SERIES_COLORS } from '@/components/chart';
 import { uptime } from '@/components/radiance';
 import { Button } from '@/components/ui/button';
-import { kindOf } from '@/lib/alerts';
+import { kindOf, plainMessage, QUEUE_PARAM } from '@/lib/alerts';
 import { cn } from '@/lib/utils';
 import type { Answer } from '@/components/flow/types';
-import flow from '@/lib/routes';
 
 type Data = { overview: Overview; metrics: MetricPoint[]; alerts: Alert[] };
 
@@ -188,9 +187,13 @@ function Throughput({ points }: { points: MetricPoint[] }) {
 
 const SHOWN = 5;
 
+const MARKED = 'bg-amber-500/15 ring-2 ring-amber-500/60 ring-inset';
+
 function Alerts({ alerts }: { alerts: Alert[] }) {
     // the alert whose detail is open (a sheet over the Overview, like a job's)
     const [open, setOpen] = useState<Alert | null>(null);
+    // "Show all N": the rest of the open alerts, in place (the nav's Alerts item is the way to the Alerts page)
+    const [all, setAll] = useState(false);
 
     return (
         <section
@@ -203,19 +206,18 @@ function Alerts({ alerts }: { alerts: Alert[] }) {
                 <span className="rounded-full bg-muted px-2 py-0.5 text-xs tabular-nums">
                     {alerts.length}
                 </span>
-                <Button
-                    size="sm"
-                    variant="outline"
-                    className="ml-auto"
-                    asChild
-                >
-                    <Link href={flow.alerts.index.url()} data-test="alerts-all">
+                {alerts.length > SHOWN && (
+                    <Button
+                        size="sm"
+                        variant="outline"
+                        className="ml-auto"
+                        data-test="alerts-all"
+                        onClick={() => setAll(!all)}
+                    >
                         <List className="size-4" />{' '}
-                        {alerts.length > SHOWN
-                            ? `Show all ${alerts.length}`
-                            : 'All alerts'}
-                    </Link>
-                </Button>
+                        {all ? `Show the first ${SHOWN}` : `Show all ${alerts.length}`}
+                    </Button>
+                )}
             </h2>
             {alerts.length === 0 ? (
                 <p className="flex items-center gap-2 text-sm text-muted-foreground">
@@ -225,7 +227,7 @@ function Alerts({ alerts }: { alerts: Alert[] }) {
                 </p>
             ) : (
                 <ul className="flex flex-col gap-2">
-                    {alerts.slice(0, SHOWN).map((a) => (
+                    {(all ? alerts : alerts.slice(0, SHOWN)).map((a) => (
                         <li
                             key={a.id}
                             className="flex flex-wrap items-start gap-x-3 gap-y-2 rounded-lg border bg-muted/40 p-3 text-sm sm:flex-nowrap"
@@ -240,13 +242,13 @@ function Alerts({ alerts }: { alerts: Alert[] }) {
                                 <TriangleAlert className="mt-0.5 size-4 shrink-0 text-amber-600" />
                                 <span className="min-w-0 flex-1">
                                     <span className="block font-medium">
-                                        {a.kind}{' '}
+                                        {kindOf(a.kind).label}{' '}
                                         <span className="font-normal text-muted-foreground">
                                             · {a.subject}
                                         </span>
                                     </span>
                                     <span className="line-clamp-2 block text-muted-foreground [overflow-wrap:anywhere]">
-                                        {a.message}
+                                        {plainMessage(a.message)}
                                     </span>
                                     <span className="block text-xs text-muted-foreground">
                                         {fAgo(a.at)}
@@ -268,6 +270,16 @@ function Alerts({ alerts }: { alerts: Alert[] }) {
 }
 
 export default function FlowOverview({ data }: { data?: Answer<Data> }) {
+    // an alert's "Open queue" link marks that queue's row (`/?queue=<name>#queues`); it does not filter the table
+    const marked = new URLSearchParams(useLocation().search).get(QUEUE_PARAM);
+    const ready = data !== undefined;
+
+    useEffect(() => {
+        if (marked !== null && ready) {
+            document.getElementById('queues')?.scrollIntoView?.({ block: 'start' });
+        }
+    }, [marked, ready]);
+
     // every 5 s; a WebSocket source can take over behind useFlowLive
     useFlowLive(['flow.jobs', 'flow.runners', 'flow.alerts'], {
         only: ['data'],
@@ -358,7 +370,12 @@ export default function FlowOverview({ data }: { data?: Answer<Data> }) {
                             columns={QUEUE_COLUMNS}
                             getRowId={(q) => q.name}
                             prefix="queues_"
-                            searchPlaceholder="Search queues…"
+                            search={false}
+                            rowClassName={(q) =>
+                                marked !== null && q.name === marked
+                                    ? MARKED
+                                    : undefined
+                            }
                             noun={['queue', 'queues']}
                             empty={
                                 <div className="flex flex-col items-center gap-2 px-4 py-10 text-center text-sm text-muted-foreground">
@@ -368,7 +385,13 @@ export default function FlowOverview({ data }: { data?: Answer<Data> }) {
                                 </div>
                             }
                             renderCard={(q) => (
-                                <div className="flex flex-col gap-1 rounded-xl border bg-card p-3 text-sm">
+                                <div
+                                    className={cn(
+                                        'flex flex-col gap-1 rounded-xl border bg-card p-3 text-sm',
+                                        marked === q.name && MARKED,
+                                    )}
+                                    data-marked={marked === q.name ? 'true' : undefined}
+                                >
                                     <span className="font-medium">
                                         {q.name}
                                     </span>

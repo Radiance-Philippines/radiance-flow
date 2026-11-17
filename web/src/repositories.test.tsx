@@ -147,7 +147,8 @@ describe('the Repositories page', () => {
             'href',
             'https://github.com/apps/radiance-flow/installations/new',
         );
-        expect(screen.getByText(/personal token is still set/)).toBeInTheDocument();
+        expect(screen.getByText(/Flow is also using its personal GitHub token/)).toBeInTheDocument();
+        expect(screen.queryByText(/github_token_file/)).not.toBeInTheDocument();
         expect(await screen.findByText('Radiance-Philippines/radiance-pos')).toBeInTheDocument();
         expect(screen.getAllByText('Webhook OK').length).toBeGreaterThan(0);
         expect(screen.getAllByText('No .flow folder yet').length).toBeGreaterThan(0);
@@ -235,7 +236,7 @@ describe('the Repositories page', () => {
         expect(screen.getByText('Checks passed')).toBeInTheDocument();
         expect(screen.getByText('Checks failed')).toBeInTheDocument();
         expect(screen.getByText('No Flow run')).toBeInTheDocument();
-        expect(within(screen.getByText(/#8 Fix tax/).closest('li') as HTMLElement).getByText('Checks failed')).toBeInTheDocument();
+        expect(within(screen.getByText(/#8 Fix tax/).closest('[data-test="pull-8"]') as HTMLElement).getByText('Checks failed')).toBeInTheDocument();
         expect(screen.getByRole('link', { name: /all repositories/i })).toBeInTheDocument();
     });
 

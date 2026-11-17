@@ -119,8 +119,8 @@ function AppCard({ app }: { app: GithubApp }) {
             </dl>
             {app.personalToken && (
                 <p className="text-xs text-muted-foreground">
-                    A personal token is still set (github_token_file): repos the App does not cover use it. Retire it
-                    once every repo is on the App.
+                    Flow is also using its personal GitHub token: repositories the App does not cover use it. Retire
+                    that token once every repository is on the App.
                 </p>
             )}
             <div className="flex flex-wrap gap-2">
@@ -203,13 +203,18 @@ export default function FlowRepositories({
 
     const actions = configured ? (
         <>
-            {app?.installUrl && (
-                <Button asChild>
-                    <a href={app.installUrl} target="_blank" rel="noreferrer">
+            {app?.installUrl &&
+                (owner ? (
+                    <Button asChild>
+                        <a href={app.installUrl} target="_blank" rel="noreferrer">
+                            <PlusCircle className="size-4" /> Install on more repositories
+                        </a>
+                    </Button>
+                ) : (
+                    <Button disabled title={OWNER_ONLY_REASON} data-test="install-more">
                         <PlusCircle className="size-4" /> Install on more repositories
-                    </a>
-                </Button>
-            )}
+                    </Button>
+                ))}
             <Button
                 variant="outline"
                 disabled={!owner || busy}
@@ -230,7 +235,6 @@ export default function FlowRepositories({
             description="The GitHub repositories Flow watches: their .flow pipelines, recent runs and pull request checks."
             ownerWhat="connect GitHub or refresh the repositories"
             actions={actions}
-            waiting={app === undefined}
         >
             {notice?.connected && (
                 <Callout tone="ok" title="GitHub App created">
@@ -258,6 +262,7 @@ export default function FlowRepositories({
                                     searchPlaceholder="Search repositories…"
                                     noun={['repository', 'repositories']}
                                     onRowClick={open}
+                                    cardsBelow={900}
                                     empty={
                                         <div className="flex flex-col items-center gap-2 px-4 py-12 text-center text-sm text-muted-foreground">
                                             <FolderGit2 className="size-8" />
@@ -275,6 +280,7 @@ export default function FlowRepositories({
                                             <span className="text-xs text-muted-foreground">
                                                 {num(r.pipelines)} saved pipelines
                                                 {r.lastRunState ? ` · last run ${fAgo(r.lastRunAt)}` : ''}
+                                                {num(r.lastEventAt) > 0 ? ` · last event ${r.lastEvent ?? ''}, ${fAgo(r.lastEventAt)}` : ''}
                                             </span>
                                         </Link>
                                     )}

@@ -2,7 +2,7 @@
  * What an alert is about. Flow writes `subject` per kind (crates/core: notices.rs, pipeline.rs, schedules.rs, runners.rs):
  *
  *   job.failed        the job's name; the message ends "… failed for good (job <id>): <error>" → that job's detail
- *   queue.wait        the queue's name                                                       → Overview's queues, filtered
+ *   queue.wait        the queue's name                                                       → Overview's queues, that row marked
  *   runner.offline    the runner's name (runner.pending, a registration waiting, the same)  → the runner's page
  *   schedule.missed   the schedule's name                                                    → its history
  *   approval.waiting  "<pipeline>#<run number> <step>"                                       → the run
@@ -22,7 +22,8 @@ import type { ComponentType } from 'react';
 import type { Alert } from '@/components/flow/types';
 import { num } from '@/components/flow/types';
 import { api } from '@/lib/api';
-import { flow, withQuery } from '@/lib/routes';
+import { when } from '@/components/radiance';
+import { flow } from '@/lib/routes';
 
 type Icon = ComponentType<{ className?: string }>;
 
@@ -39,6 +40,9 @@ export const ALERT_KINDS: { value: string; label: string; icon: Icon }[] = [
 export function kindOf(kind?: string): { label: string; icon: Icon } {
     return ALERT_KINDS.find((k) => k.value === kind) ?? { label: kind || 'Alert', icon: BellRing };
 }
+
+/** Overview's address carries the queue to mark: `/?queue=<name>#queues` */
+export const QUEUE_PARAM = 'queue';
 
 export type Target = { label: string; href: string };
 
@@ -79,7 +83,7 @@ export async function resolveTarget(a: Alert, call: Call = api as Call): Promise
             case 'queue.wait':
                 return subject === ''
                     ? null
-                    : { label: `Open queue ${subject}`, href: `${withQuery(flow.overview.url(), { queues_q: subject })}#queues` };
+                    : { label: `Open queue ${subject}`, href: `${flow.overview.url({ query: { [QUEUE_PARAM]: subject } })}#queues` };
             case 'schedule.missed':
                 return subject === ''
                     ? null
@@ -109,4 +113,20 @@ export async function resolveTarget(a: Alert, call: Call = api as Call): Promise
     } catch {
         return null;
     }
+}
+
+const EPOCH_MS = /\b\d{13}\b/g;
+const EPOCH_S_AFTER_AT = /\bat (\d{10})\b/g;
+const JOB_REF = /\s*\(job [0-9A-Za-z]{26}\)/g;
+
+/**
+ * An alert's message in plain English: a raw epoch number becomes a time ("Tue 17 Nov 2:00 AM"), and a raw job id is left
+ * out (the message already starts with the job's name, and the alert's link opens the job). Old alerts, written before
+ * Flow wrote the time itself, read the same as new ones.
+ */
+export function plainMessage(message?: string): string {
+    return (message ?? '')
+        .replace(EPOCH_MS, (n) => when(Number(n) / 1000))
+        .replace(EPOCH_S_AFTER_AT, (_, n: string) => `at ${when(Number(n))}`)
+        .replace(JOB_REF, '');
 }
