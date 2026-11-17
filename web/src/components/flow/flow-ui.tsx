@@ -8,13 +8,14 @@ import {
     Check,
     Loader2,
     Lock,
+    Radio,
     RefreshCw,
     ShieldAlert,
     WifiOff,
     X,
 } from 'lucide-react';
 import type { ReactNode } from 'react';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { FlowNav } from '@/components/flow/flow-nav';
 import type { Answer, FlowError, SecretOnce } from '@/components/flow/types';
 import { isError, num } from '@/components/flow/types';
@@ -37,7 +38,7 @@ import {
 import { Skeleton } from '@/components/ui/skeleton';
 import { readJson } from '@/lib/actions';
 import { useConnection } from '@/lib/connection';
-import { liveHub } from '@/lib/live';
+import { liveHub, onWatchers, registerWatcher, watcherCount } from '@/lib/live';
 import { onSecret, router } from '@/lib/router';
 import { useIsOwner } from '@/lib/page-data';
 import { cn } from '@/lib/utils';
@@ -72,11 +73,10 @@ export function FlowShell({
             <div className="flex w-full flex-col gap-5 p-4 md:p-6">
                 <div className="flex flex-wrap items-start justify-between gap-3">
                     <Heading title={title} description={description} />
-                    {actions && (
-                        <div className="flex flex-wrap items-center gap-2">
-                            {actions}
-                        </div>
-                    )}
+                    <div className="flex flex-wrap items-center gap-2">
+                        <LiveBadge />
+                        {actions}
+                    </div>
                 </div>
                 <FlowNav />
                 {ownerWhat && <OwnerOnlyNote what={ownerWhat} />}
@@ -506,9 +506,11 @@ export function useFlowLive(
             }
         };
         const stop = liveHub().watch(key.split(','), refetch);
+        const unregister = registerWatcher();
 
         return () => {
             stop();
+            unregister();
             if (timer !== null) clearTimeout(timer);
         };
     }, [key, enabled]);
@@ -522,6 +524,36 @@ export function useFlowLive(
 
         return () => clearInterval(t);
     }, [enabled, socket, every]);
+}
+
+/** Whether this page is live: "Live" while the socket is up, else how often it polls. Only shown when a view watches. */
+export function LiveBadge({ every = 5 }: { every?: number }) {
+    const [socket, setSocket] = useState(liveHub().state());
+    const watching = useSyncExternalStore(onWatchers, () => watcherCount() > 0);
+
+    useEffect(() => liveHub().onState(setSocket), []);
+
+    if (!watching) {
+        return null;
+    }
+
+    const live = socket === 'ws';
+
+    return (
+        <span
+            role="status"
+            data-test="live-badge"
+            data-live={live}
+            className="inline-flex items-center gap-1.5 rounded-full border bg-card px-2.5 py-1 text-xs text-muted-foreground"
+        >
+            {live ? <Radio className="size-3.5" /> : <RefreshCw className="size-3.5" />}
+            <span
+                className={cn('size-1.5 rounded-full', live ? 'bg-green-500' : 'bg-amber-500')}
+                aria-hidden
+            />
+            {live ? 'Live' : `Polling every ${every} s`}
+        </span>
+    );
 }
 
 /** the owner flag: only the owner changes things */

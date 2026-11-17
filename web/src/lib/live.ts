@@ -5,11 +5,12 @@
  * changed there", and the page reads its visible data again. While the socket is down the page polls instead.
  */
 import { create, fromBinary, toBinary } from '@bufbuild/protobuf';
-import { ClientFrameSchema, ServerFrameSchema } from '@/gen/radiance/flow/v1/live_pb';
+import { ClientFrameSchema, ServerFrameSchema, type LiveEvent } from '@/gen/radiance/flow/v1/live_pb';
 
 export type LiveState = 'ws' | 'down';
 
-type Listener = (topic: string) => void;
+/** `event` carries the payload (JSON bytes): a log chunk's text rides on it */
+export type Listener = (topic: string, event?: LiveEvent['event']) => void;
 
 export type Socket = Pick<WebSocket, 'readyState' | 'send' | 'close' | 'binaryType'> & {
     onopen: ((ev: Event) => void) | null;
@@ -85,9 +86,9 @@ export function createHub(open: () => Socket = () => new WebSocket(wsUrl()) as u
                 if (frame.frame.case === 'hello' && frame.frame.value.subscribed) {
                     setState('ws');
                 } else if (frame.frame.case === 'event') {
-                    const topic = frame.frame.value.sub;
+                    const { sub: topic, event } = frame.frame.value;
 
-                    wanted.get(topic)?.forEach((cb) => cb(topic));
+                    wanted.get(topic)?.forEach((cb) => cb(topic, event));
                 }
             } catch {
                 /* a frame we can't read is skipped */
@@ -162,3 +163,27 @@ export function createHub(open: () => Socket = () => new WebSocket(wsUrl()) as u
 let hub: LiveHub | null = null;
 
 export const liveHub = (): LiveHub => (hub ??= createHub());
+
+/** How many views are asking for live data right now (the shell's "Live" badge shows only then) */
+let watchers = 0;
+const watcherListeners = new Set<() => void>();
+
+export function registerWatcher(): () => void {
+    watchers += 1;
+    watcherListeners.forEach((cb) => cb());
+
+    return () => {
+        watchers -= 1;
+        watcherListeners.forEach((cb) => cb());
+    };
+}
+
+export const watcherCount = (): number => watchers;
+
+export function onWatchers(cb: () => void): () => void {
+    watcherListeners.add(cb);
+
+    return () => {
+        watcherListeners.delete(cb);
+    };
+}

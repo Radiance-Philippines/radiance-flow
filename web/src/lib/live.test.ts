@@ -44,7 +44,7 @@ describe('live hub', () => {
         socket.onmessage?.(frame({ frame: { case: 'event', value: { sub: 'flow.jobs' } } }));
         socket.onmessage?.(frame({ frame: { case: 'event', value: { sub: 'flow.runners' } } }));
         expect(seen).toHaveBeenCalledTimes(1);
-        expect(seen).toHaveBeenCalledWith('flow.jobs');
+        expect(seen).toHaveBeenCalledWith('flow.jobs', undefined);
     });
 
     it('is down when the socket drops, and lets go when nothing is watched', () => {

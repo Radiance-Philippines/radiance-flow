@@ -553,6 +553,7 @@ impl Engine {
         let mut next = now + 1_000;
         let mut woke = false;
         let mut ended = Vec::new();
+        let mut readied = Vec::new();
         {
             let mut st = self.st.lock();
             // delayed → ready
@@ -578,6 +579,7 @@ impl Engine {
                         next = next.min(due);
                     } else {
                         st.enqueue(id, now);
+                        readied.push(id);
                         woke = true;
                     }
                 }
@@ -602,6 +604,10 @@ impl Engine {
                 let timed_out = lease.deadline <= now;
                 ended.push((id, fence, timed_out));
             }
+        }
+        // a retry whose backoff ended (or a job whose run_at came) is ready: screens showing it as waiting update
+        for id in readied {
+            self.emit("flow.jobs", "ready", serde_json::json!({"id": id.to_string(), "state": "pending"}));
         }
         for (id, fence, timed_out) in ended {
             let end = if timed_out { crate::work::End::TimedOut } else { crate::work::End::Lost };

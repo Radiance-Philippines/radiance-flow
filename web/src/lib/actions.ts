@@ -351,7 +351,7 @@ const isJson = (text: string | null): boolean => {
 };
 
 /** The last 64 KB of a log; the "Set up job" section that opens it stays whole */
-function lastOf(text: string): string {
+export function tailOf(text: string): string {
     if (text.length <= TAIL) {
         return text;
     }
@@ -381,7 +381,7 @@ export function jobDetail(detail: Answer): Answer {
         const tail = bytes(attempt.outputTail);
 
         delete attempt.outputTail;
-        attempt.outputText = tail === null ? null : lastOf(tail);
+        attempt.outputText = tail === null ? null : tailOf(tail);
     }
 
     return detail;

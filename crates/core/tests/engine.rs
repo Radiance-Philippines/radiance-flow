@@ -848,3 +848,69 @@ async fn a_runner_without_an_os_shows_unknown() {
     let log = String::from_utf8(e.get_job(&job.id).await.unwrap().attempts[0].output_tail.clone()).unwrap();
     assert!(log.contains("OS: unknown\n"), "{log}");
 }
+
+// ---- every job state change reaches the live line (#19) -------------------------------------------------------
+
+fn drain_watch(rx: &mut tokio::sync::broadcast::Receiver<radiance_flow_core::WatchEvent>) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    while let Ok(w) = rx.try_recv() {
+        out.push((w.topic, w.kind));
+    }
+    out
+}
+
+fn saw(events: &[(String, String)], topic: &str, kind: &str) -> bool {
+    events.iter().any(|(t, k)| t == topic && k == kind)
+}
+
+#[tokio::test]
+async fn every_job_state_change_and_log_chunk_is_emitted() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = clock();
+    let e = open(dir.path(), &c);
+    let mut rx = e.subscribe_watch();
+    let mut line = runner(&e, "t", &["default"], 2).await;
+    let job = dispatch(&e, spec("demo.slow")).await;
+    assert!(saw(&drain_watch(&mut rx), "flow.jobs", "pending"));
+    e.pump_now().await;
+    let ev = drain_watch(&mut rx);
+    assert!(saw(&ev, "flow.jobs", "running"), "leased: {ev:?}");
+    assert!(saw(&ev, &format!("flow.logs:{}", job.id), "log"), "the Set up job section goes out live: {ev:?}");
+    let first = line.assignments().remove(0);
+    e.log(&job.id, &first.lease, b"hello\n").unwrap();
+    assert!(saw(&drain_watch(&mut rx), &format!("flow.logs:{}", job.id), "log"));
+    // lost: retry scheduled
+    c.advance(30_001);
+    e.tick().await;
+    assert!(saw(&drain_watch(&mut rx), "flow.jobs", "retrying"));
+    // the backoff ends: ready again
+    c.advance(10_000);
+    e.tick().await;
+    assert!(saw(&drain_watch(&mut rx), "flow.jobs", "ready"));
+    e.pump_now().await;
+    let second = line.assignments().remove(0);
+    complete(&e, &second, true).await;
+    assert!(saw(&drain_watch(&mut rx), "flow.jobs", "completed"));
+    // failed for good
+    let mut s = spec("demo.bad");
+    s.max_attempts = 1;
+    let bad = dispatch(&e, s).await;
+    e.pump_now().await;
+    complete(&e, &line.assignments().remove(0), false).await;
+    let ev = drain_watch(&mut rx);
+    assert!(saw(&ev, "flow.jobs", "failed"), "{ev:?}");
+    // retry, cancel and delete of a finished job
+    e.retry_job(&bad.id, "owner").await.unwrap();
+    assert!(saw(&drain_watch(&mut rx), "flow.jobs", "pending"));
+    e.cancel_job(&bad.id, "owner").await.unwrap();
+    assert!(saw(&drain_watch(&mut rx), "flow.jobs", "cancelled"));
+    e.delete_job(&bad.id, "owner").await.unwrap();
+    assert!(saw(&drain_watch(&mut rx), "flow.jobs", "deleted"));
+    // a running job that is cancelled ends as cancelled
+    let run = dispatch(&e, spec("demo.run")).await;
+    e.pump_now().await;
+    let a = line.assignments().remove(0);
+    e.cancel_job(&run.id, "owner").await.unwrap();
+    complete(&e, &a, false).await;
+    assert!(saw(&drain_watch(&mut rx), "flow.jobs", "cancelled"));
+}

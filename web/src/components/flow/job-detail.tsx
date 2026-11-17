@@ -12,7 +12,7 @@ import {
     Terminal,
     WifiOff,
 } from 'lucide-react';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
     flowJson,
     StateBadge,
@@ -30,9 +30,27 @@ import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
 import { OWNER_ONLY_REASON } from '@/hooks/use-is-owner';
 import { SetupStep, splitSetup } from '@/components/flow/setup-step';
+import { tailOf } from '@/lib/actions';
+import { liveHub, registerWatcher } from '@/lib/live';
 import flow from '@/lib/routes';
 
 const LIVE = ['PENDING', 'RUNNING', 'RETRYING'];
+
+/** A live chunk added to the newest attempt's log (the "Set up job" section stays whole under the 64 KB tail) */
+export function appendLog(d: JobDetail | null, text: string): JobDetail | null {
+    const attempts = d?.attempts ?? [];
+
+    if (!d || attempts.length === 0) {
+        return d;
+    }
+
+    const last = attempts.length - 1;
+    const next = [...attempts];
+
+    next[last] = { ...next[last], outputText: tailOf((next[last].outputText ?? '') + text) };
+
+    return { ...d, attempts: next };
+}
 
 /** The job, asked again every 2 s while it is live (`poll`) */
 export function useJob(id: string | null, poll = true) {
@@ -70,16 +88,53 @@ export function useJob(id: string | null, poll = true) {
     }, [load]);
 
     const live = detail !== null && LIVE.includes(stateKey(detail.job.state));
+    const [socket, setSocket] = useState(liveHub().state());
 
+    useEffect(() => liveHub().onState(setSocket), []);
+
+    // a running job: its log chunks are appended as they come (flow.logs:<id>), and a state change of this job reads
+    // the job again; no read per chunk. A read replaces the log, so nothing is shown twice.
+    useEffect(() => {
+        if (!id || !live) {
+            return;
+        }
+
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        const unregister = registerWatcher();
+        const stop = liveHub().watch([`flow.logs:${id}`, 'flow.jobs'], (topic, event) => {
+            const body = event?.payload.length
+                ? (JSON.parse(new TextDecoder().decode(event.payload)) as { id?: string; text?: string })
+                : {};
+
+            if (topic.startsWith('flow.logs:')) {
+                if (body.text) {
+                    setDetail((d) => appendLog(d, body.text ?? ''));
+                }
+            } else if (body.id === id && timer === null) {
+                timer = setTimeout(() => {
+                    timer = null;
+                    void load();
+                }, 250);
+            }
+        });
+
+        return () => {
+            stop();
+            unregister();
+            if (timer !== null) clearTimeout(timer);
+        };
+    }, [id, live, load]);
+
+    // a safety read (every 10 s on the live line, every 2 s while it is down)
     useEffect(() => {
         if (!poll || !live) {
             return;
         }
 
-        const t = setInterval(() => void load(), 2000);
+        const t = setInterval(() => void load(), socket === 'ws' ? 10_000 : 2000);
 
         return () => clearInterval(t);
-    }, [poll, live, load]);
+    }, [poll, live, load, socket]);
 
     return { detail, failure, reload: load, live };
 }
@@ -96,12 +151,36 @@ function Row({ k, children }: { k: string; children: React.ReactNode }) {
 export function Mono({
     children,
     className = '',
+    follow = false,
 }: {
     children: React.ReactNode;
     className?: string;
+    /** a growing log: stay at the bottom, but only while the reader is already there */
+    follow?: boolean;
 }) {
+    const ref = useRef<HTMLPreElement>(null);
+    const atBottom = useRef(true);
+
+    useLayoutEffect(() => {
+        const el = ref.current;
+
+        if (follow && el && atBottom.current) {
+            el.scrollTop = el.scrollHeight;
+        }
+    }, [follow, children]);
+
     return (
         <pre
+            ref={ref}
+            onScroll={
+                follow
+                    ? (e) => {
+                          const el = e.currentTarget;
+
+                          atBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
+                      }
+                    : undefined
+            }
             className={`max-h-72 overflow-auto rounded-lg border bg-muted/60 p-3 font-mono text-xs leading-relaxed break-words whitespace-pre-wrap ${className}`}
         >
             {children}
@@ -147,7 +226,7 @@ export function JobLog({ id }: { id: string }) {
                 {last?.runner && ` · ${last.runner}`}
             </p>
             {setup && <SetupStep info={setup} />}
-            <Mono className="max-h-48 bg-neutral-950 text-neutral-100">
+            <Mono follow className="max-h-48 bg-neutral-950 text-neutral-100">
                 {rest.trim() ||
                     (live ? 'Waiting for the first line…' : 'No output.')}
             </Mono>
@@ -162,7 +241,11 @@ function AttemptLog({ text }: { text?: string | null }) {
     return (
         <>
             {setup && <SetupStep info={setup} />}
-            {rest.trim() && <Mono className="max-h-48">{rest}</Mono>}
+            {rest.trim() && (
+                <Mono follow className="max-h-48">
+                    {rest}
+                </Mono>
+            )}
         </>
     );
 }

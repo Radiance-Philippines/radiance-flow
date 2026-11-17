@@ -123,6 +123,7 @@ async fn a_pipeline_passes_outputs_waits_for_approval_and_reruns_only_what_faile
     let dir = tempfile::tempdir().unwrap();
     let c = clock();
     let e = open(dir.path(), &c);
+    let mut watch = e.subscribe_watch();
     let mut line = runner(&e, "t", &["default"], 4).await;
     let v = e.validate_pipeline("name: x\nsteps:\n  a:\n    job: a\n    needs: [b]\n");
     assert!(!v.ok && !v.errors.is_empty());
@@ -149,6 +150,12 @@ async fn a_pipeline_passes_outputs_waits_for_approval_and_reruns_only_what_faile
     assert_eq!(r.state, pb::RunState::WaitingApproval as i32);
     let built = r.steps.iter().find(|s| s.key == "build").unwrap();
     assert_eq!(built.runner, "t", "the step shows the runner of its job");
+    let mut kinds = Vec::new();
+    while let Ok(w) = watch.try_recv() {
+        kinds.push((w.topic, w.kind));
+    }
+    assert!(kinds.iter().any(|(t, k)| t == "flow.runs" && k == "started"), "{kinds:?}");
+    assert!(kinds.iter().any(|(t, k)| t == "flow.runs" && k == "changed"), "a step change reaches the run view: {kinds:?}");
     // an approval with another parameter hash does not apply
     let wrong = e.approve(pb::ApproveRequest { run_id: run.id.clone(), step: "deploy".into(), params_hash: "x".into(), reject: false }, "owner").await;
     assert!(matches!(wrong, Err(Error::Precondition(_))));

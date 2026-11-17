@@ -464,7 +464,7 @@ export default function FlowSchedules({
     const [edit, setEdit] = useState<Form | null | 'new'>(null);
     const [drop, setDrop] = useState<Schedule | null>(null);
     const reason = owner ? undefined : OWNER_ONLY_REASON;
-    useFlowLive(['flow.jobs'], {
+    useFlowLive(['flow.schedules', 'flow.jobs'], {
         only: selected ? ['schedules', 'history'] : ['schedules'],
         every: 10000,
         enabled: edit === null,

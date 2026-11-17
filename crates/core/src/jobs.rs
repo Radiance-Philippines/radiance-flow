@@ -533,6 +533,7 @@ impl Engine {
             st.enqueue(jid, now);
         }
         self.audit(actor, "", "job.retry", id, &spec.name);
+        self.emit("flow.jobs", "pending", serde_json::json!({"id": id, "name": spec.name, "queue": spec.queue, "state": "pending"}));
         self.kick();
         self.job_now(jid).await
     }
@@ -614,6 +615,7 @@ impl Engine {
             return Err(Error::NotFound(format!("job {id}")));
         }
         self.audit(actor, "", "job.delete", id, "");
+        self.emit("flow.jobs", "deleted", serde_json::json!({"id": id, "state": "deleted"}));
         Ok(())
     }
 

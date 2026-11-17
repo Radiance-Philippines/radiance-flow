@@ -373,7 +373,7 @@ export default function FlowRun({
         !('error' in (run as object)) &&
         LIVE.includes(stateKey((run as Run).state));
     // a run in progress, every 5 s (its steps' logs ask Flow every 2 s on their own)
-    useFlowLive(['flow.runs'], { only: ['run'], enabled: live });
+    useFlowLive(['flow.runs', 'flow.jobs'], { only: ['run'], enabled: live });
 
     const known = run && !('error' in (run as object)) ? (run as Run) : null;
 
