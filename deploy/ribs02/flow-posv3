@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# Radiance Flow jobs for POS v3 staging on ribs02 (radiance-flow#16, docs/POSV3-STAGING.md). The ribs02 runner runs
+# this as posv3stg with the mode fixed in worker.toml and only typed parameters (FLOW_PARAM_*):
+#   flow-posv3 deploy   sha=<40 hex merge on main>  find CI's "Release <sha7>:" build on the deploy branch, download it,
+#                                                   hand it to posv3-staging-deploy.service (no network) → outputs rel
+#   flow-posv3 refresh                              start posv3-staging-refresh.service (no network) → outputs counts
+#   flow-posv3 check                                the release's deploy/staging-check.sh → outputs ok
+# Only the download talks to the network; activate.sh, migrations and the sanitizer run inside network-blocked units
+# (ribs02-base staging/posv3: the deploy unit runs as posv3stg, the refresh unit as root with a root-owned script; both
+# share /run/posv3-staging.lock). `systemctl start` also returns 0 when a unit's condition skips it, so every mode checks
+# what really happened (core/current, status.json's time) instead of trusting the exit code.
+set -euo pipefail
+ROOT=/srv/data/staging/posv3
+IN=$ROOT/incoming
+REPO=Radiance-Philippines/radiance-pos
+die() { echo "✗ $*" >&2; exit 2; }
+[[ -n "${FLOW_OUTPUT:-}" ]] || die "FLOW_OUTPUT is not set (run this through the Flow worker)"
+case "${1:-}" in
+    deploy)
+        sha="${FLOW_PARAM_SHA:-}"
+        [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || die "sha must be 40 hex characters"
+        # one deploy at a time: a second one would rewrite next.env while the unit runs the first
+        install -d -m 750 "$IN"
+        exec 9>"$IN/.deploy.lock"
+        flock -w 3000 9 || die "another staging deploy holds $IN/.deploy.lock"
+        T="$(tr -d '[:space:]' < /etc/posv3-staging/github-token)"
+        # the token reaches curl on stdin (-K -), never on its command line (any ribs02 user can read argv)
+        auth() { printf 'header = "Authorization: Bearer %s"\nheader = "Accept: application/vnd.github+json"\n' "$T"; }
+        api() { auth | curl -fsS -K - "https://api.github.com/repos/$REPO/$1"; }
+        # CI builds every main merge into the deploy branch as "Release <sha7>: …"; wait up to 40 min for it
+        build=""
+        for _ in $(seq 1 80); do
+            build="$(api "commits?sha=deploy&per_page=100" | jq -r --arg s "Release ${sha:0:7}:" '[.[] | select(.commit.message | startswith($s))][0].sha // empty' || true)"
+            [[ -n "$build" ]] && break
+            echo "waiting for CI's Release ${sha:0:7} build…"; sleep 30
+        done
+        [[ "$build" =~ ^[0-9a-f]{40}$ ]] || die "no \"Release ${sha:0:7}:\" on the deploy branch after 40 min"
+        rel="$(date -u +%Y%m%d%H%M%S)-${sha:0:7}"
+        tgz="$IN/$rel.tgz"
+        auth | curl -fsSL -K - "https://api.github.com/repos/$REPO/tarball/$build" -o "$tgz.part" && mv "$tgz.part" "$tgz"
+        unset T
+        echo "› downloaded deploy build ${build:0:7} for ${sha:0:7} ($(du -h "$tgz" | cut -f1))"
+        # the release's own deploy script, so staging always runs the deploy logic of the code it deploys
+        tar -xzf "$tgz" -C "$IN" --wildcards --strip-components=2 '*/deploy/staging-deploy.sh'
+        chmod 755 "$IN/staging-deploy.sh"
+        printf 'TGZ=%s\nREL=%s\n' "$tgz" "$rel" > "$IN/next.env"
+        sudo -n /usr/bin/systemctl start posv3-staging-deploy.service
+        live="$(basename "$(readlink "$ROOT/radiance-pos/core/current" 2>/dev/null || echo none)")"
+        [[ "$live" == "$rel" ]] || die "staging runs $live after the deploy, not $rel (see: journalctl -u posv3-staging-deploy)"
+        echo "› live on staging: $rel"
+        { echo "rel=$rel"; echo "build=$build"; } >> "$FLOW_OUTPUT"
+        # keep the last 3 downloaded releases
+        find "$IN" -maxdepth 1 -type f -name '*.tgz' -printf '%T@ %p\n' | sort -rn | tail -n +4 | cut -d' ' -f2- | xargs -r rm -f --
+        ;;
+    refresh)
+        st="$ROOT/status.json"
+        started=$(date +%s)
+        rc=0
+        sudo -n /usr/bin/systemctl start posv3-staging-refresh.service || rc=$?
+        [[ -r "$st" && $(stat -c %Y "$st") -ge $started ]] || die "no new $st (exit $rc): no release on core/current yet, or the refresh broke (journalctl -u posv3-staging-refresh)"
+        jq -r '"refreshed=\([.shops[] | select(.ok)] | length)", "failed=\(.failed)", "release=\(.release)"' "$st" >> "$FLOW_OUTPUT"
+        jq -r '.shops | to_entries[] | select(.value.ok | not) | "✗ \(.key): \(.value.error)"' "$st" >&2
+        if [[ $rc -ne 0 ]] || ! jq -e '.ok' "$st" >/dev/null; then die "$(jq -r .failed "$st") shop(s) failed to refresh (exit $rc)"; fi
+        echo "› $(jq -r '[.shops[]] | length' "$st") shops refreshed on staging ($(jq -r .release "$st"))"
+        ;;
+    check)
+        export POSV3_STAGING_PASSWORD
+        POSV3_STAGING_PASSWORD="$(tr -d '\n' < /etc/posv3-staging/password)"
+        rc=0
+        out="$(bash "$ROOT/radiance-pos/core/current/deploy/staging-check.sh")" || rc=$?
+        unset POSV3_STAGING_PASSWORD
+        echo "$out"
+        jq -r '"ok=\(.ok)", "failed=\(.failed)", "release=\(.release)"' <<<"$out" >> "$FLOW_OUTPUT" || die "staging-check printed no JSON (exit $rc)"
+        [[ $rc -eq 0 ]] || die "staging check failed: $(jq -r '[.checks[] | select(.ok | not) | "\(.check) \(.subject): \(.detail)"] | join("; ")' <<<"$out")"
+        ;;
+    *) die "mode must be deploy, refresh or check" ;;
+esac

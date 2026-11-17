@@ -1,0 +1,28 @@
+# Appended to /etc/radiance-flow/worker.toml on ribs02 (radiance-flow#16): POS v3 staging jobs, run as posv3stg through
+# /opt/radiance-flow/flow-posv3. The mode is fixed here; a job only brings typed parameters.
+
+[[job]]
+name = "posv3.stage.deploy"
+command = ["/opt/radiance-flow/flow-posv3", "deploy"]
+user = "posv3stg"
+workdir = "/srv/data/staging/posv3"
+timeout = 3000
+
+[job.params.sha]
+type = "string"
+pattern = '^[0-9a-f]{40}$'
+required = true
+
+[[job]]
+name = "posv3.stage.refresh"
+command = ["/opt/radiance-flow/flow-posv3", "refresh"]
+user = "posv3stg"
+workdir = "/srv/data/staging/posv3"
+timeout = 3600
+
+[[job]]
+name = "posv3.stage.check"
+command = ["/opt/radiance-flow/flow-posv3", "check"]
+user = "posv3stg"
+workdir = "/srv/data/staging/posv3"
+timeout = 600

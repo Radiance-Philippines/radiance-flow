@@ -426,6 +426,16 @@ mod tests {
     use super::*;
     use std::os::unix::fs::OpenOptionsExt;
 
+    /// deploy/ribs02/worker.posv3.toml (POS v3 staging jobs) is appended to ribs02's worker.toml as is.
+    #[test]
+    fn the_ribs02_posv3_staging_jobs_parse() {
+        let text = format!("url = \"http://100.115.18.3:50052\"\ntoken_file = \"/etc/radiance-flow/worker.token\"\n{}", include_str!("../../../deploy/ribs02/worker.posv3.toml"));
+        let c = Config::parse(&text).unwrap();
+        let names: Vec<&str> = c.jobs.iter().map(|j| j.name.as_str()).collect();
+        assert_eq!(names, ["posv3.stage.deploy", "posv3.stage.refresh", "posv3.stage.check"]);
+        assert!(c.jobs.iter().all(|j| j.user == "posv3stg" && j.command[0] == "/opt/radiance-flow/flow-posv3"));
+    }
+
     /// deploy/ribs02/worker.site.toml is appended to ribs02's worker.toml as is: it must stay valid.
     #[test]
     fn the_ribs02_site_jobs_parse() {
