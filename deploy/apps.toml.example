@@ -1,6 +1,8 @@
 # /etc/radiance-flow/apps.toml (mode 600). Tokens: `radiance-flow token new --app posv3 --scopes ...` prints the
 # token once and the lines below; Flow keeps only the SHA-256.
-# Scopes: dispatch:<queue glob>, publish:<topic glob>, subscribe:<topic glob>, pipelines:<name glob>, monitor, admin
+# Scopes: dispatch:<queue glob>, publish:<topic glob>, subscribe:<topic glob>, pipelines:<name glob>, monitor, admin,
+#   schedules:<name glob> (put/delete/switch/run its own schedules; the target must be a queue it may dispatch to or a
+#   pipeline it may start), queues:<name glob> (its own queues' concurrency, rate and pause).
 
 [[token]]
 app = "posv3"

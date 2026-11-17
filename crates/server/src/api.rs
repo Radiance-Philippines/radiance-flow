@@ -23,6 +23,23 @@ fn spec_queue(s: Option<&pb::JobSpec>) -> String {
     s.map_or_else(|| "default".into(), |s| if s.queue.is_empty() { "default".to_string() } else { s.queue.clone() })
 }
 
+/// An app manages its own schedules with a `schedules:<glob>` scope (e.g. store-loco's `schedules:store.*`), and only ones
+/// whose target it may start itself: `dispatch` on the job's queue, or `pipelines` for the pipeline. A schedule never lets
+/// a token run what it couldn't dispatch. Admin may do anything.
+fn may_schedule(p: &Principal, s: &pb::Schedule) -> Result<()> {
+    p.require("schedules", &s.name)?;
+    match &s.target {
+        Some(pb::schedule::Target::Job(j)) => p.require("dispatch", &spec_queue(Some(j))),
+        Some(pb::schedule::Target::Pipeline(name)) => p.require("pipelines", name),
+        None => Ok(()), // put_schedule refuses a schedule without a target
+    }
+}
+
+/// Reading a schedule: `monitor`, or the schedules scope for that name.
+fn may_read_schedule(p: &Principal, name: &str) -> Result<()> {
+    if p.require_monitor().is_ok() { Ok(()) } else { p.require("schedules", name) }
+}
+
 impl Api {
     // ---- Jobs ----------------------------------------------------------------------------------------------------
 
@@ -193,37 +210,52 @@ impl Api {
     // ---- Schedules -----------------------------------------------------------------------------------------------
 
     pub async fn schedules_put(&self, p: &Principal, r: pb::Schedule) -> Result<pb::Schedule> {
-        p.require_admin()?;
+        may_schedule(p, &r)?;
         self.engine.put_schedule(r, &p.who()).await
     }
 
     pub async fn schedules_get(&self, p: &Principal, r: pb::ScheduleRef) -> Result<pb::Schedule> {
-        p.require_monitor()?;
+        may_read_schedule(p, &r.name)?;
         self.engine.get_schedule(&r.name)
     }
 
+    /// `monitor` sees every schedule; a token with only a schedules scope sees the ones it names (for an app's boot-time
+    /// sync: put what the code has, delete its own that the code no longer has).
     pub async fn schedules_list(&self, p: &Principal, r: pb::ListSchedulesRequest) -> Result<pb::ListSchedulesResponse> {
-        p.require_monitor()?;
-        Ok(self.engine.list_schedules(&r))
+        if p.require_monitor().is_ok() {
+            return Ok(self.engine.list_schedules(&r));
+        }
+        if !p.scopes.iter().any(|s| s == "schedules" || s.starts_with("schedules:")) {
+            return Err(Error::Denied("monitor scope needed".into()));
+        }
+        let mut all = self.engine.list_schedules(&pb::ListSchedulesRequest { page: Some(pb::Page { size: 500, ..Default::default() }) });
+        all.schedules.retain(|s| p.allows("schedules", &s.name));
+        all.page = None;
+        Ok(all)
     }
 
     pub async fn schedules_delete(&self, p: &Principal, r: pb::ScheduleRef) -> Result<pb::Empty> {
-        p.require_admin()?;
+        p.require("schedules", &r.name)?;
         self.engine.delete_schedule(&r.name, &p.who()).await.map(|()| pb::Empty {})
     }
 
+    /// Switching on or running a schedule fires its STORED target: the caller must be allowed to start that target.
     pub async fn schedules_set_enabled(&self, p: &Principal, r: pb::SetEnabledRequest) -> Result<pb::Schedule> {
-        p.require_admin()?;
+        if !p.is_admin() {
+            may_schedule(p, &self.engine.get_schedule(&r.name)?)?;
+        }
         self.engine.set_schedule_enabled(&r.name, r.enabled, &p.who()).await
     }
 
     pub async fn schedules_run_now(&self, p: &Principal, r: pb::ScheduleRef) -> Result<pb::ScheduleFire> {
-        p.require_admin()?;
+        if !p.is_admin() {
+            may_schedule(p, &self.engine.get_schedule(&r.name)?)?;
+        }
         self.engine.run_schedule_now(&r.name, &p.who()).await
     }
 
     pub async fn schedules_history(&self, p: &Principal, r: pb::HistoryRequest) -> Result<pb::HistoryResponse> {
-        p.require_monitor()?;
+        may_read_schedule(p, &r.name)?;
         self.engine.schedule_history(r).await
     }
 
@@ -429,8 +461,9 @@ impl Api {
 
     // ---- Admin ---------------------------------------------------------------------------------------------------
 
+    /// Queue settings: admin, or an app's `queues:<glob>` scope for its own queues (store-loco sets its caps at boot).
     pub async fn admin_put_queue(&self, p: &Principal, r: pb::QueueSettings) -> Result<pb::QueueSettings> {
-        p.require_admin()?;
+        p.require("queues", &r.name)?;
         self.engine.put_queue(r, &p.who()).await
     }
 
@@ -463,5 +496,55 @@ impl Api {
     #[allow(dead_code)]
     pub fn parse_id(s: &str) -> Result<Id> {
         Id::parse(s).ok_or_else(|| Error::Invalid("id".into()))
+    }
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+
+    fn p(scopes: &[&str]) -> Principal {
+        Principal {
+            app: "store".into(),
+            name: String::new(),
+            scopes: scopes.iter().map(|s| (*s).to_string()).collect(),
+            runner: None,
+            actor: String::new(),
+            ip: String::new(),
+        }
+    }
+
+    fn job(name: &str, queue: &str, target: &str) -> pb::Schedule {
+        pb::Schedule {
+            name: name.into(),
+            target: Some(pb::schedule::Target::Job(pb::JobSpec { name: target.into(), queue: queue.into(), ..Default::default() })),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn an_app_schedules_only_its_own_names_and_what_it_may_dispatch() {
+        let store = p(&["dispatch:store*", "schedules:store.*", "queues:store*"]);
+        assert!(may_schedule(&store, &job("store.mail-sweep", "store-messages", "store.mail.sweep")).is_ok());
+        // someone else's schedule name
+        assert!(may_schedule(&store, &job("posv3.hourly-sweep", "store", "store.mail.sweep")).is_err());
+        // its own name, but a target it may not dispatch (a ribs02 deploy, a POS queue)
+        assert!(may_schedule(&store, &job("store.x", "default", "site.deploy")).is_err());
+        assert!(may_schedule(&store, &job("store.x", "posv3", "posv3.backup.snapshot")).is_err());
+        // a pipeline needs the pipelines scope
+        let pipe = pb::Schedule { name: "store.p".into(), target: Some(pb::schedule::Target::Pipeline("radianceph-site".into())), ..Default::default() };
+        assert!(may_schedule(&store, &pipe).is_err());
+        assert!(may_schedule(&p(&["admin"]), &pipe).is_ok());
+        // reading: its own names without monitor; others need monitor
+        assert!(may_read_schedule(&store, "store.mail-sweep").is_ok());
+        assert!(may_read_schedule(&store, "posv3.hourly-sweep").is_err());
+        assert!(may_read_schedule(&p(&["monitor"]), "posv3.hourly-sweep").is_ok());
+        // queues
+        assert!(store.require("queues", "store-imports").is_ok());
+        assert!(store.require("queues", "posv3").is_err());
+        // the old tokens keep working as before: posv3's token gets no schedules or queues
+        let posv3 = p(&["dispatch:posv3*", "publish:pos.*", "pipelines:posv3-*"]);
+        assert!(may_schedule(&posv3, &job("posv3.x", "posv3", "posv3.shop.list")).is_err());
+        assert!(posv3.require("queues", "posv3").is_err());
     }
 }
