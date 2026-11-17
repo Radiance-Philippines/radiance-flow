@@ -52,6 +52,7 @@ message Hello {
   int32 capacity = 4;
   repeated LeaseRef held = 5;      // jobs still running here after a reconnect: their leases carry on
   HostStats stats = 6;
+  string os = 7;                   // optional: the runner host's OS, e.g. "Ubuntu 24.04.1 LTS" (shown in the job's Set up job step)
 }
 
 message WorkerHeartbeat {

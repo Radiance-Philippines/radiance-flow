@@ -147,6 +147,8 @@ async fn a_pipeline_passes_outputs_waits_for_approval_and_reruns_only_what_faile
     e.follow_ups_now().await;
     let r = e.get_run(&run.id).await.unwrap();
     assert_eq!(r.state, pb::RunState::WaitingApproval as i32);
+    let built = r.steps.iter().find(|s| s.key == "build").unwrap();
+    assert_eq!(built.runner, "t", "the step shows the runner of its job");
     // an approval with another parameter hash does not apply
     let wrong = e.approve(pb::ApproveRequest { run_id: run.id.clone(), step: "deploy".into(), params_hash: "x".into(), reject: false }, "owner").await;
     assert!(matches!(wrong, Err(Error::Precondition(_))));

@@ -29,6 +29,7 @@ import { Callout } from '@/components/network-ui';
 import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
 import { OWNER_ONLY_REASON } from '@/hooks/use-is-owner';
+import { SetupStep, splitSetup } from '@/components/flow/setup-step';
 import flow from '@/lib/routes';
 
 const LIVE = ['PENDING', 'RUNNING', 'RETRYING'];
@@ -124,6 +125,7 @@ function pretty(text: string, json: boolean): string {
 export function JobLog({ id }: { id: string }) {
     const { detail, failure, live } = useJob(id);
     const last = detail?.attempts?.at(-1);
+    const { setup, rest } = splitSetup(last?.outputText);
 
     if (failure) {
         return (
@@ -144,11 +146,24 @@ export function JobLog({ id }: { id: string }) {
                 {live ? 'Live log, every 2 seconds' : 'Log'}
                 {last?.runner && ` · ${last.runner}`}
             </p>
+            {setup && <SetupStep info={setup} />}
             <Mono className="max-h-48 bg-neutral-950 text-neutral-100">
-                {last?.outputText?.trim() ||
+                {rest.trim() ||
                     (live ? 'Waiting for the first line…' : 'No output.')}
             </Mono>
         </div>
+    );
+}
+
+/** An attempt's log: its "Set up job" step first (collapsed), then the runner's own output */
+function AttemptLog({ text }: { text?: string | null }) {
+    const { setup, rest } = splitSetup(text);
+
+    return (
+        <>
+            {setup && <SetupStep info={setup} />}
+            {rest.trim() && <Mono className="max-h-48">{rest}</Mono>}
+        </>
     );
 }
 
@@ -383,11 +398,7 @@ export function JobBody({
                                         {a.error}
                                     </p>
                                 )}
-                                {a.outputText && (
-                                    <Mono className="max-h-48">
-                                        {a.outputText}
-                                    </Mono>
-                                )}
+                                <AttemptLog text={a.outputText} />
                             </li>
                         ))}
                     </ol>

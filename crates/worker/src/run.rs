@@ -23,6 +23,19 @@ pub(crate) fn hostname() -> String {
         .unwrap_or_else(|| "unknown".into())
 }
 
+/// The host's OS name: `PRETTY_NAME` of `/etc/os-release` (empty when unreadable).
+pub(crate) fn os_name() -> String {
+    std::fs::read_to_string("/etc/os-release").map(|t| pretty_name(&t)).unwrap_or_default()
+}
+
+fn pretty_name(os_release: &str) -> String {
+    os_release
+        .lines()
+        .find_map(|l| l.strip_prefix("PRETTY_NAME="))
+        .map(|v| v.trim().trim_matches(|c| c == '"' || c == '\'').to_string())
+        .unwrap_or_default()
+}
+
 /// Loads `worker.toml` and runs until SIGTERM (or SIGINT): no new jobs, running ones get `drain` seconds (60 by
 /// default), then they are cancelled.
 pub async fn run(config: &Path) -> Result<()> {
@@ -62,6 +75,7 @@ where
         capacity: cfg.capacity,
         version: env!("CARGO_PKG_VERSION").to_string(),
         host: hostname(),
+        os: os_name(),
         stats: Some(Arc::new(move || sampler.lock().sample())),
         // the worker's own kill (TERM, then KILL after kill_grace) needs to finish before the runner gives up
         cancel_grace: Duration::from_secs(cfg.kill_grace + 5),
@@ -89,4 +103,16 @@ where
     }
     tracing::info!("worker stopped");
     Ok(())
+}
+
+#[cfg(test)]
+mod os_tests {
+    use super::pretty_name;
+
+    #[test]
+    fn pretty_name_is_read_from_os_release() {
+        let t = "NAME=\"Ubuntu\"\nPRETTY_NAME=\"Ubuntu 24.04.1 LTS\"\nID=ubuntu\n";
+        assert_eq!(pretty_name(t), "Ubuntu 24.04.1 LTS");
+        assert_eq!(pretty_name("ID=x\n"), "");
+    }
 }

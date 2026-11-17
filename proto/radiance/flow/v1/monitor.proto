@@ -106,6 +106,7 @@ message Runner {
   string token_last_ip = 20;
   int32 offline_alert_s = 21;
   int64 connected_at = 22;
+  string os = 23;                // the host OS the runner reported ("" = unknown)
 }
 
 message ListRunnersRequest {

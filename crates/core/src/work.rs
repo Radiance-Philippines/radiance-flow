@@ -4,7 +4,7 @@
 //! a crashed worker, a dropped connection), or at the job's timeout; then the job retries after its backoff or goes
 //! to Failed after its last try.
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use radiance_flow_proto::v1::{self as pb, AttemptState, JobState, ServerMessage, server_message::Msg};
@@ -26,6 +26,13 @@ pub enum End {
     Cancelled,
 }
 
+/// Who may take the next job in a selection round.
+#[derive(Clone, Copy)]
+enum Cand {
+    Stream(Id),
+    Waiter(usize),
+}
+
 /// Where a job goes after a pick.
 enum Target {
     Conn(mpsc::Sender<ServerMessage>),
@@ -43,7 +50,57 @@ struct Pick {
     started: i64,
     deadline: i64,
     first_wait: Option<i64>,
+    /// The "Set up job" section, also sent as the attempt's first live log lines.
+    setup: String,
     target: Target,
+}
+
+/// What the "Set up job" section says about a runner.
+struct RunnerInfo {
+    name: String,
+    kind: i32,
+    host: String,
+    os: String,
+    labels: Vec<String>,
+    version: String,
+}
+
+impl RunnerMem {
+    fn info(&self) -> RunnerInfo {
+        RunnerInfo {
+            name: self.name.clone(),
+            kind: self.kind,
+            host: self.host.clone(),
+            os: self.os.clone(),
+            labels: self.labels.clone(),
+            version: self.version.clone(),
+        }
+    }
+}
+
+/// Opens every attempt's log: a `::group::Set up job` ... `::endgroup::` section of `Key: value` lines (see
+/// docs/PROTOCOL.md). The web app folds it into the first, collapsed step.
+fn setup_text(r: &RunnerInfo, id: Id, queue: &str, job: &str, attempt: (i32, i32), waited_ms: i64, flow: &str) -> String {
+    let kind = match pb::RunnerKind::try_from(r.kind) {
+        Ok(pb::RunnerKind::Machine) => "machine",
+        Ok(pb::RunnerKind::Stream) => "stream",
+        Ok(pb::RunnerKind::Https) => "https",
+        _ => "unknown",
+    };
+    let one = |s: &str| if s.trim().is_empty() { "unknown".to_string() } else { s.trim().replace('\n', " ") };
+    let labels = if r.labels.is_empty() { "none".to_string() } else { r.labels.join(", ") };
+    format!(
+        "::group::Set up job\nRunner: {}\nRunner kind: {kind}\nRunner id: {id}\nHost: {}\nOS: {}\nLabels: {labels}\n\
+         Runner version: {}\nQueue: {queue}\nJob: {job}\nAttempt: {} of {}\nWaited: {}.{} s\nFlow version: {flow}\n::endgroup::\n",
+        one(&r.name),
+        one(&r.host),
+        one(&r.os),
+        one(&r.version),
+        attempt.0,
+        attempt.1,
+        waited_ms / 1000,
+        (waited_ms % 1000) / 100,
+    )
 }
 
 fn matches(r: &RunnerMem, allow: &[String], job: &crate::engine::JobMem) -> bool {
@@ -187,57 +244,101 @@ impl Engine {
         }
     }
 
+    /// Least-busy selection. Every round, the runners that may take a job now (stream or machine runners on their
+    /// line, and pull waiters still wanting jobs) are ranked by load: running/capacity first, then running jobs,
+    /// then round-robin (the pointer moves just past the runner that last got a job). The best-ranked runner that
+    /// has an eligible ready job takes it, and the round repeats until nothing more fits. A runner that finds no
+    /// job is left out for the rest of the pass; its jobs only get scarcer.
     fn select(&self, st: &mut State, now: i64) -> Vec<Pick> {
         let mut picks = Vec::new();
         if self.is_stopping() {
             return picks;
         }
-        // pull waiters first (they are blocked in a request), then stream runners, round-robin
-        let mut wi = 0;
-        while wi < st.waiters.len() {
-            let (runner, queues, names, max) = {
-                let w = &st.waiters[wi];
-                (w.runner, w.queues.clone(), w.job_names.clone(), w.max)
+        let mut order: Vec<Id> = st.runners.keys().copied().collect();
+        order.sort();
+        let n = order.len();
+        let mut got = vec![0usize; st.waiters.len()];
+        let mut idle_streams: HashSet<Id> = HashSet::new();
+        let mut idle_waiters: HashSet<usize> = HashSet::new();
+        loop {
+            let rr = if n == 0 { 0 } else { st.rr % n };
+            let load = |r: &RunnerMem, idx: usize| {
+                let running = r.running.len();
+                let cap = usize::try_from(r.capacity.max(1)).unwrap_or(1);
+                (running * 1_000_000 / cap, running, (idx + n - rr) % n)
             };
-            let mut got = 0;
-            while got < max {
-                let ok = st.runners.get(&runner).is_some_and(|r| {
-                    r.admin == pb::RunnerState::Online as i32 && r.free() > 0
-                });
-                if !ok {
-                    break;
-                }
-                let Some(job) = pick_for(st, runner, &queues, &names, now) else { break };
-                if let Some(p) = self.lease_job(st, job, runner, Target::Waiter(wi), now) {
-                    picks.push(p);
-                    got += 1;
-                }
-            }
-            wi += 1;
-        }
-        let mut ids: Vec<Id> = st.runners.iter().filter(|(_, r)| r.takes_new() && r.free() > 0).map(|(id, _)| *id).collect();
-        ids.sort();
-        if !ids.is_empty() {
-            st.rr = (st.rr + 1) % ids.len();
-            ids.rotate_left(st.rr);
-        }
-        let mut progress = true;
-        while progress {
-            progress = false;
-            for rid in &ids {
-                let Some(r) = st.runners.get(rid) else { continue };
-                if !r.takes_new() || r.free() == 0 {
+            let mut cands: Vec<((usize, usize, usize, u8), Cand)> = Vec::new();
+            for (idx, rid) in order.iter().enumerate() {
+                if idle_streams.contains(rid) {
                     continue;
                 }
-                let queues = r.queues.clone();
-                let allow = r.conn.as_ref().map(|c| c.allow.clone()).unwrap_or_default();
-                let Some(tx) = r.conn.as_ref().map(|c| c.tx.clone()) else { continue };
-                if let Some(job) = pick_for(st, *rid, &queues, &allow, now)
-                    && let Some(p) = self.lease_job(st, job, *rid, Target::Conn(tx), now)
+                if let Some(r) = st.runners.get(rid)
+                    && r.takes_new()
+                    && r.free() > 0
                 {
-                    picks.push(p);
-                    progress = true;
+                    let (a, b, c) = load(r, idx);
+                    cands.push(((a, b, c, 1), Cand::Stream(*rid)));
                 }
+            }
+            for (wi, w) in st.waiters.iter().enumerate() {
+                if got[wi] >= w.max || idle_waiters.contains(&wi) {
+                    continue;
+                }
+                let Some(idx) = order.iter().position(|x| *x == w.runner) else { continue };
+                if let Some(r) = st.runners.get(&w.runner)
+                    && r.admin == pb::RunnerState::Online as i32
+                    && r.free() > 0
+                {
+                    let (a, b, c) = load(r, idx);
+                    // on an exact tie a waiter (blocked in a request) goes before a stream line
+                    cands.push(((a, b, c, 0), Cand::Waiter(wi)));
+                }
+            }
+            if cands.is_empty() {
+                break;
+            }
+            cands.sort_by_key(|(k, _)| *k);
+            let mut progressed = false;
+            for (_, cand) in cands {
+                match cand {
+                    Cand::Stream(rid) => {
+                        let Some(r) = st.runners.get(&rid) else { continue };
+                        let queues = r.queues.clone();
+                        let allow = r.conn.as_ref().map(|c| c.allow.clone()).unwrap_or_default();
+                        let Some(tx) = r.conn.as_ref().map(|c| c.tx.clone()) else {
+                            idle_streams.insert(rid);
+                            continue;
+                        };
+                        let pick = pick_for(st, rid, &queues, &allow, now)
+                            .and_then(|job| self.lease_job(st, job, rid, Target::Conn(tx), now));
+                        if let Some(p) = pick {
+                            picks.push(p);
+                            st.rr = order.iter().position(|x| *x == rid).map_or(0, |i| i + 1);
+                            progressed = true;
+                            break;
+                        }
+                        idle_streams.insert(rid);
+                    }
+                    Cand::Waiter(wi) => {
+                        let (runner, queues, names) = {
+                            let w = &st.waiters[wi];
+                            (w.runner, w.queues.clone(), w.job_names.clone())
+                        };
+                        let pick = pick_for(st, runner, &queues, &names, now)
+                            .and_then(|job| self.lease_job(st, job, runner, Target::Waiter(wi), now));
+                        if let Some(p) = pick {
+                            picks.push(p);
+                            got[wi] += 1;
+                            st.rr = order.iter().position(|x| *x == runner).map_or(0, |i| i + 1);
+                            progressed = true;
+                            break;
+                        }
+                        idle_waiters.insert(wi);
+                    }
+                }
+            }
+            if !progressed {
+                break;
             }
         }
         picks
@@ -249,9 +350,9 @@ impl Engine {
         let token = self.ids.secret_hex(16);
         let attempt = self.ids.next(now);
         let ttl = self.cfg.lease_ttl_ms;
-        let (rname, rkind, conn) = {
+        let (rname, rkind, conn, info) = {
             let r = st.runners.get(&runner)?;
-            (r.name.clone(), r.kind, r.conn.as_ref().map_or(0, |c| c.id))
+            (r.name.clone(), r.kind, r.conn.as_ref().map_or(0, |c| c.id), r.info())
         };
         let job = st.jobs.get_mut(&id)?;
         let timeout = if job.spec.timeout_s > 0 { job.spec.timeout_s } else { self.cfg.default_timeout_s };
@@ -266,6 +367,15 @@ impl Engine {
             Some((now - job.ready_at).max(0))
         };
         let number = job.attempts;
+        let setup = setup_text(
+            &info,
+            runner,
+            &job.spec.queue,
+            &job.spec.name,
+            (number, job.max_attempts),
+            (now - job.ready_at).max(0),
+            &self.cfg.version,
+        );
         let https = rkind == pb::RunnerKind::Https as i32;
         job.lease = Some(LeaseMem {
             fence,
@@ -281,8 +391,9 @@ impl Engine {
             // an HTTPS attempt is held by its open request; the caller heartbeats it
             expires: if https { deadline } else { now + ttl },
             outputs: BTreeMap::new(),
+            setup: setup.clone().into_bytes(),
             log: VecDeque::new(),
-            log_dirty: false,
+            log_dirty: true,
         });
         let heavy = job.spec.heavy;
         let qname = job.spec.queue.clone();
@@ -313,6 +424,7 @@ impl Engine {
             started: now,
             deadline,
             first_wait,
+            setup,
             target,
         })
     }
@@ -320,12 +432,14 @@ impl Engine {
     fn send_picks(self: &Arc<Self>, picks: Vec<Pick>, checkpoints: Vec<Vec<u8>>) {
         let mut waiter_out: BTreeMap<usize, Vec<pb::Assignment>> = BTreeMap::new();
         let mut events = Vec::new();
+        let mut logs = Vec::new();
         {
             let st = self.st.lock();
             for (p, cp) in picks.into_iter().zip(checkpoints) {
                 let Some(job) = st.jobs.get(&p.job) else { continue };
                 let mut j = self.job_proto(job);
                 j.checkpoint = cp;
+                logs.push((p.job, p.setup.clone()));
                 events.push(serde_json::json!({"id": p.job.to_string(), "name": job.spec.name, "queue": job.spec.queue,
                     "state": "running", "attempt": p.number, "runner": p.runner}));
                 let a = pb::Assignment { job: Some(j), fence: p.fence, lease: p.lease, attempt: p.number, deadline: p.deadline };
@@ -342,6 +456,9 @@ impl Engine {
         }
         for e in events {
             self.emit("flow.jobs", "running", e);
+        }
+        for (jid, text) in logs {
+            self.emit(&format!("flow.logs:{jid}"), "log", serde_json::json!({"id": jid.to_string(), "text": text}));
         }
         if !waiter_out.is_empty() {
             let mut st = self.st.lock();
@@ -382,6 +499,7 @@ impl Engine {
         r.conn = Some(ConnMem { id: conn_id, tx, allow: hello.job_names.clone(), since: now });
         r.version.clone_from(&hello.version);
         r.host.clone_from(&hello.host);
+        r.os.clone_from(&hello.os);
         if hello.capacity > 0 && r.kind != pb::RunnerKind::Https as i32 {
             r.capacity = hello.capacity.min(r.capacity.max(1).max(hello.capacity));
         }
@@ -684,6 +802,7 @@ impl Engine {
                     log.drain(..log.len() - cfg.log_tail_bytes);
                 }
             }
+            log.splice(0..0, lease.setup.iter().copied());
             let outputs_json = serde_json::to_vec(&merged).unwrap_or_default();
             let write = (
                 lease.attempt,
@@ -780,7 +899,7 @@ impl Engine {
                     && l.log_dirty
                 {
                     l.log_dirty = false;
-                    rows.push((l.attempt, l.log.iter().copied().collect::<Vec<u8>>()));
+                    rows.push((l.attempt, l.setup.iter().chain(l.log.iter()).copied().collect::<Vec<u8>>()));
                 }
             }
         }

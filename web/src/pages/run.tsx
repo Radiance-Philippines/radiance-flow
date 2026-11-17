@@ -8,6 +8,7 @@ import {
     ChevronsUp,
     ExternalLink,
     RotateCcw,
+    ServerCog,
     ThumbsDown,
     ThumbsUp,
 } from 'lucide-react';
@@ -86,6 +87,17 @@ function StepPanel({ run, step }: { run: Run; step: StepRun }) {
                     ` · took ${fDuration(num(step.finishedAt) - num(step.startedAt))}`}
                 {step.approvedBy && ` · approved by ${step.approvedBy}`}
             </p>
+            {step.runner && (
+                <p
+                    className="flex items-center gap-1.5 text-sm text-muted-foreground"
+                    data-test="step-runner"
+                >
+                    <ServerCog className="size-4" /> Ran on{' '}
+                    <span className="font-medium text-foreground">
+                        {step.runner}
+                    </span>
+                </p>
+            )}
             {key === 'WAITING_APPROVAL' && (
                 <Callout tone="warn" title="Waiting for approval">
                     <p>

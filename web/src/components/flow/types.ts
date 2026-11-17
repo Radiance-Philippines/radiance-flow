@@ -192,6 +192,8 @@ export type StepRun = {
     error?: string;
     needs?: string[];
     approvedBy?: string;
+    /** the runner of the step's job (current or last attempt) */
+    runner?: string;
     matrix?: Record<string, string>;
 };
 

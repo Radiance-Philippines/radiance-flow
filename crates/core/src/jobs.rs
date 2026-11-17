@@ -369,7 +369,7 @@ impl Engine {
             if let Some(l) = &mem.lease {
                 j.outputs = l.outputs.clone().into_iter().collect();
                 if let Some(a) = attempts.iter_mut().find(|a| a.number == l.number) {
-                    a.output_tail = l.log.iter().copied().collect();
+                    a.output_tail = l.setup.iter().chain(l.log.iter()).copied().collect();
                 }
             }
         }

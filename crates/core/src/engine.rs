@@ -100,6 +100,8 @@ pub(crate) struct LeaseMem {
     pub deadline: i64,
     pub expires: i64,
     pub outputs: BTreeMap<String, String>,
+    /// The "Set up job" section that opens the attempt's log (kept whole when the tail is cut).
+    pub setup: Vec<u8>,
     pub log: VecDeque<u8>,
     pub log_dirty: bool,
 }
@@ -197,6 +199,8 @@ pub(crate) struct RunnerMem {
     pub secret: String,
     pub version: String,
     pub host: String,
+    /// The host OS the runner reported in its Hello ("" = unknown).
+    pub os: String,
     pub created_at: i64,
     pub last_seen: i64,
     pub token_last_ip: String,

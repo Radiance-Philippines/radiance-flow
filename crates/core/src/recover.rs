@@ -32,6 +32,7 @@ pub(crate) fn runner_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<(Runner
             secret: r.get(10)?,
             version: r.get(11)?,
             host: r.get(12)?,
+            os: String::new(),
             created_at: r.get(13)?,
             last_seen: r.get(14)?,
             token_last_ip: r.get(15)?,
@@ -231,6 +232,7 @@ pub(crate) fn load(e: &Arc<Engine>) -> Result<()> {
                         deadline: deadline.max(now + ttl),
                         expires,
                         outputs: Default::default(),
+                        setup: Vec::new(),
                         log: Default::default(),
                         log_dirty: false,
                     });

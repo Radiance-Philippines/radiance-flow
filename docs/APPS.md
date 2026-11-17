@@ -48,6 +48,8 @@ Radiance Flow session (or whoever runs store-vps) makes them; you never edit sto
    because your own database is the record, Flow only carries the message.
 4. **If your app runs jobs itself** (instead of only dispatching them): a runner registration (Runners → Register a
    runner in the web app, one-time code, then the owner approves it). See [PROTOCOL.md §2 and §5](PROTOCOL.md).
+   Flow balances load across runners (least busy first) and every job's history says which runner ran it, starting with a
+   "Set up job" section in its log (format in [PROTOCOL.md §5](PROTOCOL.md)).
 
 ## 1. Dispatch a job
 

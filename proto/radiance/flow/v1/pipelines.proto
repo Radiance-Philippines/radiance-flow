@@ -121,6 +121,7 @@ message StepRun {
   bool continue_on_error = 10;
   repeated string needs = 11;
   string approved_by = 12;
+  string runner = 13;              // the runner of the job's current or last attempt ("" = none yet)
 }
 
 message PipelineRun {

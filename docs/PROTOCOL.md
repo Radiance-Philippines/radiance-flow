@@ -141,3 +141,35 @@ The exchange:
 ## 5. Machine runners
 
 `sudo radiance-flow worker setup --url http://100.115.18.3:50052 --name ribs02` reads the one-time code (from the admin's **Register a runner**) from stdin, then waits for the owner's approval. `worker.toml` lists the only jobs this machine runs. Commands run directly, never through a shell, never as root. Parameters arrive as `FLOW_PARAM_<NAME>` / `FLOW_PARAMS` (JSON). Outputs are written as `key=value` lines to `$FLOW_OUTPUT`, and checkpoints to `$FLOW_CHECKPOINT`. The full format is in `crates/worker`.
+
+### Which runner gets a job, and the "Set up job" section
+
+Load is balanced across runners (machine, stream and HTTPS alike). Every ready job goes to the eligible runner with the
+most room: lowest running/capacity ratio, then fewest running jobs, then round-robin on a tie. Eligible means the same
+rules as always: the runner's queues, the job's `runs_on` labels, the allow-list (`job_names`), one `heavy` job at a time,
+the runner is active (not paused, draining, pending or rejected) and has a free slot. A runner never runs more than its
+capacity.
+
+When Flow leases a job, the attempt's log opens with a section like this (also sent live on `flow.logs:<job id>`, and kept
+whole in the attempt's `output_tail` when the 64 KB tail is cut or replaced by the runner's final tail):
+
+```
+::group::Set up job
+Runner: ribs02
+Runner kind: machine          (machine | stream | https)
+Runner id: 01K...
+Host: ribs02
+OS: Ubuntu 24.04.1 LTS        (unknown when the runner doesn't report it)
+Labels: ribs02, linux
+Runner version: 0.4.0
+Queue: default
+Job: demo.build
+Attempt: 1 of 5
+Waited: 2.5 s                 (ready until leased)
+Flow version: 0.4.0
+::endgroup::
+```
+
+Runners report their OS in the optional `Hello.os` field (the worker sends `PRETTY_NAME` from `/etc/os-release`). The web
+app shows this section as the first, collapsed step of a job, and every pipeline run step shows its runner
+(`StepRun.runner`).

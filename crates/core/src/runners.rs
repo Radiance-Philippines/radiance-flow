@@ -91,6 +91,7 @@ impl Engine {
             token_last_ip: r.token_last_ip.clone(),
             offline_alert_s: r.offline_alert_s,
             connected_at: r.conn.as_ref().map_or(0, |c| c.since),
+            os: r.os.clone(),
         }
     }
 
@@ -214,6 +215,7 @@ impl Engine {
             secret: String::new(),
             version: req.version.clone(),
             host: req.host.clone(),
+            os: String::new(),
             created_at: now,
             last_seen: now,
             token_last_ip: ip.to_string(),
@@ -341,6 +343,7 @@ impl Engine {
             secret: secret.clone(),
             version: String::new(),
             host: String::new(),
+            os: String::new(),
             created_at: now,
             last_seen: 0,
             token_last_ip: String::new(),
@@ -396,6 +399,7 @@ impl Engine {
             secret: String::new(),
             version: self.cfg.version.clone(),
             host: "flow".into(),
+            os: String::new(),
             created_at: now,
             last_seen: now,
             token_last_ip: String::new(),

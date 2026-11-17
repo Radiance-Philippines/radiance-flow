@@ -60,6 +60,8 @@ pub struct RunnerOptions {
     pub capacity: usize,
     pub version: String,
     pub host: String,
+    /// The host's OS for the job's "Set up job" step (e.g. `Ubuntu 24.04.1 LTS`); empty = not reported.
+    pub os: String,
     /// Host stats for `Hello` and heartbeats; none when `None`.
     pub stats: Option<StatsFn>,
     /// After a shutdown's drain time ran out and the jobs were told to cancel: how long they get to report.
@@ -73,6 +75,7 @@ impl Default for RunnerOptions {
             capacity: 1,
             version: String::new(),
             host: String::new(),
+            os: String::new(),
             stats: None,
             cancel_grace: Duration::from_secs(15),
         }
@@ -474,6 +477,7 @@ impl Runner {
                 capacity: i32::try_from(s.opts.capacity).unwrap_or(i32::MAX),
                 held: s.held(),
                 stats: s.stats(),
+                os: s.opts.os.clone(),
             })),
         }
     }

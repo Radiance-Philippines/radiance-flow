@@ -73,6 +73,7 @@ struct StepRow {
     started_at: i64,
     finished_at: i64,
     generation: i64,
+    runner: String,
     needs: Vec<String>,
     continue_on_error: bool,
 }
@@ -108,7 +109,8 @@ fn load_run(c: &rusqlite::Connection, id: Id) -> rusqlite::Result<Option<(RunRow
     let Some(run) = run else { return Ok(None) };
     let mut s = c.prepare(
         "SELECT key, step, ord, matrix, state, job_id, outputs, untrusted, approved, approved_by, error,
-                skipped_upstream_failed, started_at, finished_at, gen
+                skipped_upstream_failed, started_at, finished_at, gen,
+                COALESCE((SELECT runner FROM jobs WHERE jobs.id = pipeline_steps.job_id), '')
          FROM pipeline_steps WHERE run_id = ?1 ORDER BY ord, key",
     )?;
     let steps = s
@@ -132,6 +134,7 @@ fn load_run(c: &rusqlite::Connection, id: Id) -> rusqlite::Result<Option<(RunRow
                 started_at: r.get(12)?,
                 finished_at: r.get(13)?,
                 generation: r.get(14)?,
+                runner: r.get(15)?,
                 needs: Vec::new(),
                 continue_on_error: false,
             })
@@ -696,6 +699,7 @@ impl Engine {
                             started_at: 0,
                             finished_at: 0,
                             generation: 0,
+                            runner: String::new(),
                             needs: Vec::new(),
                             continue_on_error: false,
                         });
@@ -1013,6 +1017,7 @@ fn run_proto(id: Id, row: &RunRow, steps: &[StepRow], def: Option<&pl::PipelineD
                     continue_on_error: d.is_some_and(|d| d.continue_on_error) || s.continue_on_error,
                     needs: d.map_or_else(|| s.needs.clone(), |d| d.needs.clone()),
                     approved_by: s.approved_by.clone(),
+                    runner: s.runner.clone(),
                 }
             })
             .collect(),

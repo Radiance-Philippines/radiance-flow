@@ -694,3 +694,157 @@ async fn coalesce_random_orders_never_overlap_and_never_lose_a_wake_up() {
     assert!(!uncovered, "a dispatch after the last start never ran");
     assert!(started > 0);
 }
+
+// ---- least-busy selection and the "Set up job" section (#19) ---------------------------------------------------
+
+async fn two_runners(e: &Arc<Engine>, cap: i32) -> (Line, Line) {
+    let a = runner(e, "ra", &["default"], cap).await;
+    let b = runner(e, "rb", &["default"], cap).await;
+    (a, b)
+}
+
+#[tokio::test]
+async fn the_idle_runner_gets_the_job_not_the_busy_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(dir.path(), &clock());
+    let mut a = runner(&e, "ra", &["default"], 4).await;
+    for _ in 0..2 {
+        dispatch(&e, spec("demo.a")).await;
+    }
+    e.pump_now().await;
+    assert_eq!(a.assignments().len(), 2, "alone, the first runner takes both");
+    let mut b = runner(&e, "rb", &["default"], 4).await;
+    for _ in 0..2 {
+        dispatch(&e, spec("demo.a")).await;
+    }
+    e.pump_now().await;
+    assert_eq!((a.assignments().len(), b.assignments().len()), (0, 2), "the idle runner is filled first");
+}
+
+#[tokio::test]
+async fn equal_load_alternates_and_a_burst_splits_evenly() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(dir.path(), &clock());
+    let (mut a, mut b) = two_runners(&e, 4).await;
+    let mut seq = Vec::new();
+    for _ in 0..4 {
+        dispatch(&e, spec("demo.a")).await;
+        e.pump_now().await;
+        let (x, y) = (a.assignments(), b.assignments());
+        assert_eq!(x.len() + y.len(), 1);
+        seq.push(if x.is_empty() { 'b' } else { 'a' });
+        complete(&e, x.first().or(y.first()).unwrap(), true).await;
+    }
+    assert!(seq.windows(2).all(|w| w[0] != w[1]), "alternates: {seq:?}");
+    for _ in 0..6 {
+        dispatch(&e, spec("demo.a")).await;
+    }
+    e.pump_now().await;
+    assert_eq!((a.assignments().len(), b.assignments().len()), (3, 3));
+}
+
+#[tokio::test]
+async fn load_is_running_over_capacity_and_capacity_is_respected() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(dir.path(), &clock());
+    let mut big = runner(&e, "big", &["default"], 4).await;
+    let mut small = runner(&e, "small", &["default"], 1).await;
+    for _ in 0..8 {
+        dispatch(&e, spec("demo.a")).await;
+    }
+    e.pump_now().await;
+    assert_eq!((big.assignments().len(), small.assignments().len()), (4, 1), "never over capacity");
+    // by ratio, the roomier runner takes more of a short queue
+    let dir2 = tempfile::tempdir().unwrap();
+    let e2 = open(dir2.path(), &clock());
+    let mut small2 = runner(&e2, "small", &["default"], 2).await;
+    let mut big2 = runner(&e2, "big", &["default"], 8).await;
+    for _ in 0..5 {
+        dispatch(&e2, spec("demo.a")).await;
+    }
+    e2.pump_now().await;
+    let (s, b) = (small2.assignments().len(), big2.assignments().len());
+    assert_eq!(s + b, 5);
+    assert!(s <= 1 && b >= 4, "the roomier runner takes more: small {s}, big {b}");
+}
+
+#[tokio::test]
+async fn a_label_mismatch_is_never_chosen_and_a_paused_runner_is_skipped() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(dir.path(), &clock());
+    let (mut a, mut b) = two_runners(&e, 4).await;
+    let mut s = spec("demo.ribs");
+    s.runs_on = vec!["ribs02".into()];
+    dispatch(&e, s).await;
+    e.pump_now().await;
+    assert!(a.assignments().is_empty() && b.assignments().is_empty());
+    e.runner_action(&b.id.to_string(), pb::RunnerActionKind::Pause, "owner").await.unwrap();
+    for _ in 0..3 {
+        dispatch(&e, spec("demo.a")).await;
+    }
+    e.pump_now().await;
+    assert_eq!((a.assignments().len(), b.assignments().len()), (3, 0), "the paused runner takes nothing");
+    e.runner_action(&b.id.to_string(), pb::RunnerActionKind::Resume, "owner").await.unwrap();
+    dispatch(&e, spec("demo.a")).await;
+    e.pump_now().await;
+    assert_eq!((a.assignments().len(), b.assignments().len()), (0, 1), "resumed and idle: it gets the next one");
+}
+
+#[tokio::test]
+async fn every_attempt_log_opens_with_the_set_up_job_section() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = clock();
+    let e = open(dir.path(), &c);
+    let id = e.ensure_internal_runner("ribs02-a", &["default"], 2).await.unwrap();
+    let (tx, rx) = tokio::sync::mpsc::channel(16);
+    let hello = pb::Hello { version: "9.9.9".into(), host: "ribs02".into(), os: "Ubuntu 24.04.1 LTS".into(), ..Default::default() };
+    e.connect_runner(id, &hello, tx, "127.0.0.1").unwrap();
+    let mut line = Line { id, conn: 0, rx };
+    let job = dispatch(&e, spec("demo.a")).await;
+    c.advance(2_500);
+    e.pump_now().await;
+    let asg = line.assignments();
+    assert_eq!(asg.len(), 1);
+    let live = e.get_job(&job.id).await.unwrap();
+    let log = String::from_utf8(live.attempts[0].output_tail.clone()).unwrap();
+    for want in [
+        "::group::Set up job\n",
+        "Runner: ribs02-a\n",
+        "Runner kind: stream\n",
+        "Host: ribs02\n",
+        "OS: Ubuntu 24.04.1 LTS\n",
+        "Labels: flow\n",
+        "Runner version: 9.9.9\n",
+        "Queue: default\n",
+        "Job: demo.a\n",
+        "Attempt: 1 of ",
+        "Waited: 2.5 s\n",
+        "Flow version: ",
+        "::endgroup::\n",
+    ] {
+        assert!(log.contains(want), "missing {want:?} in {log:?}");
+    }
+    assert!(log.starts_with("::group::Set up job\n"));
+    // the runner's own log and its final tail come after the section, and the section survives the tail
+    e.log(&job.id, &asg[0].lease, b"hello\n").unwrap();
+    let r = e
+        .complete(&pb::CompleteRequest { job_id: job.id.clone(), lease: asg[0].lease.clone(), ok: true, output_tail: b"the end\n".to_vec(), ..Default::default() })
+        .await
+        .unwrap();
+    assert!(r.accepted);
+    let done = e.get_job(&job.id).await.unwrap();
+    let log = String::from_utf8(done.attempts[0].output_tail.clone()).unwrap();
+    assert!(log.starts_with("::group::Set up job\n") && log.ends_with("::endgroup::\nthe end\n"), "{log:?}");
+}
+
+#[tokio::test]
+async fn a_runner_without_an_os_shows_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(dir.path(), &clock());
+    let mut line = runner(&e, "plain", &["default"], 1).await;
+    let job = dispatch(&e, spec("demo.a")).await;
+    e.pump_now().await;
+    assert_eq!(line.assignments().len(), 1);
+    let log = String::from_utf8(e.get_job(&job.id).await.unwrap().attempts[0].output_tail.clone()).unwrap();
+    assert!(log.contains("OS: unknown\n"), "{log}");
+}

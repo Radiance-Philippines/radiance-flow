@@ -113,4 +113,14 @@ describe('job detail', () => {
         expect(d.attempts[1].outputText).toBeNull();
         expect(bytes('')).toBeNull();
     });
+
+    it('a long log keeps its Set up job section and the last 64 KB', () => {
+        const setup = '::group::Set up job\nRunner: a\n::endgroup::\n';
+        const d = jobDetail({ attempts: [{ outputTail: btoa(setup + 'x'.repeat(70000) + 'END') }] });
+        const text = d.attempts[0].outputText as string;
+
+        expect(text.startsWith(setup)).toBe(true);
+        expect(text.endsWith('END')).toBe(true);
+        expect(text.length).toBe(setup.length + 65536);
+    });
 });

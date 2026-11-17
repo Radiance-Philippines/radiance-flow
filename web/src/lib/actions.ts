@@ -350,6 +350,23 @@ const isJson = (text: string | null): boolean => {
     }
 };
 
+/** The last 64 KB of a log; the "Set up job" section that opens it stays whole */
+function lastOf(text: string): string {
+    if (text.length <= TAIL) {
+        return text;
+    }
+
+    const end = text.startsWith('::group::Set up job') ? text.indexOf('::endgroup::\n') : -1;
+
+    if (end < 0) {
+        return text.slice(-TAIL);
+    }
+
+    const head = text.slice(0, end + '::endgroup::\n'.length);
+
+    return head + text.slice(head.length).slice(-TAIL);
+}
+
 /** Jobs/Get → the sheet's JobDetail: payload and each attempt's output tail as text */
 export function jobDetail(detail: Answer): Answer {
     const payload = bytes(detail.job?.spec?.payload);
@@ -364,7 +381,7 @@ export function jobDetail(detail: Answer): Answer {
         const tail = bytes(attempt.outputTail);
 
         delete attempt.outputTail;
-        attempt.outputText = tail === null ? null : tail.slice(-TAIL);
+        attempt.outputText = tail === null ? null : lastOf(tail);
     }
 
     return detail;
