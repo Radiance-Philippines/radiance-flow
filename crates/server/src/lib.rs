@@ -14,6 +14,7 @@ pub mod hooks;
 pub mod https;
 pub mod internal;
 pub mod proc;
+pub mod secrets_api;
 pub mod serve;
 pub mod tls;
 pub mod web;

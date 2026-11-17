@@ -22,6 +22,9 @@ RuntimeDirectory=radiance-flow
 RuntimeDirectoryMode=0750
 StateDirectory=radiance-flow
 StateDirectoryMode=0700
+# the key that encrypts saved secrets, delivered as $CREDENTIALS_DIRECTORY/secrets-key (root-owned file, 0600). Create the
+# file first (sudo radiance-flow secrets-key new), then uncomment; flow.toml needs no [secrets_store] then.
+#LoadCredential=secrets-key:/etc/radiance-flow/secrets.key
 # the caps (as live-hub.service, a little more memory for SQLite's page cache)
 CPUQuota=50%
 MemoryHigh=160M

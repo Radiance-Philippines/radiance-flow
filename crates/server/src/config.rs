@@ -34,9 +34,13 @@ pub struct FlowToml {
     pub engine: EngineToml,
     #[serde(default)]
     pub https_runner: HttpsRunnerToml,
+    /// DEPRECATED, the last fallback after the secrets saved in the web app (pipeline, repository, organisation scope).
     /// Pipeline `${{ secrets.x }}`: a value, or "<file:/path>".
     #[serde(default)]
     pub secrets: BTreeMap<String, String>,
+    /// Where the key that encrypts the secrets saved in the web app is read from (once, at start).
+    #[serde(default)]
+    pub secrets_store: SecretsStoreToml,
     /// For repo pipelines (.flow/*.yml): read at a pushed sha, and online edits committed back.
     #[serde(default)]
     pub github_token_file: Option<PathBuf>,
@@ -53,6 +57,26 @@ pub struct FlowToml {
     /// Flow's own web app (flow.radianceph.com): off when absent.
     #[serde(default)]
     pub web: Option<WebToml>,
+}
+
+/// `[secrets_store]`: the 32-byte key (64 hex digits) for secrets at rest. Create it with `radiance-flow secrets-key new`.
+/// Without `key_file`, `$CREDENTIALS_DIRECTORY/secrets-key` is used when it exists (systemd `LoadCredential=`); with
+/// neither, secrets cannot be saved in the web app (variables still can).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecretsStoreToml {
+    #[serde(default)]
+    pub key_file: Option<PathBuf>,
+}
+
+impl SecretsStoreToml {
+    /// The key file to read: the configured one (it must exist), else systemd's credential.
+    pub fn key_path(&self) -> Option<PathBuf> {
+        self.key_file.clone().or_else(|| {
+            let p = Path::new(&std::env::var_os("CREDENTIALS_DIRECTORY")?).join("secrets-key");
+            p.exists().then_some(p)
+        })
+    }
 }
 
 /// Flow's own web app (owner, 2026-11-16: "Flow's own web app at flow.radianceph.com"; sign-in by admin.radianceph.com
@@ -318,6 +342,9 @@ impl FlowToml {
                 None => v.clone(),
             };
             c.secrets.insert(k.clone(), value);
+        }
+        if let Some(p) = self.secrets_store.key_path() {
+            c.secret_key = Some(radiance_flow_core::SecretKey::load(&p).map_err(|e| format!("secrets key: {e}"))?);
         }
         Ok(c)
     }

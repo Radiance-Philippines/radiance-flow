@@ -1,0 +1,110 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::too_many_lines)]
+//! The Secrets service over Connect JSON and gRPC: staff (monitor) read names, only the admin scope changes, and no
+//! response carries a secret's value.
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use radiance_flow_core::{Config, Engine, SecretKey, pb, sha256_hex};
+use radiance_flow_server::config::{AppsToml, FlowToml, TokenEntry};
+use radiance_flow_server::{build, serve};
+use tonic::metadata::MetadataValue;
+
+const ADMIN: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const STAFF: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+const APP: &str = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+const NEEDLE: &str = "needle-value-42";
+
+async fn start() -> (SocketAddr, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let flow: FlowToml = toml::from_str(&format!("db = \"{}\"\n", dir.path().join("flow.sqlite").display())).unwrap();
+    let t = |app: &str, tok: &str, scopes: &[&str]| TokenEntry {
+        app: app.into(),
+        name: app.into(),
+        sha256: sha256_hex(tok),
+        scopes: scopes.iter().map(|s| (*s).to_string()).collect(),
+        rate_per_min: 0,
+    };
+    let apps = AppsToml { token: vec![t("admin", ADMIN, &["admin"]), t("staff", STAFF, &["monitor"]), t("app", APP, &["dispatch:x*"])], ticket: vec![] };
+    let engine = Engine::open(Config { db: dir.path().join("flow.sqlite"), secret_key: Some(SecretKey::from_bytes([3; 32])), ..Config::default() }).unwrap();
+    let built = build(flow, &apps, Arc::clone(&engine)).await.unwrap();
+    engine.start();
+    let router = serve::split(Some(serve::grpc_router(&built.app)), serve::http_router(built.app.clone(), built.compat.clone()));
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l, router.into_make_service_with_connect_info::<SocketAddr>()).await });
+    (addr, dir)
+}
+
+async fn call(addr: SocketAddr, method: &str, token: &str, body: &str) -> (u16, String) {
+    let r = reqwest::Client::new()
+        .post(format!("http://{addr}/radiance.flow.v1.Secrets/{method}"))
+        .bearer_auth(token)
+        .header("Content-Type", "application/json")
+        .header("x-flow-actor", "Dran")
+        .body(body.to_string())
+        .send()
+        .await
+        .unwrap();
+    (r.status().as_u16(), r.text().await.unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_admin_changes_staff_read_names_and_values_never_come_back() {
+    let (addr, _dir) = start().await;
+    let put = format!(r#"{{"scope":"org","name":"deploy_key","value":"{NEEDLE}"}}"#);
+    // an app token and staff may not change
+    for token in [APP, STAFF] {
+        assert_eq!(call(addr, "PutSecret", token, &put).await.0, 403);
+        assert_eq!(call(addr, "DeleteSecret", token, r#"{"scope":"org","name":"DEPLOY_KEY"}"#).await.0, 403);
+        assert_eq!(call(addr, "PutVariable", token, r#"{"scope":"org","name":"A","value":"1"}"#).await.0, 403);
+        assert_eq!(call(addr, "DeleteVariable", token, r#"{"scope":"org","name":"A"}"#).await.0, 403);
+    }
+    assert_eq!(call(addr, "PutSecret", "nope", &put).await.0, 401);
+    // an app token may not even read
+    assert_eq!(call(addr, "ListSecrets", APP, r#"{"scope":"org"}"#).await.0, 403);
+    // the admin saves; the answer has the name and no value
+    let (st, body) = call(addr, "PutSecret", ADMIN, &put).await;
+    assert_eq!(st, 200, "{body}");
+    assert!(body.contains("DEPLOY_KEY") && body.contains("Dran") && !body.contains(NEEDLE), "{body}");
+    assert_eq!(call(addr, "PutVariable", ADMIN, r#"{"scope":"org","name":"region","value":"manila"}"#).await.0, 200);
+    // staff read names (and variables, which are not secret) but never a secret's value
+    let (st, body) = call(addr, "ListSecrets", STAFF, r#"{"scope":"org"}"#).await;
+    assert_eq!(st, 200);
+    assert!(body.contains("DEPLOY_KEY") && body.contains("\"storeReady\":true") && !body.contains(NEEDLE), "{body}");
+    let (st, body) = call(addr, "ListVariables", STAFF, r#"{"scope":"org"}"#).await;
+    assert_eq!(st, 200);
+    assert!(body.contains("manila"));
+    // a bad scope is a 400
+    assert_eq!(call(addr, "ListSecrets", STAFF, r#"{"scope":"nope"}"#).await.0, 400);
+    // the audit log names who and what, never the value
+    let (_, audit) = {
+        let r = reqwest::Client::new()
+            .post(format!("http://{addr}/radiance.flow.v1.Admin/Audit"))
+            .bearer_auth(ADMIN)
+            .header("Content-Type", "application/json")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        (r.status(), r.text().await.unwrap())
+    };
+    assert!(audit.contains("secret.create") && audit.contains("org DEPLOY_KEY") && !audit.contains(NEEDLE), "{audit}");
+    assert_eq!(call(addr, "DeleteSecret", ADMIN, r#"{"scope":"org","name":"DEPLOY_KEY"}"#).await.0, 200);
+    assert_eq!(call(addr, "DeleteSecret", ADMIN, r#"{"scope":"org","name":"DEPLOY_KEY"}"#).await.0, 404);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn grpc_is_admin_only_for_changes() {
+    let (addr, _dir) = start().await;
+    let ch = tonic::transport::Endpoint::from_shared(format!("http://{addr}")).unwrap().connect().await.unwrap();
+    let mut c = pb::secrets_client::SecretsClient::new(ch);
+    let with = |token: &str, req: pb::PutSecretRequest| {
+        let mut r = tonic::Request::new(req);
+        r.metadata_mut().insert("authorization", MetadataValue::try_from(format!("Bearer {token}")).unwrap());
+        r
+    };
+    let req = || pb::PutSecretRequest { scope: "repo:Acme/App".into(), name: "T".into(), value: NEEDLE.into() };
+    assert_eq!(c.put_secret(with(STAFF, req())).await.unwrap_err().code(), tonic::Code::PermissionDenied);
+    let e = c.put_secret(with(ADMIN, req())).await.unwrap().into_inner();
+    assert_eq!((e.scope.as_str(), e.name.as_str()), ("repo:acme/app", "T"));
+}

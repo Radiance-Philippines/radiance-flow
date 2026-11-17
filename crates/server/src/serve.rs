@@ -218,6 +218,7 @@ pub fn grpc_router(app: &App) -> Router {
         .add_service(pb::hooks_server::HooksServer::new(g.clone()))
         .add_service(pb::github_server::GithubServer::new(g.clone()))
         .add_service(pb::monitor_server::MonitorServer::new(g.clone()))
+        .add_service(pb::secrets_server::SecretsServer::new(g.clone()))
         .add_service(pb::admin_server::AdminServer::new(g))
         .into_axum_router()
 }

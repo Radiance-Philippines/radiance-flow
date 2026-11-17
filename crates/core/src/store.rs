@@ -16,7 +16,7 @@ use tokio::sync::oneshot;
 use crate::error::{Error, Result};
 
 const GROUP_MAX: usize = 512;
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 
 type Value = Box<dyn Any + Send>;
 type Op = Box<dyn FnOnce(&Connection) -> rusqlite::Result<Value> + Send>;
@@ -280,17 +280,54 @@ fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
     if v < 4 {
         tx.execute_batch(SCHEMA_V4)?;
     }
-    if v < 5 {
-        tx.execute_batch(SCHEMA_V5)?;
+    if v < 6 {
+        // v5 (alerts.closed_by) is re-checked for every database below v6, then v6 (secrets, variables)
+        ensure_alerts_closed_by(&tx)?;
+        tx.execute_batch(SCHEMA_V6)?;
     }
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()
 }
 
-/// v5: who closed an alert ('' = still open; a name; or `flow` when its cause went away by itself).
-const SCHEMA_V5: &str = r"
-ALTER TABLE alerts ADD COLUMN closed_by TEXT NOT NULL DEFAULT '';
+/// v6: secrets (encrypted, AES-256-GCM, AAD = scope|name) and variables for `${{ secrets.X }}` / `${{ vars.X }}`.
+/// `scope` is `org`, `repo:<owner/name>` (lower case) or `pipeline:<name>`; `name` is upper case.
+const SCHEMA_V6: &str = r"
+CREATE TABLE IF NOT EXISTS secrets (
+  scope TEXT NOT NULL,
+  name TEXT NOT NULL,
+  ciphertext BLOB NOT NULL,
+  nonce BLOB NOT NULL,
+  updated_at INTEGER NOT NULL,
+  updated_by TEXT NOT NULL,
+  PRIMARY KEY (scope, name)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS variables (
+  scope TEXT NOT NULL,
+  name TEXT NOT NULL,
+  value TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  updated_by TEXT NOT NULL,
+  PRIMARY KEY (scope, name)
+) WITHOUT ROWID;
 ";
+
+/// v5: who closed an alert ('' = still open; a name; or `flow` when its cause went away by itself).
+/// Applied by `ensure_alerts_closed_by` (an `ALTER TABLE ADD COLUMN` has no `IF NOT EXISTS`).
+const SCHEMA_V5_COLUMN: &str = "ALTER TABLE alerts ADD COLUMN closed_by TEXT NOT NULL DEFAULT ''";
+
+/// Adds `alerts.closed_by` unless it is already there, so v5 can be re-run safely (a database that an earlier
+/// build numbered v5 for the secrets tables only gets the column on its way to v6).
+fn ensure_alerts_closed_by(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
+    let has: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('alerts') WHERE name = 'closed_by'",
+        [],
+        |r| r.get(0),
+    )?;
+    if has == 0 {
+        tx.execute_batch(SCHEMA_V5_COLUMN)?;
+    }
+    Ok(())
+}
 
 /// v4: pre-merge CI. `status_posted` is how far a pull request run's commit status got on GitHub: 0 nothing, 1 the
 /// `pending` one, 2 the final one. (A run's own YAML snapshot is `pipeline_runs.yaml`, there since v1.)

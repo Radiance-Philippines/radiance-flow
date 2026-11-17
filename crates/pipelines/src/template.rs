@@ -18,6 +18,7 @@ pub(crate) enum Expr {
     RunNumber,
     PipelineName,
     Secret(String),
+    Var(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,6 +81,7 @@ fn parse_expr(e: &str) -> Result<Expr, String> {
         ["params", name] if valid_ident(name) => Ok(Expr::Param((*name).to_owned())),
         ["matrix", key] if valid_ident(key) => Ok(Expr::Matrix((*key).to_owned())),
         ["secrets", name] if valid_ident(name) => Ok(Expr::Secret((*name).to_owned())),
+        ["vars", name] if valid_ident(name) => Ok(Expr::Var((*name).to_owned())),
         ["run", "id"] => Ok(Expr::RunId),
         ["run", "number"] => Ok(Expr::RunNumber),
         ["pipeline", "name"] => Ok(Expr::PipelineName),
@@ -172,12 +174,15 @@ impl Ctx<'_> {
                         "secrets.{n} is not allowed here: on a pull request a secret may only be in the env of a `uses` step"
                     ));
                 }
-                let v = self.secrets.get(n).ok_or_else(|| format!("unknown secret `{n}`"))?;
+                // store secrets are keyed in upper case; flow.toml's keep the case they were written in
+                let v = self.secrets.get(&n.to_ascii_uppercase()).or_else(|| self.secrets.get(n)).ok_or_else(|| format!("unknown secret `{n}`"))?;
                 if !v.is_empty() {
                     acc.secrets.insert(v.clone());
                 }
                 Ok(v.clone())
             }
+            // not secret: no masking, and fine on a pull request
+            Expr::Var(n) => self.state.vars.get(&n.to_ascii_uppercase()).cloned().ok_or_else(|| format!("unknown variable `{n}`")),
             Expr::RunId => Ok(self.state.run_id.clone()),
             Expr::RunNumber => Ok(self.state.number.to_string()),
             Expr::PipelineName => Ok(self.def.name.clone()),

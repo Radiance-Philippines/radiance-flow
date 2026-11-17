@@ -24,6 +24,7 @@ import FlowRun from '@/pages/run';
 import FlowRunner from '@/pages/runner';
 import FlowRunners from '@/pages/runners';
 import FlowSchedules from '@/pages/schedules';
+import FlowSecrets from '@/pages/secrets';
 import FlowWebhooks from '@/pages/webhooks';
 
 /** The strip on top: the brand, who you are (name and role), Sign out */
@@ -232,6 +233,7 @@ export function AppRoutes() {
                 <Route path="repositories/:owner/:name" element={<FlowRoute loader={loaders.repository} page={FlowRepository} />} />
                 <Route path="schedules" element={<FlowRoute loader={loaders.schedules} page={FlowSchedules} />} />
                 <Route path="webhooks" element={<FlowRoute loader={loaders.webhooks} page={FlowWebhooks} />} />
+                <Route path="secrets" element={<FlowRoute loader={loaders.secrets} page={FlowSecrets} />} />
                 <Route path="events" element={<FlowRoute loader={loaders.events} page={FlowEvents} />} />
                 <Route path="runners" element={<FlowRoute loader={loaders.runners} page={FlowRunners} />} />
                 <Route path="runners/register" element={<FlowRoute loader={loaders.register} page={FlowRegister} />} />

@@ -557,8 +557,8 @@ impl Engine {
     /// run's repo (or the personal `github` secret when the App does not cover it). `github` itself becomes the
     /// installation token only when no personal one is configured, so a pipeline that creates releases with the
     /// personal token (the App only reads contents) keeps working until it is moved over on purpose.
-    async fn run_secrets(&self, repo: &str) -> BTreeMap<String, String> {
-        let mut secrets = self.cfg.secrets.clone();
+    async fn run_secrets(self: &Arc<Self>, pipeline: &str, repo: &str) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
+        let (mut secrets, vars) = self.resolve_scoped(pipeline, repo).await;
         let personal = secrets.get("github").cloned();
         let token = match (self.repo_tokens(), repo.is_empty()) {
             (Some(t), false) => t.token(repo).await,
@@ -576,7 +576,7 @@ impl Engine {
             }
             (None, None) => {}
         }
-        secrets
+        (secrets, vars)
     }
 
     pub(crate) async fn advance_run_logged(self: &Arc<Self>, run: Id) {
@@ -692,6 +692,7 @@ impl Engine {
         for b in bad {
             tracing::warn!("pipeline run {run}: {b}");
         }
+        let (secrets, vars) = self.run_secrets(&row.pipeline, &row.src_repo).await;
         let mut state = RunState {
             run_id: run.to_string(),
             number: row.number,
@@ -701,8 +702,8 @@ impl Engine {
             steps: steps.iter().map(|s| s.run.clone()).collect(),
             cancelled: row.cancelled,
             untrusted_source: row.trigger == PR_TRIGGER,
+            vars,
         };
-        let secrets = self.run_secrets(&row.src_repo).await;
         let actions = pl::plan(&def, &state, &secrets);
         let step_index: HashMap<&str, usize> = def.steps.keys().enumerate().map(|(i, k)| (k.as_str(), i)).collect();
         let mut new_rows: Vec<StepRow> = Vec::new();
@@ -973,6 +974,7 @@ impl Engine {
             steps: steps.iter().map(|s| s.run.clone()).collect(),
             cancelled: row.cancelled,
             untrusted_source: row.trigger == PR_TRIGGER,
+            vars: BTreeMap::new(),
         };
         let next = pl::rerun_failed(&state);
         let resets: Vec<(String, i64)> = next

@@ -68,6 +68,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: WebCmd,
     },
+    /// The key that encrypts the secrets saved in the web app.
+    SecretsKey {
+        #[command(subcommand)]
+        cmd: SecretsKeyCmd,
+    },
     /// Pipelines from YAML files (each one checked first).
     Import {
         #[arg(long, default_value = "/etc/radiance-flow/flow.toml")]
@@ -108,6 +113,15 @@ enum WebCmd {
         role: String,
         #[arg(long, default_value = "cli")]
         user: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum SecretsKeyCmd {
+    /// Writes a new random key (64 hex digits) to a file with mode 0600. Never prints it and never overwrites a file.
+    New {
+        #[arg(long, default_value = "/etc/radiance-flow/secrets.key")]
+        out: PathBuf,
     },
 }
 
@@ -164,6 +178,7 @@ fn main() -> ExitCode {
                 Ok(())
             }
             Cmd::Token { cmd: TokenCmd::Hash } => ops::token_hash(),
+            Cmd::SecretsKey { cmd: SecretsKeyCmd::New { out } } => ops::secrets_key_new(&out),
             Cmd::Step { name } => radiance_flow_steps::run_process(&name).await.map_err(|e| format!("step {name}: {e}")),
             Cmd::Bench(a) => bench::run(a).await,
             Cmd::Doctor { config } => ops::doctor(&config),

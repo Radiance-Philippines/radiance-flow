@@ -69,6 +69,19 @@ const secretOf = (title: string, answer: Answer): SecretOnce => ({
     ],
 });
 
+/** A secret's or variable's name: letters, digits and _, not starting with a digit, at most 64 (any case) */
+export const SECRET_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
+
+function secretName(v: unknown): string {
+    const name = String(v ?? '').trim();
+
+    if (!SECRET_NAME.test(name)) {
+        throw new FieldFailure('name', 'Use letters, digits and _ (not starting with a digit), up to 64.');
+    }
+
+    return name.toUpperCase();
+}
+
 type Handler = (key: string, data: Data) => Promise<Result>;
 
 const call = (method: Parameters<typeof api>[0], body: Data = {}): Promise<Answer> => api<Answer>(method, body);
@@ -323,6 +336,36 @@ export const handlers: Record<string, Handler> = {
         await call('Hooks/DeleteOutbound', { id });
 
         return { message: 'Target deleted.' };
+    },
+
+    'secrets.put': async (_k, d) => {
+        const name = secretName(d.name);
+        const value = String(d.value ?? '');
+
+        if (value === '') {
+            throw new FieldFailure('value', 'A secret needs a value.');
+        }
+
+        await call('Secrets/PutSecret', { scope: str(d.scope), name, value });
+
+        return { message: `Secret ${name} saved. Its value can’t be read back.` };
+    },
+    'secrets.destroy': async (_k, d) => {
+        await call('Secrets/DeleteSecret', { scope: str(d.scope), name: str(d.name) });
+
+        return { message: `Secret ${str(d.name)} deleted.` };
+    },
+    'variables.put': async (_k, d) => {
+        const name = secretName(d.name);
+
+        await call('Secrets/PutVariable', { scope: str(d.scope), name, value: String(d.value ?? '') });
+
+        return { message: `Variable ${name} saved.` };
+    },
+    'variables.destroy': async (_k, d) => {
+        await call('Secrets/DeleteVariable', { scope: str(d.scope), name: str(d.name) });
+
+        return { message: `Variable ${str(d.name)} deleted.` };
     },
 };
 

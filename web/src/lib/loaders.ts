@@ -173,6 +173,33 @@ export const schedules: Loader = ({ search }) => {
     };
 };
 
+/** Secrets and variables of one scope (`org`, `repo:<owner/name>` or `pipeline:<name>`), and the scopes to pick from */
+export const secrets: Loader = ({ search }) => {
+    const scope = param(search, 'scope') ?? 'org';
+    const tab = search.get('tab') === 'variables' ? 'variables' : 'secrets';
+    const sl = listQuery(search, { prefix: 'secrets_' });
+    const vl = listQuery(search, { prefix: 'vars_' });
+
+    return {
+        now: { scope, tab },
+        deferred: {
+            secrets: () => pager.page<Any>(sl, 'Secrets/ListSecrets', filled({ scope, query: sl.search }), 'secrets'),
+            variables: () => pager.page<Any>(vl, 'Secrets/ListVariables', filled({ scope, query: vl.search }), 'variables'),
+            scopes: async () => {
+                const [ps, st] = await Promise.all([
+                    api<Any>('Pipelines/List', { page: { size: 500 } }),
+                    api<Any>('Secrets/ListSecrets', { scope: 'org', page: { size: 1 } }),
+                ]);
+
+                return {
+                    pipelines: ((ps.pipelines ?? []) as Any[]).map((p) => ({ name: p.name, repo: p.repo ?? '' })),
+                    storeReady: st.storeReady === true,
+                };
+            },
+        },
+    };
+};
+
 export const webhooks: Loader = ({ search }) => {
     const hooks = listQuery(search, { prefix: 'hooks_' });
     const outbound = listQuery(search, { prefix: 'outbound_' });

@@ -185,6 +185,12 @@ async fn call(api: &Arc<Api>, path: &str, headers: &HeaderMap, p: Principal, bod
         "Monitor/Runner" => monitor_runner(pb::RunnerRef);
         "Monitor/LiveLines" => monitor_live_lines(pb::Empty);
         "Monitor/Alerts" => monitor_alerts(pb::AlertsRequest);
+        "Secrets/ListSecrets" => secrets_list_secrets(pb::ListSecretsRequest);
+        "Secrets/PutSecret" => secrets_put_secret(pb::PutSecretRequest);
+        "Secrets/DeleteSecret" => secrets_delete_secret(pb::SecretRef);
+        "Secrets/ListVariables" => secrets_list_variables(pb::ListVariablesRequest);
+        "Secrets/PutVariable" => secrets_put_variable(pb::PutVariableRequest);
+        "Secrets/DeleteVariable" => secrets_delete_variable(pb::VariableRef);
         "Admin/PutQueue" => admin_put_queue(pb::QueueSettings);
         "Admin/CreateRegistration" => admin_create_registration(pb::CreateRegistrationRequest);
         "Admin/PutHttpsRunner" => admin_put_https_runner(pb::HttpsRunnerRequest);
