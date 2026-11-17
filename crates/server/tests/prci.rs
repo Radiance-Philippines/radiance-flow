@@ -50,6 +50,7 @@ async fn mock(State(gh): State<Arc<Gh>>, req: Request) -> Response {
     let path = req.uri().path().to_string();
     let query = req.uri().query().unwrap_or("").to_string();
     let method = req.method().clone();
+    let host = req.headers().get("host").and_then(|h| h.to_str().ok()).unwrap_or("").to_string();
     let body = axum::body::to_bytes(req.into_body(), 1 << 20).await.unwrap();
     if method == axum::http::Method::POST && path.contains("/statuses/") {
         gh.post_calls.fetch_add(1, Ordering::SeqCst);
@@ -73,13 +74,25 @@ async fn mock(State(gh): State<Arc<Gh>>, req: Request) -> Response {
         gh.files_calls.fetch_add(1, Ordering::SeqCst);
         let page: usize = query.split('&').find_map(|p| p.strip_prefix("page=")).and_then(|v| v.parse().ok()).unwrap_or(1);
         assert!(query.contains("per_page=100"), "{query}");
-        let items: Vec<Value> = match gh.files.lock().clone() {
+        let files = gh.files.lock().clone();
+        // like GitHub: the next page is the `Link` header's `rel="next"`, a full URL
+        let more = match files {
+            Files::Endless => true,
+            Files::Total(n) => page * 100 < n,
+            _ => false,
+        };
+        let items: Vec<Value> = match files {
             Files::Status(s) => return (StatusCode::from_u16(s).unwrap(), "{}").into_response(),
             Files::Rename => vec![json!({"filename": "new/b.rs", "previous_filename": "old/a.rs"})],
             Files::Endless => (0..100).map(|i| json!({"filename": format!("app/{page}-{i}.rs")})).collect(),
             Files::Total(n) => ((page - 1) * 100..(page * 100).min(n)).map(|i| json!({"filename": format!("app/{i}.rs")})).collect(),
         };
-        return axum::Json(items).into_response();
+        let mut res = axum::Json(items).into_response();
+        if more {
+            let next = format!("<http://{host}{path}?per_page=100&page={}>; rel=\"next\"", page + 1);
+            res.headers_mut().insert("link", next.parse().unwrap());
+        }
+        return res;
     }
     StatusCode::NOT_FOUND.into_response()
 }
@@ -119,11 +132,11 @@ async fn pull_files_pages_through_the_list_and_gives_up_at_the_page_limit() {
     *gh.files.lock() = Files::Total(250);
     let all = client.pull_files("Acme/app", 7).await.unwrap().unwrap();
     assert_eq!((all.len(), gh.files_calls.load(Ordering::SeqCst)), (250, 3));
-    // an exact multiple of a page needs one more (empty) page to know it is over
+    // the list is over when the Link header has no next page, even at an exact multiple of a page
     gh.files_calls.store(0, Ordering::SeqCst);
     *gh.files.lock() = Files::Total(100);
     assert_eq!(client.pull_files("Acme/app", 7).await.unwrap().unwrap().len(), 100);
-    assert_eq!(gh.files_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(gh.files_calls.load(Ordering::SeqCst), 1);
     // a rename lists the old path as changed too
     *gh.files.lock() = Files::Rename;
     assert_eq!(client.pull_files("Acme/app", 7).await.unwrap().unwrap(), ["old/a.rs", "new/b.rs"]);

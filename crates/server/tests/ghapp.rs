@@ -38,6 +38,8 @@ struct Call {
     /// The bearer: an installation token, the personal token or an App JWT.
     auth: String,
     body: Value,
+    /// `accept`, `x-github-api-version` and `user-agent` as sent.
+    headers: [String; 3],
 }
 
 struct Gh {
@@ -65,14 +67,24 @@ fn now_s() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64
 }
 
+/// GitHub's answers carry the rate limit of the credential that asked.
 async fn mock(State(gh): State<Arc<Gh>>, req: Request) -> Response {
+    let mut res = mock_answer(State(gh), req).await;
+    for (k, v) in [("x-ratelimit-limit", "5000"), ("x-ratelimit-remaining", "4321"), ("x-ratelimit-reset", "1900000000"), ("x-ratelimit-resource", "core")] {
+        res.headers_mut().insert(k, v.parse().unwrap());
+    }
+    res
+}
+
+async fn mock_answer(State(gh): State<Arc<Gh>>, req: Request) -> Response {
     let method = req.method().to_string();
+    let headers = ["accept", "x-github-api-version", "user-agent"].map(|n| req.headers().get(n).and_then(|v| v.to_str().ok()).unwrap_or("").to_string());
     let path = req.uri().path().to_string();
     let auth = req.headers().get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("").trim_start_matches("Bearer ").to_string();
     let raw = req.headers().get("accept").and_then(|v| v.to_str().ok()).is_some_and(|a| a.contains("raw"));
     let bytes = axum::body::to_bytes(req.into_body(), 1 << 20).await.unwrap();
     let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-    gh.calls.lock().push(Call { method: method.clone(), path: path.clone(), auth, body });
+    gh.calls.lock().push(Call { method: method.clone(), path: path.clone(), auth, body, headers });
     let json = |v: Value| axum::Json(v).into_response();
     match (method.as_str(), path.as_str()) {
         ("POST", "/app-manifests/good-code/conversions") => (
@@ -638,4 +650,40 @@ async fn steps_get_the_installation_token_as_github_app_and_as_github_only_witho
     // the stored spec never holds the token (#24): it holds placeholders that the lease fills in, so the runner gets it
     assert!(!payload.contains("ghs_1"), "a token is never stored: {payload}");
     assert!(payload.contains("flow-secret:github\u{27e7}") && payload.contains("flow-secret:github_app\u{27e7}"), "both secrets.github and secrets.github_app: {payload}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_github_call_carries_the_required_headers_and_the_rate_limit_shows_in_the_app_panel() {
+    let e = Env::connected(Some("pat-token")).await;
+    // a push, a refresh and an online edit: App-level, installation-level and repo calls
+    let (st, _) = e.send("push", &push_event()).await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    e.app.sync().await.unwrap();
+    e.github.commit_file("Acme/app", ".flow/ci.yml", "main", b"name: ci\n", "edit").await.unwrap();
+    let calls = e.gh.calls.lock().clone();
+    assert!(calls.len() > 5);
+    for c in &calls {
+        assert!(c.headers[0].contains("application/vnd.github"), "{c:?}");
+        assert_eq!(c.headers[1], "2026-03-10", "{c:?}");
+        assert_eq!(c.headers[2], "radiance-flow", "{c:?}");
+    }
+    // the Repositories page's app panel: one entry per credential, from the last answer, no token anywhere
+    let api = Api {
+        engine: Arc::clone(&e.engine),
+        hub: radiance_flow_events::LiveHub::new(radiance_flow_events::LiveConfig::default()),
+        live_topic: "pos.live".into(),
+        runner_url: String::new(),
+        github: Some(e.github.clone()),
+        started: std::time::Instant::now(),
+    };
+    let owner = Principal { app: "web".into(), name: "o".into(), scopes: vec!["admin".into()], runner: None, actor: "o".into(), ip: "local".into() };
+    let app = api.github_get_app(&owner, pb::Empty {}).await.unwrap();
+    let names: Vec<&str> = app.rate_limits.iter().map(|r| r.credential.as_str()).collect();
+    assert!(names.contains(&"app:77") && names.contains(&"app-jwt"), "{names:?}");
+    for r in &app.rate_limits {
+        assert_eq!((r.limit, r.remaining, r.reset_at, r.resource.as_str()), (5000, 4321, 1_900_000_000, "core"));
+        assert_eq!(r.blocked_until, 0);
+    }
+    let seen = format!("{app:?}");
+    assert!(!seen.contains("ghs_") && !seen.contains("pat-token"), "{seen}");
 }

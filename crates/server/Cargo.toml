@@ -15,6 +15,7 @@ radiance-flow-proto.workspace = true
 radiance-flow-core.workspace = true
 radiance-flow-events.workspace = true
 radiance-flow-pipelines.workspace = true
+radiance-flow-ghclient.workspace = true
 tonic.workspace = true
 tonic-prost.workspace = true
 prost.workspace = true

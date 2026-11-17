@@ -4,33 +4,36 @@
 //!
 //! Which credential a call uses (issue #22): the GitHub App's installation token when the App covers the repo,
 //! otherwise the personal token (`github_token_file`), otherwise the call fails and says so.
+//!
+//! Every call goes through `radiance_flow_ghclient::GhClient` (issue #25): one queue per credential, GitHub's rate
+//! limit rules, conditional requests, redirects and `Link` pagination. Nothing here talks to GitHub by itself.
 // response shapes are declared next to the one call that reads them
 #![allow(clippy::items_after_statements)]
 use std::sync::Arc;
 
 use base64::Engine as _;
 use radiance_flow_core::{CheckFuture, CheckPoster, CheckRun, CommitStatus, Error, PostFuture, RepoTokens, Result, StatusPoster, TokenFuture};
+use radiance_flow_ghclient::{Cred, GhClient, Pacing, RateLimit, Req, Resp};
 use serde::Deserialize;
 
 use crate::ghapp::GhApp;
 
 const API: &str = "https://api.github.com";
+const RAW: &str = "application/vnd.github.raw+json";
 /// A pull request's file list is read 100 at a time, at most this many pages (GitHub itself stops at 3000 files).
 const MAX_PR_PAGES: usize = 30;
 const PR_PAGE: usize = 100;
-/// Waits before each retry of a status post (a failure of the network, a 5xx or a 429).
-const STATUS_RETRY_MS: [u64; 3] = [1_000, 4_000, 16_000];
 const MAX_FILES: usize = 20;
 const MAX_FILE: usize = 256 * 1024;
 
 #[derive(Clone)]
 pub struct GitHub {
-    http: reqwest::Client,
+    /// Every call goes through it: one queue per credential, rate limits, conditional requests (issue #25).
+    client: GhClient,
     /// The personal token, when `github_token_file` is set.
     token: Option<String>,
     app: Option<Arc<GhApp>>,
     api: String,
-    retry_ms: Vec<u64>,
 }
 
 #[derive(Deserialize)]
@@ -48,6 +51,9 @@ struct Entry {
     kind: String,
     #[serde(default)]
     size: usize,
+    /// The API URL of this entry (GitHub gives it; it is used as given when it is on the API host).
+    #[serde(default)]
+    url: String,
 }
 
 #[derive(Deserialize)]
@@ -78,23 +84,29 @@ fn valid_path(path: &str) -> bool {
         && path.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_./".contains(&b))
 }
 
+fn gh(e: radiance_flow_ghclient::Error) -> Error {
+    Error::Unavailable(e.to_string())
+}
+
+fn refused(what: &str, res: &Resp) -> String {
+    format!("GitHub {}: {what} refused: {}", res.status, res.message().chars().take(200).collect::<String>())
+}
+
 impl GitHub {
     pub fn new(token: String) -> Result<Self> {
         Self::build(Some(token), None)
     }
 
-    /// A client with a personal token, a GitHub App, both or neither.
+    /// A client with a personal token, a GitHub App, both or neither. The App's client is shared, so its calls and the
+    /// repo calls queue together per credential.
     pub fn build(token: Option<String>, app: Option<Arc<GhApp>>) -> Result<Self> {
-        let http = reqwest::Client::builder()
-            .user_agent("radiance-flow")
-            .timeout(std::time::Duration::from_secs(30))
-            .build()
-            .map_err(|e| Error::Internal(format!("http client: {e}")))?;
-        Ok(GitHub { http, token, app, api: API.into(), retry_ms: STATUS_RETRY_MS.to_vec() })
+        let client = app.as_ref().map_or_else(GhClient::default, |a| a.client().clone());
+        Ok(GitHub { client, token, app, api: API.into() })
     }
 
     #[doc(hidden)]
     pub fn with_app(mut self, app: Arc<GhApp>) -> Self {
+        self.client = app.client().clone();
         self.app = Some(app);
         self
     }
@@ -107,20 +119,25 @@ impl GitHub {
         self.token.is_some()
     }
 
+    /// The rate limit each credential last saw, for the Repositories page.
+    pub fn rate_limits(&self) -> Vec<RateLimit> {
+        self.client.limits()
+    }
+
     /// The credentials to try for `repo`, best first: the App's installation token, then the personal token. A
     /// failure to get the App's token (GitHub down) is logged and the personal token is used when there is one.
-    async fn tokens_for(&self, repo: &str) -> Result<Vec<(String, bool)>> {
+    async fn tokens_for(&self, repo: &str) -> Result<Vec<Cred>> {
         let mut out = Vec::new();
         let mut app_err = None;
         if let Some(app) = &self.app {
-            match app.token_for_repo(repo).await {
-                Ok(Some(t)) => out.push((t, true)),
+            match app.cred_for_repo(repo).await {
+                Ok(Some(c)) => out.push(c),
                 Ok(None) => {}
                 Err(e) => app_err = Some(e),
             }
         }
         if let Some(t) = &self.token {
-            out.push((t.clone(), false));
+            out.push(Cred::new("personal", t.clone()));
         }
         if out.is_empty() {
             return Err(app_err.unwrap_or_else(|| Error::Unavailable(format!("no GitHub App installation or token covers {repo}"))));
@@ -132,8 +149,8 @@ impl GitHub {
     }
 
     /// The first credential for `repo`.
-    async fn token_for(&self, repo: &str) -> Result<String> {
-        Ok(self.tokens_for(repo).await?.remove(0).0)
+    async fn cred_for(&self, repo: &str) -> Result<Cred> {
+        Ok(self.tokens_for(repo).await?.remove(0))
     }
 
     /// The App's installation token for `repo` only (steps use it; never the personal token).
@@ -147,15 +164,26 @@ impl GitHub {
         self
     }
 
-    /// The waits between the tries of a status post (tests use short ones).
+    /// Short waits for tests (retries and limit pauses in milliseconds, not GitHub's real ones). `ms.len()` is the
+    /// number of retries after a 5xx and `ms[0]` the first wait.
     #[doc(hidden)]
-    pub fn with_retry_delays(mut self, ms: &[u64]) -> Self {
-        self.retry_ms = ms.to_vec();
+    pub fn with_retry_delays(self, ms: &[u64]) -> Self {
+        let mut p = Pacing::fast();
+        p.server_retries = ms.len() as u32;
+        p.backoff = std::time::Duration::from_millis(ms.first().copied().unwrap_or(1));
+        self.client.set_pacing(p);
         self
     }
 
-    fn get(&self, url: &str, token: &str) -> reqwest::RequestBuilder {
-        self.http.get(url).bearer_auth(token).header("X-GitHub-Api-Version", "2022-11-28")
+    /// Replaces the client's waits (tests).
+    #[doc(hidden)]
+    pub fn with_pacing(self, p: Pacing) -> Self {
+        self.client.set_pacing(p);
+        self
+    }
+
+    async fn call(&self, cred: &Cred, req: Req) -> Result<Resp> {
+        self.client.send(cred, req).await.map_err(gh)
     }
 
     /// The `.flow/*.yml` files of a repo at a commit.
@@ -163,96 +191,69 @@ impl GitHub {
         if !valid_repo(repo) || !sha.bytes().all(|b| b.is_ascii_hexdigit()) || sha.len() < 7 {
             return Err(Error::Invalid("repo or sha".into()));
         }
-        let token = self.token_for(repo).await?;
-        let url = format!("{}/repos/{repo}/contents/.flow?ref={sha}", self.api);
-        let res = self.get(&url, &token).header("Accept", "application/vnd.github+json").send().await.map_err(net)?;
-        if res.status() == reqwest::StatusCode::NOT_FOUND {
+        let cred = self.cred_for(repo).await?;
+        let url = format!("{}/repos/{repo}/contents/.flow", self.api);
+        let res = self.call(&cred, Req::get(url).query("ref", sha)).await?;
+        if res.status == 404 {
             return Ok(Vec::new());
         }
-        if !res.status().is_success() {
-            return Err(Error::Unavailable(format!("GitHub {}: listing .flow", res.status())));
+        if !res.ok() {
+            return Err(Error::Unavailable(format!("GitHub {}: listing .flow", res.status)));
         }
-        let entries: Vec<Entry> = res.json().await.map_err(net)?;
+        let entries: Vec<Entry> = res.json().map_err(gh)?;
         let mut out = Vec::new();
         for e in entries.into_iter().filter(|e| e.kind == "file" && valid_path(&e.path)).take(MAX_FILES) {
             if e.size > MAX_FILE {
                 continue;
             }
-            let url = format!("{}/repos/{repo}/contents/{}?ref={sha}", self.api, e.path);
-            let res = self.get(&url, &token).header("Accept", "application/vnd.github.raw+json").send().await.map_err(net)?;
-            if !res.status().is_success() {
-                return Err(Error::Unavailable(format!("GitHub {}: {}", res.status(), e.name)));
+            // GitHub's own URL for the file (it carries the ref); built from the path only when it gave none
+            let req = if e.url.starts_with(&self.api) { Req::get(e.url.clone()) } else { Req::get(format!("{}/repos/{repo}/contents/{}", self.api, e.path)).query("ref", sha) };
+            let res = self.call(&cred, req.accept(RAW)).await?;
+            if !res.ok() {
+                return Err(Error::Unavailable(format!("GitHub {}: {}", res.status, e.name)));
             }
-            let text = res.text().await.map_err(net)?;
-            out.push((e.path, text));
+            out.push((e.path, res.text()));
         }
         Ok(out)
     }
 
-    /// The files a pull request changes (renames list the old path too), read from the pulls files API, 100 a page.
-    /// `Ok(None)`: the list is not complete (the page limit was hit), so a path filter cannot be trusted. `Err`: the
-    /// API failed. A caller treats both as "run".
+    /// The files a pull request changes (renames list the old path too), read from the pulls files API, 100 a page,
+    /// by following the `Link` header. `Ok(None)`: the list is not complete (the page limit was hit), so a path filter
+    /// cannot be trusted. `Err`: the API failed. A caller treats both as "run".
     pub async fn pull_files(&self, repo: &str, number: u64) -> Result<Option<Vec<String>>> {
         if !valid_repo(repo) || number == 0 {
             return Err(Error::Invalid("repo or pull request number".into()));
         }
-        let token = self.token_for(repo).await?;
+        let cred = self.cred_for(repo).await?;
+        let url = format!("{}/repos/{repo}/pulls/{number}/files", self.api);
+        let pages = self.client.pages(&cred, Req::get(url).query("per_page", &PR_PAGE.to_string()), MAX_PR_PAGES).await.map_err(gh)?;
         let mut out = Vec::new();
-        for page in 1..=MAX_PR_PAGES {
-            let url = format!("{}/repos/{repo}/pulls/{number}/files?per_page={PR_PAGE}&page={page}", self.api);
-            let res = self.get(&url, &token).header("Accept", "application/vnd.github+json").send().await.map_err(net)?;
-            if !res.status().is_success() {
-                return Err(Error::Unavailable(format!("GitHub {}: listing the files of pull request {number}", res.status())));
+        for res in &pages.items {
+            if !res.ok() {
+                return Err(Error::Unavailable(format!("GitHub {}: listing the files of pull request {number}", res.status)));
             }
-            let files: Vec<PrFile> = res.json().await.map_err(net)?;
-            let n = files.len();
+            let files: Vec<PrFile> = res.json().map_err(gh)?;
             for f in files {
                 out.extend(f.previous_filename);
                 out.push(f.filename);
             }
-            if n < PR_PAGE {
-                return Ok(Some(out));
-            }
         }
-        Ok(None)
+        Ok(if pages.more { None } else { Some(out) })
     }
 
-    /// One JSON call that retries: a failure of the network, a 5xx or a 429 is tried again after each of the retry
-    /// delays; any other refusal is final, except that a 401, 403 or 404 on the App's token moves on to the personal
-    /// token when there is one (the App may lack a permission the personal token has). `what` names the call.
-    async fn send_json(&self, method: reqwest::Method, url: &str, tokens: &[(String, bool)], body: &serde_json::Value, what: &str) -> Result<reqwest::Response> {
+    /// One JSON write: a 401, 403 or 404 on the App's credential moves on to the personal one when there is one (the
+    /// App may lack a permission the personal token has); any other refusal is final. Retries, limits and the
+    /// one-second gap between writes are the client's (see `radiance_flow_ghclient`). `what` names the call.
+    async fn send_json(&self, req: Req, creds: &[Cred], what: &str) -> Result<Resp> {
         let mut last = String::new();
-        for (i, (token, _)) in tokens.iter().enumerate() {
-            let more = i + 1 < tokens.len();
-            for attempt in 0..=self.retry_ms.len() {
-                if attempt > 0 {
-                    tokio::time::sleep(std::time::Duration::from_millis(self.retry_ms[attempt - 1])).await;
-                }
-                let sent = self
-                    .http
-                    .request(method.clone(), url)
-                    .bearer_auth(token)
-                    .header("X-GitHub-Api-Version", "2022-11-28")
-                    .header("Accept", "application/vnd.github+json")
-                    .json(body)
-                    .send()
-                    .await;
-                match sent {
-                    Ok(res) if res.status().is_success() => return Ok(res),
-                    Ok(res) => {
-                        let s = res.status();
-                        let t = res.text().await.unwrap_or_default();
-                        last = format!("GitHub {s}: {what} refused: {}", t.chars().take(200).collect::<String>());
-                        if s.is_server_error() || s == reqwest::StatusCode::TOO_MANY_REQUESTS {
-                            continue;
-                        }
-                        if more && matches!(s.as_u16(), 401 | 403 | 404) {
-                            break;
-                        }
-                        return Err(Error::Unavailable(last));
-                    }
-                    Err(e) => last = format!("GitHub: {}", e.without_url()),
-                }
+        for (i, cred) in creds.iter().enumerate() {
+            let res = self.client.send(cred, req.clone()).await.map_err(gh)?;
+            if res.ok() {
+                return Ok(res);
+            }
+            last = refused(what, &res);
+            if !(i + 1 < creds.len() && matches!(res.status, 401 | 403 | 404)) {
+                break;
             }
         }
         Err(Error::Unavailable(last))
@@ -264,7 +265,7 @@ impl GitHub {
             return Err(Error::Invalid("repo or sha".into()));
         }
         let url = format!("{}/repos/{}/statuses/{}", self.api, status.repo, status.sha);
-        let tokens = self.tokens_for(&status.repo).await?;
+        let creds = self.tokens_for(&status.repo).await?;
         let mut body = serde_json::json!({
             "state": status.state.as_str(),
             "context": status.context,
@@ -273,7 +274,7 @@ impl GitHub {
         if !status.target_url.is_empty() {
             body["target_url"] = serde_json::Value::String(status.target_url.clone());
         }
-        self.send_json(reqwest::Method::POST, &url, &tokens, &body, "status").await.map(|_| ())
+        self.send_json(Req::post(url).json(body), &creds, "status").await.map(|_| ())
     }
 
     /// Creates or updates a Check Run through the GitHub App. `Ok(None)`: no App covers the repo (nothing was sent).
@@ -282,7 +283,8 @@ impl GitHub {
         if !valid_repo(&check.repo) || check.sha.len() != 40 || !check.sha.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(Error::Invalid("repo or sha".into()));
         }
-        let Some(token) = self.app_token(&check.repo).await else { return Ok(None) };
+        let Some(app) = &self.app else { return Ok(None) };
+        let Some(cred) = app.cred_for_repo(&check.repo).await.ok().flatten() else { return Ok(None) };
         let mut body = serde_json::json!({
             "status": check.status.as_str(),
             "output": {
@@ -296,39 +298,52 @@ impl GitHub {
         if let Some(c) = check.conclusion {
             body["conclusion"] = serde_json::Value::String(c.into());
         }
-        let (method, url) = match check.check_id {
-            Some(id) => (reqwest::Method::PATCH, format!("{}/repos/{}/check-runs/{id}", self.api, check.repo)),
+        let req = match check.check_id {
+            Some(id) => Req::patch(format!("{}/repos/{}/check-runs/{id}", self.api, check.repo)),
             None => {
                 body["name"] = serde_json::Value::String(check.name.clone());
                 body["head_sha"] = serde_json::Value::String(check.sha.clone());
                 body["external_id"] = serde_json::Value::String(check.external_id.clone());
-                (reqwest::Method::POST, format!("{}/repos/{}/check-runs", self.api, check.repo))
+                Req::post(format!("{}/repos/{}/check-runs", self.api, check.repo))
             }
         };
         #[derive(Deserialize)]
         struct Made {
             id: i64,
         }
-        let res = self.send_json(method, &url, &[(token, true)], &body, "check run").await?;
-        Ok(Some(res.json::<Made>().await.map_err(net)?.id))
+        let res = self.send_json(req.json(body), &[cred], "check run").await?;
+        Ok(Some(res.json::<Made>().map_err(gh)?.id))
     }
 
     /// The paths of the `.flow/*.yml` files at a branch or commit (one call; a missing folder is no paths).
     pub async fn flow_paths(&self, repo: &str, git_ref: &str) -> Result<Vec<String>> {
+        self.flow_paths_with(repo, git_ref, false).await
+    }
+
+    /// Like `flow_paths`, for the admin's Refresh: a "not found" Flow saw a moment ago does not stand in the way.
+    pub async fn flow_paths_fresh(&self, repo: &str, git_ref: &str) -> Result<Vec<String>> {
+        self.flow_paths_with(repo, git_ref, true).await
+    }
+
+    async fn flow_paths_with(&self, repo: &str, git_ref: &str, fresh: bool) -> Result<Vec<String>> {
         let ok_ref = !git_ref.is_empty() && git_ref.len() <= 200 && !git_ref.contains("..") && git_ref.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_./".contains(&b));
         if !valid_repo(repo) || !ok_ref {
             return Err(Error::Invalid("repo or ref".into()));
         }
-        let token = self.token_for(repo).await?;
-        let url = format!("{}/repos/{repo}/contents/.flow?ref={git_ref}", self.api);
-        let res = self.get(&url, &token).header("Accept", "application/vnd.github+json").send().await.map_err(net)?;
-        if res.status() == reqwest::StatusCode::NOT_FOUND {
+        let cred = self.cred_for(repo).await?;
+        let url = format!("{}/repos/{repo}/contents/.flow", self.api);
+        let mut req = Req::get(url).query("ref", git_ref);
+        if fresh {
+            req = req.fresh();
+        }
+        let res = self.call(&cred, req).await?;
+        if res.status == 404 {
             return Ok(Vec::new());
         }
-        if !res.status().is_success() {
-            return Err(Error::Unavailable(format!("GitHub {}: listing .flow", res.status())));
+        if !res.ok() {
+            return Err(Error::Unavailable(format!("GitHub {}: listing .flow", res.status)));
         }
-        let entries: Vec<Entry> = res.json().await.map_err(net)?;
+        let entries: Vec<Entry> = res.json().map_err(gh)?;
         Ok(entries.into_iter().filter(|e| e.kind == "file" && valid_path(&e.path)).map(|e| e.path).collect())
     }
 
@@ -337,11 +352,13 @@ impl GitHub {
         if !valid_repo(repo) {
             return Err(Error::Invalid("repo".into()));
         }
-        let token = self.token_for(repo).await?;
-        let url = format!("{}/repos/{repo}/pulls?state=open&sort=created&direction=desc&per_page=20", self.api);
-        let res = self.get(&url, &token).header("Accept", "application/vnd.github+json").send().await.map_err(net)?;
-        if !res.status().is_success() {
-            return Err(Error::Unavailable(format!("GitHub {}: listing the open pull requests", res.status())));
+        let cred = self.cred_for(repo).await?;
+        let url = format!("{}/repos/{repo}/pulls", self.api);
+        // the same parameters in the same order every time, so GitHub's validators keep matching
+        let req = Req::get(url).query("state", "open").query("sort", "created").query("direction", "desc").query("per_page", "20");
+        let res = self.call(&cred, req).await?;
+        if !res.ok() {
+            return Err(Error::Unavailable(format!("GitHub {}: listing the open pull requests", res.status)));
         }
         #[derive(Deserialize)]
         struct P {
@@ -362,7 +379,7 @@ impl GitHub {
         struct H {
             sha: String,
         }
-        let pulls: Vec<P> = res.json().await.map_err(net)?;
+        let pulls: Vec<P> = res.json().map_err(gh)?;
         Ok(pulls
             .into_iter()
             .map(|p| OpenPull { number: p.number, title: p.title, url: p.html_url, author: p.user.map(|u| u.login).unwrap_or_default(), head_sha: p.head.sha })
@@ -375,12 +392,13 @@ impl GitHub {
         if !valid_repo(repo) || !valid_path(path) || branch.is_empty() || branch.contains("..") {
             return Err(Error::Invalid("repo, path (.flow/*.yml) or branch".into()));
         }
-        let tokens = self.tokens_for(repo).await?;
+        let creds = self.tokens_for(repo).await?;
         let url = format!("{}/repos/{repo}/contents/{path}", self.api);
         let mut last = Error::Unavailable("no token".into());
-        for (i, (token, _)) in tokens.iter().enumerate() {
-            let current = self.get(&format!("{url}?ref={branch}"), token).header("Accept", "application/vnd.github+json").send().await.map_err(net)?;
-            let sha = if current.status().is_success() { Some(current.json::<FileMeta>().await.map_err(net)?.sha) } else { None };
+        for (i, cred) in creds.iter().enumerate() {
+            // the file's current sha, read fresh: a stale one would make GitHub refuse the update
+            let current = self.call(cred, Req::get(url.clone()).query("ref", branch).accept("application/vnd.github+json").fresh()).await?;
+            let sha = if current.ok() { Some(current.json::<FileMeta>().map_err(gh)?.sha) } else { None };
             let mut body = serde_json::json!({
                 "message": message,
                 "content": base64::engine::general_purpose::STANDARD.encode(content),
@@ -389,23 +407,12 @@ impl GitHub {
             if let Some(s) = sha {
                 body["sha"] = serde_json::Value::String(s);
             }
-            let res = self
-                .http
-                .put(&url)
-                .bearer_auth(token)
-                .header("X-GitHub-Api-Version", "2022-11-28")
-                .header("Accept", "application/vnd.github+json")
-                .json(&body)
-                .send()
-                .await
-                .map_err(net)?;
-            if res.status().is_success() {
-                return Ok(res.json::<PutResult>().await.map_err(net)?.commit.sha);
+            let res = self.call(cred, Req::put(url.clone()).json(body)).await?;
+            if res.ok() {
+                return Ok(res.json::<PutResult>().map_err(gh)?.commit.sha);
             }
-            let s = res.status();
-            let t = res.text().await.unwrap_or_default();
-            last = Error::Unavailable(format!("GitHub {s}: commit refused: {}", t.chars().take(200).collect::<String>()));
-            if !(i + 1 < tokens.len() && matches!(s.as_u16(), 401 | 403 | 404)) {
+            last = Error::Unavailable(refused("commit", &res));
+            if !(i + 1 < creds.len() && matches!(res.status, 401 | 403 | 404)) {
                 return Err(last);
             }
         }
@@ -440,10 +447,6 @@ impl RepoTokens for GitHub {
     fn token<'a>(&'a self, repo: &'a str) -> TokenFuture<'a> {
         Box::pin(async move { self.app_token(repo).await })
     }
-}
-
-fn net(e: reqwest::Error) -> Error {
-    Error::Unavailable(format!("GitHub: {}", e.without_url()))
 }
 
 #[cfg(test)]

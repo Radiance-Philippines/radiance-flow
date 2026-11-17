@@ -1854,6 +1854,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "radiance-flow-ghclient"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "bytes",
+ "parking_lot",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "radiance-flow-pipelines"
 version = "0.1.0"
 dependencies = [
@@ -1903,6 +1917,7 @@ dependencies = [
  "prost",
  "radiance-flow-core",
  "radiance-flow-events",
+ "radiance-flow-ghclient",
  "radiance-flow-pipelines",
  "radiance-flow-proto",
  "rcgen",
@@ -1933,6 +1948,7 @@ dependencies = [
  "bytes",
  "futures-util",
  "hex",
+ "radiance-flow-ghclient",
  "reqwest",
  "ring",
  "serde_json",

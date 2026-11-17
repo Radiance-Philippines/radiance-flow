@@ -32,6 +32,17 @@ function open(path: string, me: Me) {
     );
 }
 
+const limitsPanel = () =>
+    waitFor(() => {
+        const el = document.querySelector('[data-test="github-rate-limits"]');
+
+        if (!el) {
+            throw new Error('no rate limit row yet');
+        }
+
+        return el as HTMLElement;
+    });
+
 const owner: Me = { name: 'Dran', role: 'owner' };
 const staff: Me = { name: 'Sam', role: 'staff' };
 
@@ -88,6 +99,35 @@ describe('the Repositories page', () => {
         expect(await screen.findByRole('button', { name: /connect github/i })).toBeDisabled();
         expect(screen.getAllByText(/Only the owner can/).length).toBeGreaterThan(0);
         expect(screen.queryByRole('link', { name: /connect github/i })).not.toBeInTheDocument();
+    });
+
+    it('shows the remaining GitHub rate limit of each credential and when Flow holds calls back', async () => {
+        const soon = Math.floor(Date.now() / 1000) + 600;
+        flow({
+            'Github/GetApp': json({
+                ...connected,
+                rateLimits: [
+                    { credential: 'app:77', limit: '5000', remaining: '4210', resetAt: String(soon), resource: 'core', updatedAt: String(Date.now()), blockedUntil: '0' },
+                    { credential: 'personal', limit: '5000', remaining: '0', resetAt: String(soon), resource: 'core', updatedAt: String(Date.now()), blockedUntil: String(soon) },
+                ],
+            }),
+            'Github/ListRepos': repos([]),
+        });
+        open('/repositories', owner);
+
+        const panel = await limitsPanel();
+
+        expect(panel).toHaveTextContent(/Installation 77: 4,210 of 5,000 left \(core\), resets/);
+        expect(panel).toHaveTextContent(/Personal token: 0 of 5,000 left/);
+        expect(panel).toHaveTextContent(/Flow is holding its calls back until/);
+        expect(panel).not.toHaveTextContent(/ghs_|token":/);
+    });
+
+    it('says so when no call to GitHub has been made yet', async () => {
+        flow({ 'Github/GetApp': json(connected), 'Github/ListRepos': repos([]) });
+        open('/repositories', owner);
+
+        expect(await limitsPanel()).toHaveTextContent('no call to GitHub yet');
     });
 
     it('shows the App, the installed repos and each one’s setup state', async () => {

@@ -20,6 +20,22 @@ export type GithubApp = {
     personalToken?: boolean;
     lastEventAt?: string;
     lastEvent?: string;
+    rateLimits?: RateLimit[];
+};
+
+/** GitHub's REST limit for one credential Flow uses, from its last answer (proto GithubApp.rate_limits). */
+export type RateLimit = {
+    /** `app:<installation id>`, `app-jwt` or `personal`: a label, never a token */
+    credential: string;
+    /** -1 = not seen yet (int64 values arrive as strings) */
+    limit?: string | number;
+    remaining?: string | number;
+    /** UTC epoch seconds */
+    resetAt?: string | number;
+    resource?: string;
+    updatedAt?: string | number;
+    /** epoch seconds: Flow holds this credential's calls back until then */
+    blockedUntil?: string | number;
 };
 
 export type RepoSummary = {

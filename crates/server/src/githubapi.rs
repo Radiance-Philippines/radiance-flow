@@ -21,6 +21,18 @@ fn summary(r: Repo, pipelines: i32, last_run_state: String, last_run_at: i64) ->
     }
 }
 
+fn rate_limit(r: radiance_flow_ghclient::RateLimit) -> pb::RateLimit {
+    pb::RateLimit {
+        credential: r.label,
+        limit: r.limit,
+        remaining: r.remaining,
+        reset_at: r.reset,
+        resource: r.resource,
+        updated_at: r.updated_at_ms,
+        blocked_until: r.blocked_until,
+    }
+}
+
 fn active(state: &str) -> bool {
     matches!(state, "RUN_STATE_QUEUED" | "RUN_STATE_RUNNING" | "RUN_STATE_WAITING_APPROVAL")
 }
@@ -59,6 +71,7 @@ impl Api {
             last_event,
             personal_token,
             connect_url: "/github/app/connect".into(),
+            rate_limits: self.github.as_ref().map(crate::github::GitHub::rate_limits).unwrap_or_default().into_iter().map(rate_limit).collect(),
             ..Default::default()
         };
         if let Some(app) = self.github.as_ref().and_then(|g| g.app()) {
@@ -149,7 +162,7 @@ impl Api {
         let (installations, repos) = app.sync().await?;
         let (rows, _) = self.engine.gh_list_repos("", Some(&pb::Page { size: 500, after: String::new() })).await?;
         for r in rows.into_iter().filter(|r| r.flow_files < 0 && !r.default_branch.is_empty()).take(50) {
-            match gh.flow_paths(&r.full_name, &r.default_branch).await {
+            match gh.flow_paths_fresh(&r.full_name, &r.default_branch).await {
                 Ok(paths) => {
                     let _ = self.engine.gh_set_flow_files(&r.full_name, paths.len() as i64).await;
                 }

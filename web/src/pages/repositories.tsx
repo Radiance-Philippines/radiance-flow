@@ -7,11 +7,12 @@ import {
     Boundary,
     fAgo,
     FlowShell,
+    fWhen,
     StateBadge,
     Unavailable,
     useOwner,
 } from '@/components/flow/flow-ui';
-import type { GithubApp, RepoSummary } from '@/components/flow/github-types';
+import type { GithubApp, RateLimit, RepoSummary } from '@/components/flow/github-types';
 import { setupOf } from '@/components/flow/github-types';
 import type { Answer, Paged } from '@/components/flow/types';
 import { isError, num } from '@/components/flow/types';
@@ -65,6 +66,21 @@ function ConnectButton({ owner, label = 'Connect GitHub' }: { owner: boolean; la
     );
 }
 
+const credentialName = (c: string): string =>
+    c.startsWith('app:') ? `Installation ${c.slice(4)}` : c === 'app-jwt' ? 'The App itself' : c === 'personal' ? 'Personal token' : c;
+
+/** One line per credential: what GitHub said was left on its last answer, and whether Flow is holding calls back. */
+export function rateLimitLine(r: RateLimit, now = Date.now()): string {
+    const left = num(r.remaining);
+    const held = num(r.blockedUntil) * 1000 > now;
+    const base =
+        left < 0
+            ? 'no answer yet'
+            : `${left.toLocaleString('en-US')} of ${num(r.limit).toLocaleString('en-US')} left${r.resource ? ` (${r.resource})` : ''}, resets ${fWhen(num(r.resetAt) * 1000)}`;
+
+    return `${credentialName(r.credential)}: ${base}${held ? `; Flow is holding its calls back until ${fWhen(num(r.blockedUntil) * 1000)}` : ''}`;
+}
+
 function AppCard({ app }: { app: GithubApp }) {
     const rows: [string, string][] = [
         ['App', `${app.name ?? app.slug} (id ${app.appId})`],
@@ -90,6 +106,16 @@ function AppCard({ app }: { app: GithubApp }) {
                         <dd className="break-words">{v}</dd>
                     </div>
                 ))}
+                <div className="contents" data-test="github-rate-limits">
+                    <dt className="text-muted-foreground">Rate limit</dt>
+                    <dd className="flex flex-col gap-0.5 break-words">
+                        {(app.rateLimits ?? []).length === 0 ? (
+                            <span>no call to GitHub yet</span>
+                        ) : (
+                            (app.rateLimits ?? []).map((r) => <span key={r.credential}>{rateLimitLine(r)}</span>)
+                        )}
+                    </dd>
+                </div>
             </dl>
             {app.personalToken && (
                 <p className="text-xs text-muted-foreground">

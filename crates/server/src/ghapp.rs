@@ -18,6 +18,7 @@ use std::sync::Arc;
 use base64::Engine as _;
 use parking_lot::{Mutex, RwLock};
 use radiance_flow_core::{Engine, Error, Installation, RepoIn, Result, sha256_hex};
+use radiance_flow_ghclient::{Cred, GhClient, Req};
 use ring::rand::SecureRandom;
 use ring::signature::{RSA_PKCS1_SHA256, RsaKeyPair};
 use serde::Deserialize;
@@ -67,7 +68,7 @@ pub struct GhApp {
     api: String,
     web: String,
     engine: Arc<Engine>,
-    http: reqwest::Client,
+    client: GhClient,
     creds: RwLock<Option<Arc<Creds>>>,
     tokens: Mutex<HashMap<i64, (String, i64)>>,
     missing: Mutex<HashMap<String, i64>>,
@@ -93,9 +94,8 @@ fn now_s() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
 
-fn net(e: reqwest::Error) -> Error {
-    // a reqwest error can carry the URL; ours never hold a secret (the key goes in a header)
-    Error::Unavailable(format!("GitHub: {}", e.without_url()))
+fn gh(e: radiance_flow_ghclient::Error) -> Error {
+    Error::Unavailable(e.to_string())
 }
 
 fn org_ok(org: &str) -> bool {
@@ -129,11 +129,6 @@ fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
 
 impl GhApp {
     pub fn new(engine: Arc<Engine>, dir: PathBuf, org: &str, base_url: &str) -> Result<Self> {
-        let http = reqwest::Client::builder()
-            .user_agent("radiance-flow")
-            .timeout(std::time::Duration::from_secs(30))
-            .build()
-            .map_err(|e| Error::Internal(format!("http client: {e}")))?;
         let app = GhApp {
             dir,
             org: if org.is_empty() { DEFAULT_ORG.to_owned() } else { org.to_owned() },
@@ -141,7 +136,7 @@ impl GhApp {
             api: API.into(),
             web: WEB.into(),
             engine,
-            http,
+            client: GhClient::default(),
             creds: RwLock::new(None),
             tokens: Mutex::new(HashMap::new()),
             missing: Mutex::new(HashMap::new()),
@@ -159,6 +154,11 @@ impl GhApp {
         self.api = api.trim_end_matches('/').to_owned();
         self.web = web.trim_end_matches('/').to_owned();
         self
+    }
+
+    /// The client every GitHub call of this App goes through (shared with `GitHub`, so its queues are too).
+    pub fn client(&self) -> &GhClient {
+        &self.client
     }
 
     pub fn creds(&self) -> Option<Arc<Creds>> {
@@ -292,19 +292,12 @@ impl GhApp {
         if code.is_empty() || code.len() > 100 || !code.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
             return Err(Error::Invalid("code".into()));
         }
-        let res = self
-            .http
-            .post(format!("{}/app-manifests/{code}/conversions", self.api))
-            .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2022-11-28")
-            .header("Content-Length", "0")
-            .send()
-            .await
-            .map_err(net)?;
-        if !res.status().is_success() {
-            return Err(Error::Unavailable(format!("GitHub {}: the code was refused (it works once, for an hour)", res.status())));
+        // no token: the one-time code is the credential
+        let res = self.client.send(&Cred::anonymous("app-manifest"), Req::post(format!("{}/app-manifests/{code}/conversions", self.api))).await.map_err(gh)?;
+        if !res.ok() {
+            return Err(Error::Unavailable(format!("GitHub {}: the code was refused (it works once, for an hour)", res.status)));
         }
-        let c: Conversion = res.json().await.map_err(net)?;
+        let c: Conversion = res.json().map_err(gh)?;
         self.store(&c).map_err(|e| Error::Internal(format!("storing the GitHub App: {e}")))?;
         tracing::info!("GitHub App {} (id {}) connected", c.slug, c.id);
         self.engine.audit("github", "", "github.app.connected", &c.slug, "");
@@ -326,8 +319,9 @@ impl GhApp {
         Ok(format!("{input}.{}", b64(&sig)))
     }
 
-    fn app_get(&self, creds: &Creds, url: &str) -> Result<reqwest::RequestBuilder> {
-        Ok(self.http.get(url).bearer_auth(self.jwt(creds, now_s())?).header("Accept", "application/vnd.github+json").header("X-GitHub-Api-Version", "2022-11-28"))
+    /// The App's own credential: a fresh JWT (they last minutes) under one label, so every App-level call queues together.
+    fn app_cred(&self, creds: &Creds) -> Result<Cred> {
+        Ok(Cred::new("app-jwt", self.jwt(creds, now_s())?))
     }
 
     /// The installation that covers `repo`: the database's answer, else GitHub's (and then it is remembered).
@@ -339,13 +333,14 @@ impl GhApp {
         if self.missing.lock().get(&key).is_some_and(|until| *until > now_s()) {
             return Ok(None);
         }
-        let res = self.app_get(creds, &format!("{}/repos/{repo}/installation", self.api))?.send().await.map_err(net)?;
-        if res.status() == reqwest::StatusCode::NOT_FOUND {
+        // `missing` is this App's own "not covered" memory; the client's pause for repeated 404s must not stand in its way
+        let res = self.client.send(&self.app_cred(creds)?, Req::get(format!("{}/repos/{repo}/installation", self.api)).fresh()).await.map_err(gh)?;
+        if res.status == 404 {
             self.missing.lock().insert(key, now_s() + NEGATIVE_S);
             return Ok(None);
         }
-        if !res.status().is_success() {
-            return Err(Error::Unavailable(format!("GitHub {}: looking up the installation of {repo}", res.status())));
+        if !res.ok() {
+            return Err(Error::Unavailable(format!("GitHub {}: looking up the installation of {repo}", res.status)));
         }
         #[derive(Deserialize)]
         struct Inst {
@@ -355,7 +350,7 @@ impl GhApp {
             #[serde(default)]
             repository_selection: String,
         }
-        let i: Inst = res.json().await.map_err(net)?;
+        let i: Inst = res.json().map_err(gh)?;
         let (login, kind) = i.account.map(|a| (a.login, a.kind)).unwrap_or_default();
         self.engine.gh_put_installation(Installation { id: i.id, account: login, account_type: kind, repo_selection: i.repository_selection, suspended: false }).await?;
         self.engine.gh_add_repos(i.id, vec![RepoIn { full_name: repo.to_owned(), default_branch: String::new() }]).await?;
@@ -369,18 +364,9 @@ impl GhApp {
         {
             return Ok(t.clone());
         }
-        let res = self
-            .http
-            .post(format!("{}/app/installations/{installation}/access_tokens", self.api))
-            .bearer_auth(self.jwt(creds, now_s())?)
-            .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2022-11-28")
-            .header("Content-Length", "0")
-            .send()
-            .await
-            .map_err(net)?;
-        if !res.status().is_success() {
-            return Err(Error::Unavailable(format!("GitHub {}: minting a token for installation {installation}", res.status())));
+        let res = self.client.send(&self.app_cred(creds)?, Req::post(format!("{}/app/installations/{installation}/access_tokens", self.api))).await.map_err(gh)?;
+        if !res.ok() {
+            return Err(Error::Unavailable(format!("GitHub {}: minting a token for installation {installation}", res.status)));
         }
         #[derive(Deserialize)]
         struct Minted {
@@ -388,7 +374,7 @@ impl GhApp {
             #[serde(default)]
             expires_at: String,
         }
-        let m: Minted = res.json().await.map_err(net)?;
+        let m: Minted = res.json().map_err(gh)?;
         // GitHub's tokens last an hour; an unreadable expiry counts as 55 minutes
         let exp = chrono::DateTime::parse_from_rfc3339(&m.expires_at).map_or_else(|_| now_s() + 3300, |d| d.timestamp());
         self.tokens.lock().insert(installation, (m.token.clone(), exp));
@@ -400,6 +386,14 @@ impl GhApp {
         let Some(creds) = self.creds() else { return Ok(None) };
         let Some(inst) = self.installation_for(&creds, repo).await? else { return Ok(None) };
         self.installation_token_for(&creds, inst).await.map(Some)
+    }
+
+    /// The credential for `repo`'s installation (its own queue and rate limit, labelled `app:<installation>`).
+    pub async fn cred_for_repo(&self, repo: &str) -> Result<Option<Cred>> {
+        let Some(creds) = self.creds() else { return Ok(None) };
+        let Some(inst) = self.installation_for(&creds, repo).await? else { return Ok(None) };
+        let token = self.installation_token_for(&creds, inst).await?;
+        Ok(Some(Cred::new(format!("app:{inst}"), token)))
     }
 
     /// Forgets "not covered" answers (an installation changed).
@@ -420,18 +414,14 @@ impl GhApp {
             #[serde(default)]
             suspended_at: Option<String>,
         }
+        // pages are followed by the Link header only; the admin pressed Refresh, so no earlier "not found" stands in the way
+        let pages = self.client.pages(&self.app_cred(&creds)?, Req::get(format!("{}/app/installations", self.api)).query("per_page", "100").fresh(), MAX_PAGES).await.map_err(gh)?;
         let mut installs: Vec<Inst> = Vec::new();
-        for page in 1..=MAX_PAGES {
-            let res = self.app_get(&creds, &format!("{}/app/installations?per_page=100&page={page}", self.api))?.send().await.map_err(net)?;
-            if !res.status().is_success() {
-                return Err(Error::Unavailable(format!("GitHub {}: listing the installations", res.status())));
+        for res in &pages.items {
+            if !res.ok() {
+                return Err(Error::Unavailable(format!("GitHub {}: listing the installations", res.status)));
             }
-            let got: Vec<Inst> = res.json().await.map_err(net)?;
-            let n = got.len();
-            installs.extend(got);
-            if n < 100 {
-                break;
-            }
+            installs.extend(res.json::<Vec<Inst>>().map_err(gh)?);
         }
         let known = self.engine.gh_installations().await?;
         for old in known.iter().filter(|k| !installs.iter().any(|i| i.id == k.id)) {
@@ -447,6 +437,7 @@ impl GhApp {
                 continue;
             }
             let token = self.installation_token_for(&creds, i.id).await?;
+            let cred = Cred::new(format!("app:{}", i.id), token);
             #[derive(Deserialize)]
             struct Repos {
                 #[serde(default)]
@@ -459,25 +450,13 @@ impl GhApp {
                 default_branch: String,
             }
             let mut repos: Vec<RepoIn> = Vec::new();
-            for page in 1..=MAX_PAGES {
-                let res = self
-                    .http
-                    .get(format!("{}/installation/repositories?per_page=100&page={page}", self.api))
-                    .bearer_auth(&token)
-                    .header("Accept", "application/vnd.github+json")
-                    .header("X-GitHub-Api-Version", "2022-11-28")
-                    .send()
-                    .await
-                    .map_err(net)?;
-                if !res.status().is_success() {
-                    return Err(Error::Unavailable(format!("GitHub {}: listing the repositories of installation {}", res.status(), i.id)));
+            let pages = self.client.pages(&cred, Req::get(format!("{}/installation/repositories", self.api)).query("per_page", "100").fresh(), MAX_PAGES).await.map_err(gh)?;
+            for res in &pages.items {
+                if !res.ok() {
+                    return Err(Error::Unavailable(format!("GitHub {}: listing the repositories of installation {}", res.status, i.id)));
                 }
-                let got: Repos = res.json().await.map_err(net)?;
-                let n = got.repositories.len();
+                let got: Repos = res.json().map_err(gh)?;
                 repos.extend(got.repositories.into_iter().map(|r| RepoIn { full_name: r.full_name, default_branch: r.default_branch }));
-                if n < 100 {
-                    break;
-                }
             }
             total += repos.len();
             self.engine.gh_set_repos(i.id, repos).await?;

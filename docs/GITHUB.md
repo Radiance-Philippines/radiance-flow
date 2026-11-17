@@ -62,6 +62,28 @@ installation token for the run's repo, or the personal `github` secret when the 
 becomes the installation token only when no personal `github` secret is configured, so pipelines that create releases
 with the personal token keep working.
 
+## GitHub's REST best practices (issue #25)
+
+Every call Flow makes to GitHub (App, installation and personal token; the `release` step too) goes through one
+client, `crates/ghclient`, which follows
+[GitHub's best practices](https://docs.github.com/en/rest/using-the-rest-api/best-practices-for-using-the-rest-api?apiVersion=2026-03-10):
+
+- one queue per credential (`app:<installation>`, `app-jwt`, `personal`, `step:<token digest>`): calls of one
+  credential never overlap, and at least 1 s separates two `POST`/`PATCH`/`PUT`/`DELETE`;
+- `retry-after` is honoured; an empty `x-ratelimit-remaining` waits until `x-ratelimit-reset`; any other limit answer
+  waits at least a minute and repeated ones double (4 in a row, then the call fails and says until when); nothing is
+  sent for a limited credential;
+- conditional `GET`s (`etag` / `last-modified`, a bounded in-memory LRU per credential and URL; a 304 reuses the body),
+  never on writes; `x-poll-interval` is honoured; parameters are always sent in the same order;
+- a 301 is remembered, a 302/307 is one-off; the token is only sent to the host it was meant for;
+- lists are paged by the `Link` header only; URLs are not built from other URLs;
+- a 5xx is retried twice with backoff, a 4xx never; a `GET` that keeps failing is not repeated for a minute; a repeated
+  404 is logged once as a possible auth problem and rechecked after 15 minutes (the admin's Refresh skips the pause);
+- every call sends `Accept: application/vnd.github+json`, `X-GitHub-Api-Version: 2026-03-10` and
+  `User-Agent: radiance-flow`.
+
+The last `x-ratelimit-*` values of each credential are on the Repositories page (the App panel, "Rate limit").
+
 ## Retire the personal tokens
 
 1. Every repo with `.flow` shows on Repositories (installed on the App, "Webhook OK").

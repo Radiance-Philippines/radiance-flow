@@ -31,6 +31,19 @@ message GithubApp {
   bool personal_token = 14;      // github_token_file is still set: the fallback for repos the App does not cover
   int64 last_event_at = 15;      // the last delivery the App's webhook made
   string last_event = 16;
+  repeated RateLimit rate_limits = 17;  // what each GitHub credential Flow uses last saw (issue #25)
+}
+
+// GitHub's REST rate limit for one credential, from the last response's x-ratelimit-* headers. The credential is
+// named by a label (`app:<installation id>`, `app-jwt`, `personal`), never by its token.
+message RateLimit {
+  string credential = 1;
+  int64 limit = 2;               // -1 = not seen yet
+  int64 remaining = 3;           // -1 = not seen yet
+  int64 reset_at = 4;            // UTC epoch seconds, 0 = not seen yet
+  string resource = 5;           // core, search, ...
+  int64 updated_at = 6;          // epoch ms of the last response
+  int64 blocked_until = 7;       // epoch seconds: Flow is holding this credential's calls until then, 0 = not limited
 }
 
 message ListReposRequest {

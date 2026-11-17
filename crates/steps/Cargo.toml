@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 tokio.workspace = true
+radiance-flow-ghclient.workspace = true
 reqwest.workspace = true
 ring.workspace = true
 hex.workspace = true
