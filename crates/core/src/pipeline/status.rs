@@ -16,7 +16,8 @@ use radiance_flow_proto::v1::RunState as PbRun;
 use rusqlite::{OptionalExtension, params};
 
 use super::PR_TRIGGER;
-use crate::github::{CheckPoster, CheckRun, CheckStatus};
+use crate::github::{CheckAnnotation, CheckPoster, CheckRun, CheckStatus};
+use crate::quality::RunQuality;
 use crate::engine::Engine;
 use crate::id::Id;
 use crate::jobs::id_col;
@@ -193,7 +194,9 @@ impl Engine {
         if push {
             return true;
         }
+        let gate = if row.state == PbRun::Succeeded as i32 { self.quality_of_run(run, &row.repo).await.ok().flatten().filter(|q| q.failed) } else { None };
         let (state, description, level) = match PbRun::try_from(row.state) {
+            Ok(PbRun::Succeeded) if gate.is_some() => (StatusState::Failure, short(&format!("Quality gate failed: {}", gate.map(|q| q.reason).unwrap_or_default())), 2),
             Ok(PbRun::Succeeded) => {
                 let secs = ((row.finished - row.created).max(0) + 500) / 1000;
                 (StatusState::Success, format!("Passed in {secs} s"), 2)
@@ -246,13 +249,19 @@ impl Engine {
                 return Some(false);
             }
         };
-        let (want, conclusion) = match PbRun::try_from(row.state) {
+        let (want, mut conclusion) = match PbRun::try_from(row.state) {
             Ok(PbRun::Succeeded) => (CheckStatus::Completed, Some("success")),
             Ok(PbRun::Failed) => (CheckStatus::Completed, Some("failure")),
             Ok(PbRun::Cancelled) => (CheckStatus::Completed, Some("cancelled")),
             Ok(PbRun::Running) => (CheckStatus::InProgress, None),
             _ => (CheckStatus::Queued, None),
         };
+        // code quality (issue #23): the numbers go in the summary, the gate can fail a run whose steps all passed
+        let quality = if want == CheckStatus::Completed { self.quality_of_run(run, &row.repo).await.ok().flatten() } else { None };
+        if quality.as_ref().is_some_and(|q| q.failed) && conclusion == Some("success") {
+            conclusion = Some("failure");
+        }
+        let mut annotated = if quality.is_some() { self.quality_annotated(run).await.unwrap_or(0) } else { 0 };
         // the rungs still to climb, in order
         let mut ladder = Vec::new();
         if have.is_none() {
@@ -265,8 +274,9 @@ impl Engine {
             ladder.push(CheckStatus::Completed);
         }
         for status in ladder {
-            let (title, summary) = check_text(row, status, conclusion);
+            let (title, summary) = check_text(row, status, conclusion, quality.as_ref());
             let (title, summary) = (masker.mask_str(&title), masker.mask_str(&summary));
+            let batch = annotation_batch(quality.as_ref(), annotated, status, masker);
             let check = CheckRun {
                 repo: row.repo.clone(),
                 sha: row.sha.clone(),
@@ -278,12 +288,20 @@ impl Engine {
                 details_url: format!("{base}/runs/{run}"),
                 external_id: run.to_string(),
                 check_id,
+                annotations: batch.clone(),
             };
             match checks.post(&check).await {
                 Ok(None) => return if have.is_none() { None } else { Some(true) },
                 Ok(Some(id)) => {
                     check_id = Some(id);
                     have = Some(status);
+                    if !batch.is_empty() {
+                        annotated += batch.len();
+                        if let Err(e) = self.quality_set_annotated(run, annotated).await {
+                            tracing::warn!("check run of run {run}: {e}");
+                            return Some(false);
+                        }
+                    }
                     if let Err(e) = self.gh_check_put(run, &row.repo, &row.sha, id, status).await {
                         tracing::warn!("check run of run {run}: {e}");
                         return Some(false);
@@ -292,6 +310,40 @@ impl Engine {
                 Err(e) => {
                     tracing::warn!("check run {} of run {run} not posted: {e}", status.as_str());
                     return Some(false);
+                }
+            }
+        }
+        // the rest of the annotations: GitHub takes 50 per update, so each further 50 is one more (serial, paced) update
+        if let (Some(q), Some(id)) = (quality.as_ref(), check_id) {
+            let (title, summary) = check_text(row, CheckStatus::Completed, conclusion, quality.as_ref());
+            let (title, summary) = (masker.mask_str(&title), masker.mask_str(&summary));
+            while annotated < q.annotations.len() {
+                let batch = annotation_batch(quality.as_ref(), annotated, CheckStatus::Completed, masker);
+                let check = CheckRun {
+                    repo: row.repo.clone(),
+                    sha: row.sha.clone(),
+                    name: format!("flow/{}", row.pipeline),
+                    status: CheckStatus::Completed,
+                    conclusion,
+                    title: title.clone(),
+                    summary: summary.clone(),
+                    details_url: format!("{base}/runs/{run}"),
+                    external_id: run.to_string(),
+                    check_id: Some(id),
+                    annotations: batch.clone(),
+                };
+                match checks.post(&check).await {
+                    Ok(_) => {
+                        annotated += batch.len();
+                        if let Err(e) = self.quality_set_annotated(run, annotated).await {
+                            tracing::warn!("check run of run {run}: {e}");
+                            return Some(false);
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!("annotations of run {run} not posted: {e}");
+                        return Some(false);
+                    }
                 }
             }
         }
@@ -344,9 +396,24 @@ fn step_word(state: i32) -> &'static str {
     }
 }
 
+/// The next batch of annotations (at most GitHub's 50 per update): only the completing update carries them.
+fn annotation_batch(q: Option<&RunQuality>, sent: usize, status: CheckStatus, masker: &crate::mask::Masker) -> Vec<CheckAnnotation> {
+    let Some(q) = q.filter(|_| status == CheckStatus::Completed) else { return Vec::new() };
+    q.annotations
+        .iter()
+        .skip(sent)
+        .take(crate::quality::ANNOTATION_BATCH)
+        .map(|a| CheckAnnotation { title: masker.mask_str(&a.title), message: masker.mask_str(&a.message), ..a.clone() })
+        .collect()
+}
+
 /// A check run's output title and markdown summary (the steps and what each did), within GitHub's limits.
-fn check_text(row: &Row, status: CheckStatus, conclusion: Option<&str>) -> (String, String) {
+fn check_text(row: &Row, status: CheckStatus, conclusion: Option<&str>, quality: Option<&RunQuality>) -> (String, String) {
+    let gate_failed = quality.filter(|q| q.failed && status == CheckStatus::Completed);
     let title = match (status, conclusion) {
+        (CheckStatus::Completed, Some("failure")) if row.failed_step.is_none() && gate_failed.is_some() => {
+            format!("Quality gate failed: {}", gate_failed.map(|q| q.reason.as_str()).unwrap_or_default())
+        }
         (CheckStatus::Queued, _) => "Queued in Flow".to_owned(),
         (CheckStatus::InProgress, _) => "Flow is running the pipeline".to_owned(),
         (_, Some("success")) => format!("Passed in {} s", ((row.finished - row.created).max(0) + 500) / 1000),
@@ -356,7 +423,11 @@ fn check_text(row: &Row, status: CheckStatus, conclusion: Option<&str>) -> (Stri
             |(k, _)| format!("Failed at step {k}"),
         ),
     };
-    let mut summary = format!("Pipeline `{}`\n\n| Step | Result |\n| --- | --- |\n", row.pipeline.replace('`', ""));
+    let mut summary = quality.map(|q| format!("{}\n", q.markdown)).unwrap_or_default();
+    if status == CheckStatus::Completed && quality.is_some_and(|q| q.omitted > 0) {
+        summary.push_str(&format!("{} more findings with a file and line are in Flow, not on this check.\n\n", quality.map_or(0, |q| q.omitted)));
+    }
+    summary.push_str(&format!("Pipeline `{}`\n\n| Step | Result |\n| --- | --- |\n", row.pipeline.replace('`', "")));
     if row.steps.is_empty() {
         summary.push_str("| (no steps yet) | |\n");
     }

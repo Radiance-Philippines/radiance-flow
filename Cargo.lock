@@ -1886,11 +1886,14 @@ dependencies = [
 name = "radiance-flow-proto"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
+ "flate2",
  "pbjson",
  "pbjson-build",
  "prost",
  "protoc-bin-vendored",
  "serde",
+ "serde_json",
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
@@ -1949,8 +1952,11 @@ dependencies = [
  "futures-util",
  "hex",
  "radiance-flow-ghclient",
+ "radiance-flow-proto",
  "reqwest",
  "ring",
+ "roxmltree",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",
@@ -2147,6 +2153,12 @@ dependencies = [
  "untrusted",
  "windows-sys 0.52.0",
 ]
+
+[[package]]
+name = "roxmltree"
+version = "0.20.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c20b6793b5c2fa6553b250154b78d6d0db37e72700ae35fad9387a46f487c97"
 
 [[package]]
 name = "rsqlite-vfs"

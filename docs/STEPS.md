@@ -84,6 +84,11 @@ GitHub base URL from `FLOW_GITHUB_API` (default https://api.github.com) so tests
 | `release` | repo, tag, files, notes | GitHub Release + assets with `GITHUB_TOKEN` | url |
 | `http` | method (GET), url, body, expect (200) | one request | status |
 | `wait-http` | url, expect (200), timeout (120) | polls every 3 s until it answers `expect` | status, seconds |
+| `test-report` | files (globs) | JUnit XML totals and failed tests (§7) | passed, failed, skipped |
+| `coverage` | files, format, repo, ref/pr, strip | lcov / Cobertura / Clover / llvm-cov, per file, diff coverage on a PR (§7) | lines_pct, branches_pct, diff_lines, diff_covered |
+| `scan-secrets` | path, mode, config | gitleaks (§7) | findings |
+| `scan-deps` | lockfiles | osv-scanner (§7) | findings, lockfiles |
+| `sast` | sarif or config, kind, path | Opengrep, or import a SARIF file (§7) | findings |
 
 ## 4. The canvas (web/, #13)
 - Pipelines → a pipeline → tabs **Canvas** (default) | **YAML**. Built with React Flow (`@xyflow/react`) and dagre
@@ -181,3 +186,136 @@ Like GitHub Actions: set values once in the web app (**Secrets and variables** i
   masked, and allowed in pull request runs; it follows the same placement rules as every template (not inside `run` text;
   fine in `env`, `with` and pipeline `outputs`). An unknown `vars.X` fails the step with
   `unknown variable`; validation checks the syntax of `vars.X` but cannot know which variables exist.
+
+## 7. Code quality (radiance-flow#23)
+Owner, 2026-11-18 ~00:25 PHT ("code quality?" -> Checks + summary page, Coverage, Security scanning). Compiled tools on
+ribs02, no monthly cost; Flow keeps the results per repository and commit and shows them on the pull request's check run
+and in the web app (**Repositories -> a repository -> Code quality**).
+
+### 7.1 The steps
+All five write their result the same way (7.2) and exit 0 when they ran, even when they found problems: Flow's own
+gate (7.4) decides if the check fails. A step fails only when it could not do its job (a missing or malformed report, a
+scanner that is not installed, a report over 20 MB). Reports are untrusted input: read with a 20 MB cap, parsed with no
+DTDs and bounded node counts, at most 10 000 findings kept, and Flow only ever shows them as text.
+
+| step | with | notes |
+|---|---|---|
+| `test-report` | `files`: JUnit XML globs | cargo-nextest, vitest (`--reporter=junit`), PHPUnit (`--log-junit`), pytest... A failed test becomes an annotation when the report has `file` and `line`. |
+| `coverage` | `files`: globs; `format`: `auto` (default), `lcov`, `cobertura`, `clover`, `llvm-cov`; `strip`: path prefixes to cut; `repo` and `ref` (`${{ source.ref }}`) or `pr`, with `GITHUB_TOKEN` in `env` and `network: true`, for **diff coverage** | Totals and per-file lines and branches. Paths are made relative to the workspace. cargo-llvm-cov JSON: the tool's own totals are used; its per-line data (for diff coverage only) is derived from the region segments and is approximate. |
+| `scan-secrets` | `path` (default `.`), `mode`: `dir` (default, the files) or `git` (the history), `config`, `timeout` | `gitleaks dir --redact`; the matched text is never read, a finding is rule + file:line + gitleaks' fingerprint; severity `high`. |
+| `scan-deps` | `lockfiles`: default `Cargo.lock package-lock.json composer.lock` (the ones that exist; globs allowed), `timeout` | `osv-scanner scan source`; needs `network: true` (it asks osv.dev). One finding per vulnerability group of each package; severity from OSV's `max_severity` score, else the advisory's own word. Exit 1 (vulnerabilities found) is a result, 128 (no packages) is an error. |
+| `sast` | `sarif`: SARIF files to import, **or** `config`: Opengrep rules (default `/opt/flow-tools/rules/opengrep-rules`) to run Opengrep with; `kind`: `security` (default) or `lint` (import only); `path` | SARIF from any tool: clippy, phpstan, eslint... `kind: lint` keeps SARIF `error`/`warning`/`note` as lint results; `kind: security` maps `security-severity` (CVSS score) or the level to critical/high/medium/low/info. |
+
+Binaries come from `/opt/flow-tools/bin` (or the input `bin`), installed by `deploy/ribs02/install-quality-tools.sh`
+(pinned versions and sha256, root-owned). The steps run them with an argument list, never a shell.
+
+### 7.2 How a result gets from a step to Flow
+1. The step builds a `QualityPart` (`proto/radiance/flow/v1/quality.proto`): kind (`tests`, `coverage`, `lint`,
+   `security`), tool, totals, findings (rule, severity, file:line, message, fingerprint) and per-file coverage.
+2. It writes it as proto3 JSON, gzipped, base64, prefixed `z1:`, into **one line** of `$FLOW_OUTPUT`:
+   `flow.quality=z1:...`. Flow keeps at most 64 KB of outputs per job, so the step shrinks the report to 48 KB
+   (worst findings and least covered files stay) and records how many it had to drop (`findings_dropped`,
+   `files_dropped`; the check run says so). Compression leaves room for thousands of findings.
+3. The worker reports the job's outputs as it always did. When the pipeline engine saves the step it takes
+   `flow.quality` out of the outputs (so the run page and later steps never carry it), validates it (known kinds,
+   bounded numbers and strings, paths with no `..`, secret values of the run masked out) and stores it per run
+   (`quality_*` tables, `IF NOT EXISTS`, not a numbered schema version). A refused report is logged and does not fail
+   the run.
+4. The run's check run gets a summary table; GitHub gets annotations; the web app reads the same rows.
+
+A `run:` step can write `flow.quality` itself the same way: anyone who can edit a pipeline can already do anything a
+step can, so a report is as trusted as the pipeline that produced it.
+
+### 7.3 Where results live
+Per repository, commit and pipeline run: tests passed/failed/skipped; lint and type errors and warnings; coverage lines
+and branches %, per file, and diff coverage of the PR's changed lines; security findings with tool, rule, severity,
+file:line and fingerprint. 90 days of records are kept, and the latest default-branch record of every repository,
+branch and pipeline is kept for good. "Latest on the default branch" adds up the newest default-branch run of each
+pipeline of the repository; a finding is **open** when it is in those runs, **fixed** when it was in the run before and
+is gone, and **new** on a pull request when the default branch does not have its fingerprint.
+
+### 7.4 The check run, annotations and the gate
+- The pipeline's check run (`flow/<pipeline>`) gets a summary table: tests, coverage and diff coverage, lint and type
+  results, findings by severity, and the gate in force.
+- Annotations (findings with a file and line, worst first, at most 500) go through the Checks API in updates of at
+  most 50 (GitHub's limit), serially and paced by ghclient (one write a second). Which batches were sent is
+  remembered, so a retry or a restart never repeats one.
+- **Gate** (Repositories -> repo -> Code quality -> Quality settings, owner only): findings at or above a severity
+  (`critical`, `high` - the default, `medium`, `low`, or `none`) fail the check; so does any failing test, and line
+  coverage below an optional threshold. A run whose steps all passed still ends `failure` with the title "Quality gate
+  failed: ...". Lint results do not fail the check by themselves (the lint step's own exit code does). Without the
+  GitHub App the same verdict goes into the commit status.
+
+### 7.5 Examples
+Rust (cargo-llvm-cov + nextest + clippy as SARIF):
+```yaml
+name: rust-ci
+on: { pull_request: { branches: [main] } }
+steps:
+  checkout:
+    uses: checkout
+    network: true
+    with: { repo: "${{ source.repo }}", sha: "${{ source.sha }}" }
+    env: { GITHUB_TOKEN: "${{ secrets.github }}" }
+  test:
+    needs: [checkout]
+    network: true
+    run: |
+      cargo llvm-cov nextest --json --output-path llvm-cov.json
+      cargo clippy --message-format=json 2>/dev/null | clippy-sarif > clippy.sarif || true
+  tests:                                  # nextest writes JUnit with [profile.ci.junit] path = "junit.xml"
+    needs: [test]
+    uses: test-report
+    with: { files: "target/nextest/ci/junit.xml" }
+  coverage:
+    needs: [test]
+    uses: coverage
+    network: true
+    with: { files: "llvm-cov.json", format: llvm-cov, repo: "${{ source.repo }}", ref: "${{ source.ref }}" }
+    env: { GITHUB_TOKEN: "${{ secrets.github }}" }
+  lint:
+    needs: [test]
+    uses: sast
+    with: { sarif: "clippy.sarif", kind: lint }
+  secrets: { needs: [checkout], uses: scan-secrets }
+  deps: { needs: [checkout], uses: scan-deps, network: true }
+```
+PHP (POS v3: PHPUnit Clover + PHPStan SARIF):
+```yaml
+name: pos-ci
+on: { pull_request: { branches: [main] } }
+steps:
+  checkout: { uses: checkout, network: true, with: { repo: "${{ source.repo }}", sha: "${{ source.sha }}" }, env: { GITHUB_TOKEN: "${{ secrets.github }}" } }
+  phpunit:
+    needs: [checkout]
+    run: |
+      php vendor/bin/phpunit --coverage-clover clover.xml --log-junit junit.xml
+      php vendor/bin/phpstan analyse --error-format=sarif --no-progress > phpstan.sarif || true   # needs a SARIF error formatter for phpstan
+  tests:    { needs: [phpunit], uses: test-report, with: { files: "junit.xml" } }
+  coverage: { needs: [phpunit], uses: coverage, network: true, with: { files: "clover.xml", repo: "${{ source.repo }}", ref: "${{ source.ref }}" }, env: { GITHUB_TOKEN: "${{ secrets.github }}" } }
+  phpstan:  { needs: [phpunit], uses: sast, with: { sarif: "phpstan.sarif", kind: lint } }
+  sast:     { needs: [checkout], uses: sast }            # Opengrep with the installed rules
+  secrets:  { needs: [checkout], uses: scan-secrets }
+  deps:     { needs: [checkout], uses: scan-deps, network: true, with: { lockfiles: "composer.lock package-lock.json" } }
+```
+Node (vitest lcov + ESLint SARIF):
+```yaml
+name: web-ci
+on: { pull_request: { branches: [main] } }
+steps:
+  checkout: { uses: checkout, network: true, with: { repo: "${{ source.repo }}", sha: "${{ source.sha }}" }, env: { GITHUB_TOKEN: "${{ secrets.github }}" } }
+  test:
+    needs: [checkout]
+    network: true
+    run: |
+      npm ci --no-audit --no-fund
+      npx vitest run --coverage --coverage.reporter=lcov --reporter=junit --outputFile.junit=junit.xml
+      npx eslint . --format @microsoft/eslint-formatter-sarif --output-file eslint.sarif || true
+  tests:    { needs: [test], uses: test-report, with: { files: "junit.xml" } }
+  coverage: { needs: [test], uses: coverage, network: true, with: { files: "coverage/lcov.info", repo: "${{ source.repo }}", ref: "${{ source.ref }}" }, env: { GITHUB_TOKEN: "${{ secrets.github }}" } }
+  eslint:   { needs: [test], uses: sast, with: { sarif: "eslint.sarif", kind: lint } }
+  secrets:  { needs: [checkout], uses: scan-secrets }
+  deps:     { needs: [checkout], uses: scan-deps, network: true }
+```
+Diff coverage needs the GitHub token in `env` and `network: true` on the `coverage` step; without them (or off a pull
+request) it is left out and the totals still come.

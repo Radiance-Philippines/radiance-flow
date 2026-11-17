@@ -202,6 +202,11 @@ async fn call(api: &Arc<Api>, path: &str, headers: &HeaderMap, p: Principal, bod
         "Github/ListRepos" => github_list_repos(pb::ListReposRequest);
         "Github/GetRepo" => github_get_repo(pb::RepoRef);
         "Github/Refresh" => github_refresh(pb::Empty);
+        "Quality/GetRepo" => quality_get_repo(pb::QualityRepoRequest);
+        "Quality/ListFindings" => quality_list_findings(pb::ListFindingsRequest);
+        "Quality/ListCoverage" => quality_list_coverage(pb::ListCoverageRequest);
+        "Quality/GetPull" => quality_get_pull(pb::QualityPullRequest);
+        "Quality/PutSettings" => quality_put_settings(pb::QualitySettings);
     )
 }
 

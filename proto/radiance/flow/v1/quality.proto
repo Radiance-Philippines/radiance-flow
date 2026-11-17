@@ -1,0 +1,163 @@
+// Code quality (issue #23): what the compiled quality steps (test-report, coverage, scan-secrets, scan-deps, sast)
+// report, what Flow stores per pipeline run, and what the Code quality tab and the pull request panel read.
+// Additive: nothing else in the contract changes. Secrets never appear in any message here; a finding carries a
+// fingerprint, never the matched text.
+syntax = "proto3";
+
+package radiance.flow.v1;
+
+import "radiance/flow/v1/common.proto";
+
+service Quality {
+  rpc GetRepo(QualityRepoRequest) returns (QualityRepo);            // monitor: default-branch status, trend, settings
+  rpc ListFindings(ListFindingsRequest) returns (ListFindingsResponse);   // monitor
+  rpc ListCoverage(ListCoverageRequest) returns (ListCoverageResponse);   // monitor
+  rpc GetPull(QualityPullRequest) returns (QualityPull);            // monitor: diff coverage and new findings of a PR
+  rpc PutSettings(QualitySettings) returns (QualitySettings);       // admin (the owner)
+}
+
+// ---- what a step reports (one `flow.quality` output, JSON of this message, gzip + base64) ---------------------------
+
+message QualityPart {
+  string kind = 1;               // tests | coverage | lint | security
+  string tool = 2;               // junit, lcov, cobertura, clover, llvm-cov, gitleaks, osv-scanner, sarif:<driver> ...
+  TestTotals tests = 3;
+  CoverageTotals coverage = 4;
+  repeated QualityFinding findings = 5;
+  repeated FileCoverage files = 6;
+  int64 findings_dropped = 7;    // found but cut so the report fits Flow's 64 KB of outputs
+  int64 files_dropped = 8;
+}
+
+message TestTotals {
+  int64 passed = 1;
+  int64 failed = 2;
+  int64 skipped = 3;
+  int64 duration_ms = 4;
+}
+
+message CoverageTotals {
+  string format = 1;
+  int64 lines_total = 2;
+  int64 lines_hit = 3;
+  int64 branches_total = 4;
+  int64 branches_hit = 5;
+  bool has_diff = 6;             // diff coverage was computed (a pull request, and its changed lines were read)
+  int64 diff_total = 7;          // changed lines that are instrumented
+  int64 diff_hit = 8;            // ... and covered
+}
+
+message FileCoverage {
+  string path = 1;
+  int64 lines_total = 2;
+  int64 lines_hit = 3;
+  int64 branches_total = 4;
+  int64 branches_hit = 5;
+}
+
+message QualityFinding {
+  string kind = 1;               // lint | security | test
+  string tool = 2;
+  string rule = 3;
+  string severity = 4;           // security: critical|high|medium|low|info; lint: error|warning|note; test: error
+  string path = 5;
+  int64 line = 6;
+  string message = 7;
+  string fingerprint = 8;
+}
+
+// ---- what the web app reads ----------------------------------------------------------------------------------------
+
+message QualitySettings {
+  string full_name = 1;
+  string fail_severity = 2;      // critical | high | medium | low | none: findings at or above it fail the check
+  double min_coverage = 3;       // line coverage % below which the check fails; -1 = no threshold
+}
+
+// The numbers of one pipeline run (all its quality steps added up). -1 = that kind was not reported.
+message QualitySummary {
+  string run_id = 1;
+  string pipeline = 2;
+  string sha = 3;
+  string ref = 4;
+  int64 pr = 5;                  // 0 = not a pull request
+  int64 at = 6;
+  bool has_tests = 7;
+  int64 tests_passed = 8;
+  int64 tests_failed = 9;
+  int64 tests_skipped = 10;
+  bool has_coverage = 11;
+  double lines_pct = 12;
+  double branches_pct = 13;      // -1 = no branch data
+  double diff_pct = 14;          // -1 = not a pull request, or the changed lines are not known
+  bool has_lint = 15;
+  int64 lint_errors = 16;
+  int64 lint_warnings = 17;
+  bool has_security = 18;
+  int64 critical = 19;
+  int64 high = 20;
+  int64 medium = 21;
+  int64 low = 22;
+  int64 info = 23;
+  string verdict = 24;           // passed | failed | none: the repo's own gate applied to these numbers
+  string verdict_reason = 25;
+  int64 dropped = 26;            // findings a step could not fit
+}
+
+message QualityRepoRequest {
+  string full_name = 1;
+}
+
+message QualityRepo {
+  QualitySettings settings = 1;
+  QualitySummary latest = 2;     // the newest run on the default branch; absent when there is none yet
+  repeated QualitySummary trend = 3;  // oldest first, at most 60
+  string default_branch = 4;
+}
+
+message ListFindingsRequest {
+  string full_name = 1;
+  string tool = 2;               // exact tool name, or empty
+  string severity = 3;           // exact severity, or empty
+  string state = 4;              // open (default) | fixed | all, against the default branch's last two runs
+  string kind = 5;               // lint | security | test, or empty
+  Page page = 6;
+}
+
+message FindingRow {
+  QualityFinding finding = 1;
+  string state = 2;              // open | fixed
+  string sha = 3;
+}
+
+message ListFindingsResponse {
+  repeated FindingRow findings = 1;
+  PageInfo page = 2;
+  repeated string tools = 3;     // for the filter
+}
+
+message ListCoverageRequest {
+  string full_name = 1;
+  string sort = 2;               // path | lines | branches (default: lines, lowest first)
+  bool desc = 3;
+  Page page = 4;                 // `after` is the offset
+}
+
+message ListCoverageResponse {
+  repeated FileCoverage files = 1;
+  PageInfo page = 2;
+  string sha = 3;
+}
+
+message QualityPullRequest {
+  string full_name = 1;
+  int64 number = 2;
+}
+
+message QualityPull {
+  QualitySettings settings = 1;
+  QualitySummary latest = 2;     // the newest run on the PR
+  repeated QualityFinding new_findings = 3;   // not in the default branch's latest run (at most 100)
+  int64 new_total = 4;
+  repeated FileCoverage worst_files = 5;      // the least covered files of the run (at most 10)
+}

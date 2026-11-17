@@ -292,6 +292,26 @@ impl GitHub {
                 "summary": check.summary.chars().take(60_000).collect::<String>(),
             },
         });
+        if !check.annotations.is_empty() {
+            // GitHub takes at most 50 annotations in one update; the caller sends them in batches
+            body["output"]["annotations"] = serde_json::Value::Array(
+                check
+                    .annotations
+                    .iter()
+                    .take(50)
+                    .map(|a| {
+                        serde_json::json!({
+                            "path": a.path,
+                            "start_line": a.line.max(1),
+                            "end_line": a.line.max(1),
+                            "annotation_level": a.level,
+                            "title": a.title.chars().take(255).collect::<String>(),
+                            "message": a.message.chars().take(60_000).collect::<String>(),
+                        })
+                    })
+                    .collect(),
+            );
+        }
         if !check.details_url.is_empty() {
             body["details_url"] = serde_json::Value::String(check.details_url.clone());
         }

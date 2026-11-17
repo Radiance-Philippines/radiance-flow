@@ -11,3 +11,5 @@ pub mod v1 {
 pub const DESCRIPTOR: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/flow_descriptor.bin"));
 
 pub use v1::*;
+
+pub mod quality_wire;

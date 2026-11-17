@@ -13,12 +13,14 @@ mod archive;
 mod checkout;
 mod glob;
 mod http;
+mod quality;
 mod release;
 
 pub use glob::expand as expand_glob;
 
 /// The names `radiance-flow step` accepts.
-pub const STEPS: [&str; 6] = ["checkout", "tar", "sha256", "release", "http", "wait-http"];
+pub const STEPS: [&str; 11] =
+    ["checkout", "tar", "sha256", "release", "http", "wait-http", "test-report", "coverage", "scan-secrets", "scan-deps", "sast"];
 
 /// Everything a step reads: its variables, its working directory and where its outputs go.
 pub struct Ctx {
@@ -90,6 +92,11 @@ pub async fn run(ctx: &Ctx, name: &str) -> Result<(), String> {
         "release" => release::run(ctx).await,
         "http" => http::request(ctx).await,
         "wait-http" => http::wait(ctx).await,
+        "test-report" => quality::junit::run(ctx).await,
+        "coverage" => quality::cover::run(ctx).await,
+        "scan-secrets" => quality::tools::scan_secrets(ctx).await,
+        "scan-deps" => quality::tools::scan_deps(ctx).await,
+        "sast" => quality::tools::sast(ctx).await,
         other => Err(format!("unknown step '{other}' (known: {})", STEPS.join(", "))),
     }
 }

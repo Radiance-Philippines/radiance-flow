@@ -113,6 +113,19 @@ pub struct CheckRun {
     /// The Flow run's id.
     pub external_id: String,
     pub check_id: Option<i64>,
+    /// Annotations to add with this update (at most 50: GitHub's limit per update).
+    pub annotations: Vec<CheckAnnotation>,
+}
+
+/// One annotation on a file line of a check run (a finding of the code quality steps).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckAnnotation {
+    pub path: String,
+    pub line: i64,
+    /// `notice`, `warning` or `failure`.
+    pub level: &'static str,
+    pub title: String,
+    pub message: String,
 }
 
 /// The two hooks the server plugs in (both empty until a GitHub client is configured).

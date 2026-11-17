@@ -823,6 +823,7 @@ impl Engine {
             }
         }
         let mut writes: Vec<(String, String, i64, String, i32, Option<[u8; 16]>, String, bool, bool, String, bool, i64, i64, i64, bool)> = Vec::new();
+        let mut reports: Vec<(String, String)> = Vec::new();
         for s in &state.steps {
             let old = steps.iter().find(|o| o.run.key == s.key);
             let fresh = new_rows.iter().find(|o| o.run.key == s.key);
@@ -830,6 +831,11 @@ impl Engine {
             let is_new = old.is_none();
             if !is_new && old.is_some_and(|o| o.run == *s) && !changed.contains_key(&s.key) {
                 continue;
+            }
+            // code quality reports travel in the step's outputs: they are stored apart and kept out of the outputs
+            let mut kept_outputs = s.outputs.clone();
+            if let Some(report) = crate::quality::take_report(&mut kept_outputs) {
+                reports.push((s.key.clone(), report));
             }
             let job = job_of.get(&s.key).copied().or(base.job_id);
             let started = if s.state == StepState::Running && base.started_at == 0 { now } else { base.started_at };
@@ -841,7 +847,7 @@ impl Engine {
                 serde_json::to_string(&s.matrix).unwrap_or_default(),
                 step_to_pb(s.state),
                 job.map(Id::to_bytes),
-                serde_json::to_string(&s.outputs).unwrap_or_default(),
+                serde_json::to_string(&kept_outputs).unwrap_or_default(),
                 s.untrusted_outputs,
                 s.approved,
                 s.error.clone().unwrap_or_default(),
@@ -851,6 +857,15 @@ impl Engine {
                 base.generation,
                 is_new,
             ));
+        }
+        for (key, report) in reports {
+            if row.src_repo.is_empty() {
+                continue;
+            }
+            let meta = crate::quality::RunMeta { run, repo: row.src_repo.clone(), pipeline: row.pipeline.clone(), sha: row.sha.clone(), git_ref: row.src_ref.clone(), at: now };
+            if let Err(e) = self.quality_ingest(meta, &key, &report).await {
+                tracing::warn!("run {run} step {key}: quality report refused: {e}");
+            }
         }
         let run_state = if let Some((ok, _)) = &finish {
             if row.cancelled {

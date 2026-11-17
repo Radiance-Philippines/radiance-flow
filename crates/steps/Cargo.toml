@@ -1,6 +1,6 @@
 [package]
 name = "radiance-flow-steps"
-description = "The compiled common steps: checkout, tar, sha256, release, http, wait-http"
+description = "The compiled common steps: checkout, tar, sha256, release, http, wait-http, test-report, coverage, scan-secrets, scan-deps, sast"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,6 +13,9 @@ workspace = true
 [dependencies]
 tokio.workspace = true
 radiance-flow-ghclient.workspace = true
+radiance-flow-proto.workspace = true
+roxmltree.workspace = true
+serde.workspace = true
 reqwest.workspace = true
 ring.workspace = true
 hex.workspace = true

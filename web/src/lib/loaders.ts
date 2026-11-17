@@ -323,10 +323,45 @@ export const repositories: Loader = ({ search }) => {
     };
 };
 
-export const repository: Loader = ({ params }) => {
+export const repository: Loader = ({ params, search }) => {
     const name = `${params.owner ?? ''}/${params.name ?? ''}`;
+    const tab = search.get('tab') === 'quality' ? 'quality' : 'overview';
+    const tool = param(search, 'f_tool');
+    const severity = param(search, 'f_severity');
+    const asked = search.get('f_state');
+    const state = asked === 'fixed' || asked === 'all' ? asked : 'open';
+    const findingsList = listQuery(search, { prefix: 'f_', perPage: 10 });
+    const coverageList = listQuery(search, { prefix: 'cov_', perPage: 10, sorts: { path: 'path', lines: 'lines', branches: 'branches' } });
 
-    return { now: { name }, deferred: { detail: () => api<Any>('Github/GetRepo', { fullName: name }) } };
+    return {
+        now: { name, tab, filters: { tool, severity, state } },
+        deferred: {
+            detail: () => api<Any>('Github/GetRepo', { fullName: name }),
+            quality: tab === 'quality' ? () => api<Any>('Quality/GetRepo', { fullName: name }) : null,
+            findings:
+                tab === 'quality'
+                    ? async () => {
+                          // the tools the filter offers come with any page; one small call asks for just them
+                          const [page, names] = await Promise.all([
+                              pager.page<Any>(findingsList, 'Quality/ListFindings', filled({ fullName: name, tool, severity, state }), 'findings'),
+                              api<Any>('Quality/ListFindings', { fullName: name, state: 'all', page: { size: 1 } }),
+                          ]);
+
+                          return { ...page, tools: (names.tools as string[] | undefined) ?? [] };
+                      }
+                    : null,
+            coverage:
+                tab === 'quality'
+                    ? () =>
+                          pager.page<Any>(
+                              coverageList,
+                              'Quality/ListCoverage',
+                              filled({ fullName: name, sort: coverageList.sort ?? 'lines', desc: coverageList.dir === 'desc' }),
+                              'files',
+                          )
+                    : null,
+        },
+    };
 };
 
 export { applied };

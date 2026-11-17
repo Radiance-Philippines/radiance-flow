@@ -107,6 +107,14 @@ grpc_service!(pb::github_server::Github {
     refresh(pb::Empty) -> pb::RefreshResponse => github_refresh;
 });
 
+grpc_service!(pb::quality_server::Quality {
+    get_repo(pb::QualityRepoRequest) -> pb::QualityRepo => quality_get_repo;
+    list_findings(pb::ListFindingsRequest) -> pb::ListFindingsResponse => quality_list_findings;
+    list_coverage(pb::ListCoverageRequest) -> pb::ListCoverageResponse => quality_list_coverage;
+    get_pull(pb::QualityPullRequest) -> pb::QualityPull => quality_get_pull;
+    put_settings(pb::QualitySettings) -> pb::QualitySettings => quality_put_settings;
+});
+
 grpc_service!(pb::schedules_server::Schedules {
     put(pb::Schedule) -> pb::Schedule => schedules_put;
     get(pb::ScheduleRef) -> pb::Schedule => schedules_get;

@@ -58,9 +58,9 @@ enum Cmd {
         #[arg(long)]
         out: PathBuf,
     },
-    /// A compiled common step (checkout, tar, sha256, release, http, wait-http): inputs from FLOW_WITH_*, outputs to $FLOW_OUTPUT.
+    /// A compiled common step (checkout, tar, sha256, release, http, wait-http, test-report, coverage, scan-secrets, scan-deps, sast): inputs from FLOW_WITH_*, outputs to $FLOW_OUTPUT.
     Step {
-        /// checkout | tar | sha256 | release | http | wait-http
+        /// checkout | tar | sha256 | release | http | wait-http | test-report | coverage | scan-secrets | scan-deps | sast
         name: String,
     },
     /// Flow's own web app (flow.radianceph.com).

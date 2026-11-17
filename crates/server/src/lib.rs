@@ -9,6 +9,7 @@ pub mod ghhook;
 pub mod ghweb;
 pub mod github;
 pub mod githubapi;
+pub mod quality_api;
 pub mod grpc;
 pub mod hooks;
 pub mod https;

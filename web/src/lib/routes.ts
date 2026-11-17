@@ -112,6 +112,9 @@ export const flow = {
         show: route<{ repo: string }>((p) => `/repositories/${p.repo.split('/').map(enc).join('/')}`),
         refresh: action('github.refresh'),
     },
+    quality: {
+        settings: action('quality.settings'),
+    },
 };
 
 export default flow;

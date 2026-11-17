@@ -1,5 +1,6 @@
 import { Link } from '@/components/link';
-import { ArrowLeft, CheckCircle2, CircleDashed, ExternalLink, FileCode2, GitBranch, GitPullRequest, History, Loader2, XCircle } from 'lucide-react';
+import { useState } from 'react';
+import { ArrowLeft, CheckCircle2, ChevronDown, ChevronUp, CircleDashed, ExternalLink, FileCode2, GitBranch, GitPullRequest, History, LayoutList, Loader2, ShieldCheck, XCircle } from 'lucide-react';
 import {
     Boundary,
     fAgo,
@@ -10,7 +11,11 @@ import type { RepoDetail, RepoPull, RepoRun } from '@/components/flow/github-typ
 import { setupOf } from '@/components/flow/github-types';
 import type { Answer } from '@/components/flow/types';
 import { num } from '@/components/flow/types';
+import { type CoverageAnswer, type FindingsAnswer, PullQuality, QualityTab } from '@/components/flow/quality';
+import type { QualityRepo } from '@/components/flow/quality-types';
 import { Callout } from '@/components/network-ui';
+import { Pills } from '@/components/pills';
+import { router } from '@/lib/router';
 import { Button } from '@/components/ui/button';
 import { SetupBadge } from '@/pages/repositories';
 import flow from '@/lib/routes';
@@ -63,7 +68,9 @@ function Runs({ runs }: { runs: RepoRun[] }) {
     );
 }
 
-function Pull({ p }: { p: RepoPull }) {
+function Pull({ p, repo }: { p: RepoPull; repo: string }) {
+    const [open, setOpen] = useState(false);
+
     return (
         <li className="flex flex-wrap items-center gap-x-3 gap-y-1 p-3 text-sm" data-test={`pull-${p.number}`}>
             <GitPullRequest className="size-4 text-muted-foreground" />
@@ -78,7 +85,15 @@ function Pull({ p }: { p: RepoPull }) {
                         Open run
                     </Link>
                 )}
+                <Button size="sm" variant="outline" aria-expanded={open} onClick={() => setOpen(!open)} data-test={`pull-quality-toggle-${p.number}`}>
+                    <ShieldCheck className="size-4" /> Code quality {open ? <ChevronUp className="size-4" /> : <ChevronDown className="size-4" />}
+                </Button>
             </span>
+            {open && (
+                <div className="basis-full">
+                    <PullQuality repo={repo} number={p.number} />
+                </div>
+            )}
         </li>
     );
 }
@@ -86,9 +101,19 @@ function Pull({ p }: { p: RepoPull }) {
 export default function FlowRepository({
     name,
     detail,
+    tab = 'overview',
+    quality,
+    findings,
+    coverage,
+    filters = { tool: null, severity: null, state: 'open' },
 }: {
     name: string;
     detail?: Answer<RepoDetail>;
+    tab?: 'overview' | 'quality';
+    quality?: Answer<QualityRepo> | null;
+    findings?: FindingsAnswer | null;
+    coverage?: CoverageAnswer | null;
+    filters?: { tool: string | null; severity: string | null; state: string };
 }) {
     return (
         <FlowShell
@@ -103,6 +128,18 @@ export default function FlowRepository({
                 </Button>
             }
         >
+            <Pills
+                id="flow-repo-tab"
+                label="Repository sections"
+                value={tab}
+                onChange={(v) => router.get(flow.repositories.show.url({ repo: name, query: { tab: v === 'quality' ? 'quality' : null } }))}
+                items={[
+                    { value: 'overview', title: 'Overview', icon: LayoutList },
+                    { value: 'quality', title: 'Code quality', icon: ShieldCheck },
+                ]}
+            />
+            {tab === 'quality' && <QualityTab name={name} quality={quality} findings={findings} coverage={coverage} filters={filters} />}
+            {tab === 'overview' && (
             <Boundary data={detail}>
                 {(d) => {
                     const setup = setupOf(d.repo);
@@ -169,7 +206,7 @@ export default function FlowRepository({
                                 ) : (
                                     <ul className="flex flex-col divide-y rounded-lg border">
                                         {(d.pulls ?? []).map((p) => (
-                                            <Pull key={p.number} p={p} />
+                                            <Pull key={p.number} p={p} repo={name} />
                                         ))}
                                     </ul>
                                 )}
@@ -178,6 +215,7 @@ export default function FlowRepository({
                     );
                 }}
             </Boundary>
+            )}
         </FlowShell>
     );
 }

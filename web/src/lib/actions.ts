@@ -338,6 +338,17 @@ export const handlers: Record<string, Handler> = {
         return { message: 'Target deleted.' };
     },
 
+    'quality.settings': async (_k, d) => {
+        const min = Number(d.minCoverage ?? -1);
+
+        if (!Number.isFinite(min) || min > 100) {
+            throw new FieldFailure('minCoverage', 'A number from 0 to 100, or empty for no threshold.');
+        }
+
+        await call('Quality/PutSettings', { fullName: str(d.fullName), failSeverity: str(d.failSeverity), minCoverage: min });
+
+        return { message: 'Quality settings saved.' };
+    },
     'secrets.put': async (_k, d) => {
         const name = secretName(d.name);
         const value = String(d.value ?? '');
