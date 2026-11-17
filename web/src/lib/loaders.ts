@@ -284,4 +284,22 @@ export const liveLines: Loader = ({ search }) => {
     };
 };
 
+export const repositories: Loader = ({ search }) => {
+    const list = listQuery(search, { perPage: 25 });
+
+    return {
+        now: { notice: { connected: search.get('connected') === '1', error: search.get('github_error') ?? '' } },
+        deferred: {
+            app: () => api<Any>('Github/GetApp'),
+            repos: () => pager.page<Any>(list, 'Github/ListRepos', filled({ search: list.search }), 'repos'),
+        },
+    };
+};
+
+export const repository: Loader = ({ params }) => {
+    const name = `${params.owner ?? ''}/${params.name ?? ''}`;
+
+    return { now: { name }, deferred: { detail: () => api<Any>('Github/GetRepo', { fullName: name }) } };
+};
+
 export { applied };

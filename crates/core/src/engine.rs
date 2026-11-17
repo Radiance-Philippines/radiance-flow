@@ -383,6 +383,8 @@ pub struct Engine {
     pub(crate) status_poster: Mutex<Option<Arc<dyn crate::pipeline::StatusPoster>>>,
     /// One commit-status report at a time.
     pub(crate) status_gate: tokio::sync::Mutex<()>,
+    /// The GitHub App's check runs and installation tokens (set by the server).
+    pub(crate) gh: crate::github::Wiring,
     pub started_ms: i64,
     pub(crate) stopping: std::sync::atomic::AtomicBool,
 }
@@ -417,6 +419,7 @@ impl Engine {
             topic_tx: Mutex::new(HashMap::new()),
             status_poster: Mutex::new(None),
             status_gate: tokio::sync::Mutex::new(()),
+            gh: Default::default(),
             started_ms: now,
             stopping: std::sync::atomic::AtomicBool::new(false),
         });

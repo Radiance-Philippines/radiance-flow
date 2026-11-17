@@ -16,6 +16,7 @@ use radiance_flow_proto::v1::RunState as PbRun;
 use rusqlite::{OptionalExtension, params};
 
 use super::PR_TRIGGER;
+use crate::github::{CheckPoster, CheckRun, CheckStatus};
 use crate::engine::Engine;
 use crate::id::Id;
 use crate::jobs::id_col;
@@ -85,6 +86,13 @@ struct Row {
     created: i64,
     finished: i64,
     failed_step: Option<(String, String)>,
+    /// (key, step state, error) in order, for a check run's summary.
+    steps: Vec<(String, i32, String)>,
+}
+
+/// A pipeline run that reports to GitHub: a pull request's, or a push to a repo pipeline (`repo:<sha>`).
+fn is_push(trigger: &str) -> bool {
+    trigger.starts_with("repo:")
 }
 
 impl Engine {
@@ -94,7 +102,7 @@ impl Engine {
 
     /// Reports the run's status in the background: now, and again after 5 and 30 minutes while it does not get through.
     pub(crate) fn spawn_status(self: &Arc<Self>, run: Id) {
-        if self.status_poster.lock().is_none() {
+        if self.status_poster.lock().is_none() && self.check_poster().is_none() {
             return;
         }
         let me = Arc::clone(self);
@@ -114,7 +122,10 @@ impl Engine {
     /// Posts what is due for a pull request run: `pending` if nothing went out yet and the run is still going, the
     /// final status once it has ended. Returns false if a post did not get through (the run is untouched).
     pub async fn report_status(self: &Arc<Self>, run: Id) -> bool {
-        let Some(poster) = self.status_poster.lock().clone() else { return true };
+        let poster = self.status_poster.lock().clone();
+        if poster.is_none() && self.check_poster().is_none() {
+            return true;
+        }
         // one report at a time, so the pending one can never land after the final one
         let _gate = self.status_gate.lock().await;
         let row = self
@@ -136,6 +147,7 @@ impl Engine {
                                 created: r.get(6)?,
                                 finished: r.get(7)?,
                                 failed_step: None,
+                                steps: Vec::new(),
                             })
                         },
                     )
@@ -148,6 +160,10 @@ impl Engine {
                         |x| Ok((x.get::<_, String>(0)?, x.get::<_, String>(1)?)),
                     )
                     .optional()?;
+                r.steps = c
+                    .prepare("SELECT key, state, error FROM pipeline_steps WHERE run_id = ?1 ORDER BY ord, key LIMIT 100")?
+                    .query_map([run.to_bytes()], |x| Ok((x.get::<_, String>(0)?, x.get::<_, i32>(1)?, x.get::<_, String>(2)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
                 Ok(Some(r))
             })
             .await;
@@ -159,7 +175,20 @@ impl Engine {
                 return false;
             }
         };
-        if row.trigger != PR_TRIGGER || row.posted >= 2 || row.repo.is_empty() || row.sha.len() != 40 {
+        let push = is_push(&row.trigger);
+        if (row.trigger != PR_TRIGGER && !push) || row.posted >= 2 || row.repo.is_empty() || row.sha.len() != 40 {
+            return true;
+        }
+        let base = if self.cfg.public_url.is_empty() { DEFAULT_URL } else { self.cfg.public_url.trim_end_matches('/') }.to_owned();
+        // the GitHub App's Check Run, when it covers the repo
+        if let Some(checks) = self.check_poster()
+            && let Some(done) = self.report_check(&*checks, run, &row, &base).await
+        {
+            return done;
+        }
+        // no App for this repo: a pull request run keeps its commit status, a push run has none
+        let Some(poster) = poster else { return true };
+        if push {
             return true;
         }
         let (state, description, level) = match PbRun::try_from(row.state) {
@@ -178,7 +207,6 @@ impl Engine {
             _ if row.posted == 0 => (StatusState::Pending, "Flow is running the pipeline".to_owned(), 1),
             _ => return true,
         };
-        let base = if self.cfg.public_url.is_empty() { DEFAULT_URL } else { self.cfg.public_url.trim_end_matches('/') };
         let status = CommitStatus {
             repo: row.repo,
             sha: row.sha,
@@ -204,9 +232,81 @@ impl Engine {
         true
     }
 
+    /// The Check Run of a run: created `queued`, moved to `in_progress`, then `completed` with a conclusion, each step
+    /// of that ladder posted once (the table `gh_check_runs` remembers where it got to, so a retry or a restart never
+    /// repeats one). `None`: the GitHub App does not cover the repo (nothing was posted). `Some(false)`: a post failed.
+    async fn report_check(self: &Arc<Self>, checks: &dyn CheckPoster, run: Id, row: &Row, base: &str) -> Option<bool> {
+        let (mut check_id, mut have) = match self.gh_check_of(run).await {
+            Ok(Some((id, st))) => (Some(id), Some(st)),
+            Ok(None) => (None, None),
+            Err(e) => {
+                tracing::warn!("check run of run {run}: {e}");
+                return Some(false);
+            }
+        };
+        let (want, conclusion) = match PbRun::try_from(row.state) {
+            Ok(PbRun::Succeeded) => (CheckStatus::Completed, Some("success")),
+            Ok(PbRun::Failed) => (CheckStatus::Completed, Some("failure")),
+            Ok(PbRun::Cancelled) => (CheckStatus::Completed, Some("cancelled")),
+            Ok(PbRun::Running) => (CheckStatus::InProgress, None),
+            _ => (CheckStatus::Queued, None),
+        };
+        // the rungs still to climb, in order
+        let mut ladder = Vec::new();
+        if have.is_none() {
+            ladder.push(CheckStatus::Queued);
+        }
+        if want >= CheckStatus::InProgress && have.is_none_or(|h| h < CheckStatus::InProgress) {
+            ladder.push(CheckStatus::InProgress);
+        }
+        if want == CheckStatus::Completed {
+            ladder.push(CheckStatus::Completed);
+        }
+        for status in ladder {
+            let (title, summary) = check_text(row, status, conclusion);
+            let check = CheckRun {
+                repo: row.repo.clone(),
+                sha: row.sha.clone(),
+                name: format!("flow/{}", row.pipeline),
+                status,
+                conclusion: if status == CheckStatus::Completed { conclusion } else { None },
+                title,
+                summary,
+                details_url: format!("{base}/runs/{run}"),
+                external_id: run.to_string(),
+                check_id,
+            };
+            match checks.post(&check).await {
+                Ok(None) => return if have.is_none() { None } else { Some(true) },
+                Ok(Some(id)) => {
+                    check_id = Some(id);
+                    have = Some(status);
+                    if let Err(e) = self.gh_check_put(run, &row.repo, &row.sha, id, status).await {
+                        tracing::warn!("check run of run {run}: {e}");
+                        return Some(false);
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("check run {} of run {run} not posted: {e}", status.as_str());
+                    return Some(false);
+                }
+            }
+        }
+        let level = if want == CheckStatus::Completed { 2 } else { 1 };
+        let done = self
+            .store
+            .write(move |c| c.execute("UPDATE pipeline_runs SET status_posted = ?2 WHERE id = ?1 AND status_posted < ?2", params![run.to_bytes(), level]).map(|_| ()))
+            .await;
+        if let Err(e) = done {
+            tracing::warn!("status of run {run}: {e}");
+            return Some(false);
+        }
+        Some(true)
+    }
+
     /// Posts every status that is behind, for the pull request runs of the last week: after a restart, or by hand.
     pub async fn sweep_statuses(self: &Arc<Self>) {
-        if self.status_poster.lock().is_none() {
+        if self.status_poster.lock().is_none() && self.check_poster().is_none() {
             return;
         }
         let since = self.now() - SWEEP_WINDOW_MS;
@@ -215,7 +315,7 @@ impl Engine {
             .read(move |c| {
                 let mut s = c.prepare(
                     "SELECT id FROM pipeline_runs
-                     WHERE trigger = 'pull_request' AND created_at > ?1
+                     WHERE (trigger = 'pull_request' OR trigger LIKE 'repo:%') AND created_at > ?1
                        AND (status_posted = 0 OR (status_posted = 1 AND state IN (4, 5, 6)))
                      ORDER BY id",
                 )?;
@@ -227,6 +327,45 @@ impl Engine {
             self.report_status(r).await;
         }
     }
+}
+
+fn step_word(state: i32) -> &'static str {
+    match state {
+        2 => "running",
+        3 => "waiting for approval",
+        4 => "passed",
+        5 => "failed",
+        6 => "skipped",
+        7 => "cancelled",
+        _ => "waiting",
+    }
+}
+
+/// A check run's output title and markdown summary (the steps and what each did), within GitHub's limits.
+fn check_text(row: &Row, status: CheckStatus, conclusion: Option<&str>) -> (String, String) {
+    let title = match (status, conclusion) {
+        (CheckStatus::Queued, _) => "Queued in Flow".to_owned(),
+        (CheckStatus::InProgress, _) => "Flow is running the pipeline".to_owned(),
+        (_, Some("success")) => format!("Passed in {} s", ((row.finished - row.created).max(0) + 500) / 1000),
+        (_, Some("cancelled")) => "The run was cancelled".to_owned(),
+        _ => row.failed_step.as_ref().map_or_else(
+            || "Failed".to_owned(),
+            |(k, _)| format!("Failed at step {k}"),
+        ),
+    };
+    let mut summary = format!("Pipeline `{}`\n\n| Step | Result |\n| --- | --- |\n", row.pipeline.replace('`', ""));
+    if row.steps.is_empty() {
+        summary.push_str("| (no steps yet) | |\n");
+    }
+    for (key, state, error) in &row.steps {
+        let mut result = step_word(*state).to_owned();
+        if !error.is_empty() {
+            result.push_str(": ");
+            result.push_str(&error.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect::<String>());
+        }
+        summary.push_str(&format!("| {} | {} |\n", key.replace('|', "/").replace('`', ""), result.replace('|', "/")));
+    }
+    (title.chars().take(255).collect(), summary.chars().take(60_000).collect())
 }
 
 #[cfg(test)]

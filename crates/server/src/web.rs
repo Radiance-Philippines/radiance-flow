@@ -157,7 +157,8 @@ impl WebCtx {
     /// The app's files; an app route (no file extension) is index.html, for a signed-in user only.
     pub async fn file(&self, headers: &HeaderMap, path: &str) -> Response {
         let Some(rel) = clean(path) else { return secure(StatusCode::NOT_FOUND.into_response(), headers) };
-        let is_file = rel.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.contains('.'));
+        // a repository's name may hold a dot (`/repositories/acme/site.com`): that is still the app's page
+        let is_file = !rel.starts_with("repositories") && rel.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.contains('.'));
         if !is_file {
             if self.session(headers).await.is_none() {
                 return self.signin(headers);
@@ -224,7 +225,7 @@ async fn serve(path: &Path, cache: &str) -> Response {
     }
 }
 
-fn redirect(to: &str) -> Response {
+pub(crate) fn redirect(to: &str) -> Response {
     let mut r = StatusCode::SEE_OTHER.into_response();
     if let Ok(v) = HeaderValue::from_str(to) {
         r.headers_mut().insert(header::LOCATION, v);

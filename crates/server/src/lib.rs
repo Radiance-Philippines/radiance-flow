@@ -4,7 +4,11 @@ pub mod api;
 pub mod auth;
 pub mod config;
 pub mod connect;
+pub mod ghapp;
+pub mod ghhook;
+pub mod ghweb;
 pub mod github;
+pub mod githubapi;
 pub mod grpc;
 pub mod hooks;
 pub mod https;
@@ -48,13 +52,19 @@ pub async fn build(flow: FlowToml, apps: &AppsToml, engine: Arc<Engine>) -> Resu
             .await
             .map_err(|e| e.to_string())?;
     }
-    let github = match &flow.github_token_file {
-        Some(p) => Some(github::GitHub::new(read_secret(p).map_err(|e| format!("{}: {e}", p.display()))?).map_err(|e| e.to_string())?),
+    // The personal token (github_token_file) and the GitHub App (github_app_dir) together: the App's installation
+    // token is used for the repos it covers, the personal token for the rest (docs/GITHUB.md).
+    let personal = match &flow.github_token_file {
+        Some(p) => Some(read_secret(p).map_err(|e| format!("{}: {e}", p.display()))?),
         None => None,
     };
+    let ghapp = ghapp::GhApp::new(Arc::clone(&engine), flow.github_app_dir.clone(), &flow.github_org, &flow.github_app_url).map_err(|e| e.to_string())?;
+    let github = Some(github::GitHub::build(personal, Some(Arc::new(ghapp))).map_err(|e| e.to_string())?);
     if let Some(g) = &github {
-        // pre-merge CI: the commit statuses of pull request runs go out through the same token
+        // pre-merge CI: commit statuses (no App), Check Runs (App) and the token `uses: checkout` gets
         engine.set_status_poster(Arc::new(g.clone()));
+        engine.set_check_poster(Arc::new(g.clone()));
+        engine.set_repo_tokens(Arc::new(g.clone()));
     }
     let api = Arc::new(api::Api {
         engine: Arc::clone(&engine),

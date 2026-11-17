@@ -59,6 +59,18 @@ async fn hook_route(State(app): State<App>, Path(id): Path<String>, headers: Hea
     app.hooks.handle(&id, &headers, &body).await
 }
 
+async fn github_app_hook(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Response {
+    app.hooks.handle_app(&headers, &body).await
+}
+
+async fn github_connect(State(app): State<App>, headers: HeaderMap) -> Response {
+    crate::ghweb::connect(&app, &headers).await
+}
+
+async fn github_created(State(app): State<App>, headers: HeaderMap, uri: Uri) -> Response {
+    crate::ghweb::created(&app, &headers, uri.query()).await
+}
+
 async fn ws_route(State(app): State<App>, headers: HeaderMap, Peer(peer): Peer, upgrade: WebSocketUpgrade) -> Response {
     let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
     if !app.ws.origin_ok(origin) {
@@ -87,6 +99,7 @@ async fn health(State(app): State<App>) -> Response {
 pub fn http_router(app: App, compat: Option<Router>) -> Router {
     let mut r = Router::new()
         .route("/ws", get(ws_route))
+        .route("/hooks/github-app", post(github_app_hook))
         .route("/hooks/{id}", post(hook_route))
         .route("/_flow/health", get(health))
         .route("/{service}/{method}", post(connect_route))
@@ -178,6 +191,9 @@ async fn web_ws(State(app): State<App>, headers: HeaderMap, Peer(peer): Peer, up
 pub fn web_router(app: App) -> Router {
     Router::new()
         // a GET of /hooks/<x> stays the app's, as before
+        .route("/hooks/github-app", post(github_app_hook).get(web_file))
+        .route("/github/app/connect", get(github_connect))
+        .route("/github/app/created", get(github_created))
         .route("/hooks/{id}", post(hook_route).get(web_file))
         .route("/auth/handoff", get(web_handoff))
         .route("/auth/signin", get(web_signin))
@@ -200,6 +216,7 @@ pub fn grpc_router(app: &App) -> Router {
         .add_service(pb::schedules_server::SchedulesServer::new(g.clone()))
         .add_service(pb::events_server::EventsServer::new(g.clone()))
         .add_service(pb::hooks_server::HooksServer::new(g.clone()))
+        .add_service(pb::github_server::GithubServer::new(g.clone()))
         .add_service(pb::monitor_server::MonitorServer::new(g.clone()))
         .add_service(pb::admin_server::AdminServer::new(g))
         .into_axum_router()

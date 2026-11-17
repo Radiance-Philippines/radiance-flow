@@ -7,6 +7,10 @@ unix_socket = "/run/radiance-flow/grpc.sock"        # store-loco
 socket_mode = 432                                   # 0o660
 tailnet = "100.115.18.3:50052"                      # runners, admin, apps on the tailnet
 github_token_file = "/etc/radiance-flow/github.token"   # repo pipelines (.flow/*.yml); fine-grained, contents r/w
+# the GitHub App (docs/GITHUB.md): created from the Repositories page; its key and secrets live in this directory (0700)
+# github_app_dir = "/var/lib/radiance-flow/github-app"
+# github_org = "Radiance-Philippines"
+# github_app_url = "https://flow.radianceph.com"
 
 [public]                     # the hub swap (owner's dialog, at night); rollback = enabled = false
 enabled = false

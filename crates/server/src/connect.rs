@@ -192,6 +192,10 @@ async fn call(api: &Arc<Api>, path: &str, headers: &HeaderMap, p: Principal, bod
         "Admin/Audit" => admin_audit(pb::AuditRequest);
         "Admin/CloseAlert" => admin_close_alert(pb::AlertRef);
         "Admin/ReopenAlert" => admin_reopen_alert(pb::AlertRef);
+        "Github/GetApp" => github_get_app(pb::Empty);
+        "Github/ListRepos" => github_list_repos(pb::ListReposRequest);
+        "Github/GetRepo" => github_get_repo(pb::RepoRef);
+        "Github/Refresh" => github_refresh(pb::Empty);
     )
 }
 

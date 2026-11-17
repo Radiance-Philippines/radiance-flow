@@ -101,6 +101,11 @@ export const flow = {
         action: action('runners.action'),
     },
     liveLines: route(() => '/live-lines'),
+    repositories: {
+        index: route(() => '/repositories'),
+        show: route<{ repo: string }>((p) => `/repositories/${p.repo.split('/').map(enc).join('/')}`),
+        refresh: action('github.refresh'),
+    },
 };
 
 export default flow;

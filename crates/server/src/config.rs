@@ -40,6 +40,14 @@ pub struct FlowToml {
     /// For repo pipelines (.flow/*.yml): read at a pushed sha, and online edits committed back.
     #[serde(default)]
     pub github_token_file: Option<PathBuf>,
+    /// The GitHub App (issue #22): where its key and secrets are kept (mode 0700, files 0600), which organisation
+    /// "Connect GitHub" creates it in, and the public address GitHub calls back.
+    #[serde(default = "d_github_app_dir")]
+    pub github_app_dir: PathBuf,
+    #[serde(default = "d_github_org")]
+    pub github_org: String,
+    #[serde(default = "d_github_app_url")]
+    pub github_app_url: String,
     #[serde(default = "d_apps")]
     pub apps: PathBuf,
     /// Flow's own web app (flow.radianceph.com): off when absent.
@@ -166,6 +174,15 @@ impl Default for HttpsRunnerToml {
     }
 }
 
+fn d_github_app_dir() -> PathBuf {
+    PathBuf::from(crate::ghapp::DEFAULT_DIR)
+}
+fn d_github_org() -> String {
+    crate::ghapp::DEFAULT_ORG.into()
+}
+fn d_github_app_url() -> String {
+    crate::ghapp::DEFAULT_URL.into()
+}
 fn d_db() -> PathBuf {
     PathBuf::from("/var/lib/radiance-flow/flow.sqlite")
 }
