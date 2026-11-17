@@ -1,4 +1,4 @@
-import { router } from '@/lib/router';
+import { Link } from '@/components/link';
 import type { ColumnDef } from '@tanstack/react-table';
 import {
     BellRing,
@@ -13,12 +13,12 @@ import {
     Radio,
     TimerReset,
     TriangleAlert,
-    X,
     XCircle,
 } from 'lucide-react';
 import type { ComponentType } from 'react';
 import { useState } from 'react';
 import { DataTable } from '@/components/data-table';
+import { AlertActions, AlertSheet } from '@/components/flow/alert-detail';
 import {
     Boundary,
     fAgo,
@@ -28,7 +28,6 @@ import {
     StateBadge,
     TilesSkeleton,
     useFlowLive,
-    useOwner,
 } from '@/components/flow/flow-ui';
 import type {
     Alert,
@@ -41,14 +40,7 @@ import { EmptyState } from '@/components/network-ui';
 import { LineChart, SERIES_COLORS } from '@/components/chart';
 import { uptime } from '@/components/radiance';
 import { Button } from '@/components/ui/button';
-import {
-    Dialog,
-    DialogContent,
-    DialogDescription,
-    DialogHeader,
-    DialogTitle,
-} from '@/components/ui/dialog';
-import { OWNER_ONLY_REASON } from '@/hooks/use-is-owner';
+import { kindOf } from '@/lib/alerts';
 import { cn } from '@/lib/utils';
 import type { Answer } from '@/components/flow/types';
 import flow from '@/lib/routes';
@@ -196,66 +188,9 @@ function Throughput({ points }: { points: MetricPoint[] }) {
 
 const SHOWN = 5;
 
-function CloseAlert({ alert }: { alert: Alert }) {
-    const owner = useOwner();
-
-    return (
-        <Button
-            size="sm"
-            variant="outline"
-            disabled={!owner}
-            title={owner ? undefined : OWNER_ONLY_REASON}
-            onClick={() =>
-                router.post(
-                    flow.alerts.close.url({ id: alert.id }),
-                    {},
-                    { preserveScroll: true, only: ['data'] },
-                )
-            }
-        >
-            <X className="size-4" /> Close
-        </Button>
-    );
-}
-
-const ALERT_COLUMNS: ColumnDef<Alert>[] = [
-    {
-        id: 'kind',
-        header: 'Alert',
-        cell: ({ row: { original: a } }) => (
-            <div className="flex min-w-0 flex-col">
-                <span className="font-medium">{a.kind}</span>
-                <span className="text-xs text-muted-foreground">
-                    {a.subject}
-                </span>
-            </div>
-        ),
-    },
-    {
-        id: 'message',
-        header: 'What happened',
-        cell: ({ row: { original: a } }) => (
-            <span className="block text-sm break-words whitespace-normal text-muted-foreground">
-                {a.message}
-            </span>
-        ),
-    },
-    {
-        id: 'at',
-        header: 'When',
-        cell: ({ row: { original: a } }) => (
-            <span className="whitespace-nowrap">{fAgo(a.at)}</span>
-        ),
-    },
-    {
-        id: 'close',
-        header: '',
-        cell: ({ row: { original: a } }) => <CloseAlert alert={a} />,
-    },
-];
-
 function Alerts({ alerts }: { alerts: Alert[] }) {
-    const [all, setAll] = useState(false);
+    // the alert whose detail is open (a sheet over the Overview, like a job's)
+    const [open, setOpen] = useState<Alert | null>(null);
 
     return (
         <section
@@ -268,16 +203,19 @@ function Alerts({ alerts }: { alerts: Alert[] }) {
                 <span className="rounded-full bg-muted px-2 py-0.5 text-xs tabular-nums">
                     {alerts.length}
                 </span>
-                {alerts.length > SHOWN && (
-                    <Button
-                        size="sm"
-                        variant="outline"
-                        className="ml-auto"
-                        onClick={() => setAll(true)}
-                    >
-                        <List className="size-4" /> Show all {alerts.length}
-                    </Button>
-                )}
+                <Button
+                    size="sm"
+                    variant="outline"
+                    className="ml-auto"
+                    asChild
+                >
+                    <Link href={flow.alerts.index.url()} data-test="alerts-all">
+                        <List className="size-4" />{' '}
+                        {alerts.length > SHOWN
+                            ? `Show all ${alerts.length}`
+                            : 'All alerts'}
+                    </Link>
+                </Button>
             </h2>
             {alerts.length === 0 ? (
                 <p className="flex items-center gap-2 text-sm text-muted-foreground">
@@ -291,69 +229,40 @@ function Alerts({ alerts }: { alerts: Alert[] }) {
                         <li
                             key={a.id}
                             className="flex flex-wrap items-start gap-x-3 gap-y-2 rounded-lg border bg-muted/40 p-3 text-sm sm:flex-nowrap"
+                            data-test="alert-row"
                         >
-                            <TriangleAlert className="mt-0.5 size-4 shrink-0 text-amber-600" />
-                            <div className="min-w-0 flex-1 basis-[calc(100%-2rem)] sm:basis-auto">
-                                <p className="font-medium">
-                                    {a.kind}{' '}
-                                    <span className="font-normal text-muted-foreground">
-                                        · {a.subject}
+                            <button
+                                type="button"
+                                onClick={() => setOpen(a)}
+                                aria-label={`Open alert: ${kindOf(a.kind).label}, ${a.subject ?? ''}`}
+                                className="-m-1 flex min-w-0 flex-1 basis-[calc(100%-2rem)] items-start gap-3 rounded-lg p-1 text-left hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none sm:basis-auto"
+                            >
+                                <TriangleAlert className="mt-0.5 size-4 shrink-0 text-amber-600" />
+                                <span className="min-w-0 flex-1">
+                                    <span className="block font-medium">
+                                        {a.kind}{' '}
+                                        <span className="font-normal text-muted-foreground">
+                                            · {a.subject}
+                                        </span>
                                     </span>
-                                </p>
-                                <p className="text-muted-foreground [overflow-wrap:anywhere]">
-                                    {a.message}
-                                </p>
-                                <p className="text-xs text-muted-foreground">
-                                    {fAgo(a.at)}
-                                </p>
-                            </div>
-                            <CloseAlert alert={a} />
+                                    <span className="line-clamp-2 block text-muted-foreground [overflow-wrap:anywhere]">
+                                        {a.message}
+                                    </span>
+                                    <span className="block text-xs text-muted-foreground">
+                                        {fAgo(a.at)}
+                                    </span>
+                                </span>
+                            </button>
+                            <AlertActions alert={a} />
                         </li>
                     ))}
                 </ul>
             )}
-            <Dialog open={all} onOpenChange={setAll}>
-                <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-[min(64rem,calc(100vw-2rem))]">
-                    <DialogHeader>
-                        <DialogTitle>All open alerts</DialogTitle>
-                        <DialogDescription>
-                            {alerts.length} open. Closing one removes it from
-                            this list.
-                        </DialogDescription>
-                    </DialogHeader>
-                    <DataTable
-                        rows={alerts}
-                        columns={ALERT_COLUMNS}
-                        getRowId={(a) => a.id}
-                        prefix="alerts_"
-                        perPage={10}
-                        search={false}
-                        noun={['alert', 'alerts']}
-                        empty={
-                            <p className="px-4 py-10 text-center text-sm text-muted-foreground">
-                                No open alerts.
-                            </p>
-                        }
-                        renderCard={(a) => (
-                            <div className="flex flex-col gap-1.5 rounded-xl border bg-card p-3 text-sm">
-                                <span className="font-medium">
-                                    {a.kind}{' '}
-                                    <span className="font-normal text-muted-foreground">
-                                        · {a.subject}
-                                    </span>
-                                </span>
-                                <span className="text-muted-foreground [overflow-wrap:anywhere]">
-                                    {a.message}
-                                </span>
-                                <span className="text-xs text-muted-foreground">
-                                    {fAgo(a.at)}
-                                </span>
-                                <CloseAlert alert={a} />
-                            </div>
-                        )}
-                    />
-                </DialogContent>
-            </Dialog>
+            <AlertSheet
+                id={open?.id ?? null}
+                known={open}
+                onClose={() => setOpen(null)}
+            />
         </section>
     );
 }
@@ -443,12 +352,13 @@ export default function FlowOverview({ data }: { data?: Answer<Data> }) {
                         </div>
                         <Alerts alerts={alerts} />
                         <Throughput points={metrics} />
+                        <div id="queues" className="scroll-mt-4">
                         <DataTable
                             rows={o.queues ?? []}
                             columns={QUEUE_COLUMNS}
                             getRowId={(q) => q.name}
                             prefix="queues_"
-                            search={false}
+                            searchPlaceholder="Search queues…"
                             noun={['queue', 'queues']}
                             empty={
                                 <div className="flex flex-col items-center gap-2 px-4 py-10 text-center text-sm text-muted-foreground">
@@ -472,6 +382,7 @@ export default function FlowOverview({ data }: { data?: Answer<Data> }) {
                                 </div>
                             )}
                         />
+                        </div>
                     </>
                 )}
             </Boundary>

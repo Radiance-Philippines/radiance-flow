@@ -1,0 +1,112 @@
+/*
+ * What an alert is about. Flow writes `subject` per kind (crates/core: notices.rs, pipeline.rs, schedules.rs, runners.rs):
+ *
+ *   job.failed        the job's name; the message ends "… failed for good (job <id>): <error>" → that job's detail
+ *   queue.wait        the queue's name                                                       → Overview's queues, filtered
+ *   runner.offline    the runner's name (runner.pending, a registration waiting, the same)  → the runner's page
+ *   schedule.missed   the schedule's name                                                    → its history
+ *   approval.waiting  "<pipeline>#<run number> <step>"                                       → the run
+ *
+ * A subject that no longer points at anything (a runner removed, a run deleted) gives null: the page shows plain text.
+ */
+import {
+    BellRing,
+    CalendarX,
+    Cpu,
+    Hourglass,
+    UserCheck,
+    WifiOff,
+    XCircle,
+} from 'lucide-react';
+import type { ComponentType } from 'react';
+import type { Alert } from '@/components/flow/types';
+import { num } from '@/components/flow/types';
+import { api } from '@/lib/api';
+import { flow, withQuery } from '@/lib/routes';
+
+type Icon = ComponentType<{ className?: string }>;
+
+export const ALERT_KINDS: { value: string; label: string; icon: Icon }[] = [
+    { value: 'job.failed', label: 'Job failed', icon: XCircle },
+    { value: 'queue.wait', label: 'Queue wait', icon: Hourglass },
+    { value: 'runner.offline', label: 'Runner offline', icon: WifiOff },
+    { value: 'runner.pending', label: 'Runner waiting for approval', icon: Cpu },
+    { value: 'schedule.missed', label: 'Schedule missed', icon: CalendarX },
+    { value: 'approval.waiting', label: 'Approval waiting', icon: UserCheck },
+];
+
+/** The icon and the plain name of a kind (an unknown kind keeps its own text) */
+export function kindOf(kind?: string): { label: string; icon: Icon } {
+    return ALERT_KINDS.find((k) => k.value === kind) ?? { label: kind || 'Alert', icon: BellRing };
+}
+
+export type Target = { label: string; href: string };
+
+const JOB_ID = /\(job ([0-9A-Za-z]{26})\)/;
+const APPROVAL = /^(.+)#(\d+) (.+)$/;
+
+/** Where `job.failed` points, from the alert alone (no call) */
+export function jobTarget(a: Alert): Target | null {
+    const name = a.subject ?? '';
+    const id = JOB_ID.exec(a.message ?? '')?.[1];
+
+    if (id) {
+        return { label: `Open job ${name || id}`, href: flow.jobs.show.url({ id }) };
+    }
+
+    return name === ''
+        ? null
+        : { label: `Failed jobs named ${name}`, href: flow.jobs.index.url({ query: { state: 'failed', q: name } }) };
+}
+
+/** `<pipeline>#<number> <step>` */
+export function approvalParts(subject: string): { pipeline: string; number: number; step: string } | null {
+    const m = APPROVAL.exec(subject);
+
+    return m ? { pipeline: m[1], number: Number(m[2]), step: m[3] } : null;
+}
+
+type Call = (method: `${string}/${string}`, body: Record<string, unknown>) => Promise<Record<string, unknown>>;
+
+/** The page the alert is about, or null when its subject can't be resolved (shown as plain text) */
+export async function resolveTarget(a: Alert, call: Call = api as Call): Promise<Target | null> {
+    const subject = a.subject ?? '';
+
+    try {
+        switch (a.kind) {
+            case 'job.failed':
+                return jobTarget(a);
+            case 'queue.wait':
+                return subject === ''
+                    ? null
+                    : { label: `Open queue ${subject}`, href: `${withQuery(flow.overview.url(), { queues_q: subject })}#queues` };
+            case 'schedule.missed':
+                return subject === ''
+                    ? null
+                    : { label: `Open schedule ${subject} and its history`, href: flow.schedules.index.url({ query: { history: subject } }) };
+            case 'runner.offline':
+            case 'runner.pending': {
+                const found = await call('Monitor/Runners', { search: subject, page: { size: 100 } });
+                const runner = ((found.runners ?? []) as { id: string; name: string }[]).find((r) => r.name === subject);
+
+                return runner ? { label: `Open runner ${subject}`, href: flow.runners.show.url({ id: runner.id }) } : null;
+            }
+            case 'approval.waiting': {
+                const p = approvalParts(subject);
+
+                if (!p) {
+                    return null;
+                }
+
+                const found = await call('Pipelines/ListRuns', { pipeline: p.pipeline, page: { size: 100 } });
+                const run = ((found.runs ?? []) as { id: string; number?: string | number }[]).find((r) => num(r.number) === p.number);
+
+                return run ? { label: `Open run ${p.pipeline} #${p.number} to approve ${p.step}`, href: flow.pipelines.runs.show.url({ id: run.id }) } : null;
+            }
+            default:
+                return null;
+        }
+    } catch {
+        return null;
+    }
+}

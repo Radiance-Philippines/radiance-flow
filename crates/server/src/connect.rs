@@ -191,6 +191,7 @@ async fn call(api: &Arc<Api>, path: &str, headers: &HeaderMap, p: Principal, bod
         "Admin/RunnerAction" => admin_runner_action(pb::RunnerActionRequest);
         "Admin/Audit" => admin_audit(pb::AuditRequest);
         "Admin/CloseAlert" => admin_close_alert(pb::AlertRef);
+        "Admin/ReopenAlert" => admin_reopen_alert(pb::AlertRef);
     )
 }
 

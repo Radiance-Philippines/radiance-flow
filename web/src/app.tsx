@@ -10,6 +10,7 @@ import { FlowRoute, MeProvider, useMe } from '@/lib/page-data';
 import { useConnection } from '@/lib/connection';
 import { bindNavigate, router } from '@/lib/router';
 import { fetchMe, markSignedIn, nav, ping, signOut, type Me } from '@/lib/session';
+import FlowAlerts from '@/pages/alerts';
 import FlowEvents from '@/pages/events';
 import FlowJobs from '@/pages/jobs';
 import FlowLiveLines from '@/pages/live-lines';
@@ -216,6 +217,10 @@ export function AppRoutes() {
                 <Route
                     path="jobs/:id?"
                     element={<FlowRoute loader={loaders.jobs} page={FlowJobs} scope="jobs" />}
+                />
+                <Route
+                    path="alerts/:id?"
+                    element={<FlowRoute loader={loaders.alerts} page={FlowAlerts} scope="alerts" />}
                 />
                 <Route path="pipelines" element={<FlowRoute loader={loaders.pipelines} page={FlowPipelines} />} />
                 <Route path="pipelines/new" element={<FlowRoute loader={loaders.pipelineNew} page={FlowPipeline} />} />

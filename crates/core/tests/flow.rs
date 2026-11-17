@@ -93,7 +93,7 @@ async fn a_missed_run_catches_up_only_within_its_window() {
     assert_eq!(e.get_schedule("within").unwrap().last_status, "caught-up");
     assert_eq!(e.get_schedule("outside").unwrap().last_status, "missed");
     assert_eq!(e.get_schedule("never").unwrap().last_status, "missed");
-    let alerts = e.alerts(pb::AlertsRequest { open_only: true, page: None }).await.unwrap();
+    let alerts = e.alerts(pb::AlertsRequest { open_only: true, ..Default::default() }).await.unwrap();
     assert_eq!(alerts.alerts.iter().filter(|a| a.kind == "schedule.missed").count(), 2);
     // the next run is tomorrow, not now
     assert_eq!(e.get_schedule("outside").unwrap().next_at, NEXT_2AM + 86_400_000);

@@ -52,7 +52,12 @@ export const flow = {
         cancel: action('jobs.cancel'),
         destroy: action('jobs.destroy'),
     },
-    alerts: { close: action('alerts.close') },
+    alerts: {
+        index: route(() => '/alerts'),
+        show: route<{ id: string }>((p) => `/alerts/${enc(p.id)}`),
+        close: action('alerts.close'),
+        reopen: action('alerts.reopen'),
+    },
     pipelines: {
         index: route(() => '/pipelines'),
         create: route(() => '/pipelines/new'),

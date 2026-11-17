@@ -2,6 +2,7 @@ import { useLocation } from 'react-router';
 import { Link } from '@/components/link';
 import {
     Activity,
+    BellRing,
     CalendarClock,
     Cpu,
     GitBranch,
@@ -24,6 +25,7 @@ const items = [
     { title: 'Pipelines', href: flow.pipelines.index(), icon: GitBranch },
     { title: 'Schedules', href: flow.schedules.index(), icon: CalendarClock },
     { title: 'Webhooks', href: flow.webhooks.index(), icon: Webhook },
+    { title: 'Alerts', href: flow.alerts.index(), icon: BellRing },
     { title: 'Events', href: flow.events(), icon: Radio },
     { title: 'Runners', href: flow.runners.index(), icon: Cpu },
     { title: 'Live lines', href: flow.liveLines(), icon: Activity },

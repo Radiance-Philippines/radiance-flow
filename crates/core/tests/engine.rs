@@ -77,7 +77,7 @@ async fn retries_with_backoff_then_fails_with_an_alert() {
     assert_eq!(a[0].attempt, 3);
     complete(&e, &a[0], false).await;
     assert_eq!(state(&e, &job.id).await, JobState::Failed);
-    let alerts = e.alerts(pb::AlertsRequest { open_only: true, page: None }).await.unwrap();
+    let alerts = e.alerts(pb::AlertsRequest { open_only: true, ..Default::default() }).await.unwrap();
     assert!(alerts.alerts.iter().any(|a| a.kind == "job.failed" && a.subject == "demo.flaky"));
 }
 
@@ -913,4 +913,54 @@ async fn every_job_state_change_and_log_chunk_is_emitted() {
     e.cancel_job(&run.id, "owner").await.unwrap();
     complete(&e, &a, false).await;
     assert!(saw(&drain_watch(&mut rx), "flow.jobs", "cancelled"));
+}
+
+#[tokio::test]
+async fn alerts_close_reopen_filter_and_keep_who_closed_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = clock();
+    let e = open(dir.path(), &c);
+    e.raise_alert("queue.wait", "ribs", "queue ribs: the oldest job has waited 90 s").await;
+    e.raise_alert("runner.offline", "ribs02-a", "runner ribs02-a has been offline too long").await;
+    let ask = |state: &str, kind: &str, search: &str| pb::AlertsRequest {
+        state: state.into(),
+        kind: kind.into(),
+        search: search.into(),
+        ..Default::default()
+    };
+    let one_of = |id: &str| pb::AlertsRequest { id: id.into(), ..Default::default() };
+    let all = e.alerts(ask("", "", "")).await.unwrap();
+    assert_eq!(all.alerts.len(), 2);
+    assert_eq!(all.page.unwrap().total, 2);
+    let wait = all.alerts.iter().find(|a| a.kind == "queue.wait").unwrap().clone();
+
+    // by hand: who closed it is kept
+    e.close_alert(&wait.id, "Dran").await.unwrap();
+    let one = e.alerts(one_of(&wait.id)).await.unwrap().alerts.remove(0);
+    assert!(!one.open && one.closed_at > 0);
+    assert_eq!(one.closed_by, "Dran");
+    // closing again keeps the first closer
+    e.close_alert(&wait.id, "Sam").await.unwrap();
+    assert_eq!(e.alerts(one_of(&wait.id)).await.unwrap().alerts[0].closed_by, "Dran");
+    assert!(e.close_alert("01ARZ3NDEKTSV4RRFFQ69G5FAV", "Dran").await.is_err());
+
+    // filters
+    assert_eq!(e.alerts(ask("open", "", "")).await.unwrap().alerts.len(), 1);
+    assert_eq!(e.alerts(ask("closed", "", "")).await.unwrap().alerts.len(), 1);
+    assert_eq!(e.alerts(ask("", "runner.offline", "")).await.unwrap().alerts.len(), 1);
+    assert_eq!(e.alerts(ask("", "", "ribs02")).await.unwrap().alerts.len(), 1);
+    assert_eq!(e.alerts(ask("", "", "100%")).await.unwrap().alerts.len(), 0);
+
+    // reopen; a second open alert of the same kind and subject blocks a reopen
+    e.reopen_alert(&wait.id, "Dran").await.unwrap();
+    let again = e.alerts(one_of(&wait.id)).await.unwrap().alerts.remove(0);
+    assert!(again.open && again.closed_by.is_empty() && again.closed_at == 0);
+    e.close_alert(&wait.id, "Dran").await.unwrap();
+    e.raise_alert("queue.wait", "ribs", "again").await;
+    assert!(e.reopen_alert(&wait.id, "Dran").await.is_err());
+
+    // when the cause goes away by itself, flow closes it
+    e.close_alert_for("queue.wait", "ribs").await;
+    let auto = e.alerts(ask("closed", "queue.wait", "again")).await.unwrap().alerts;
+    assert_eq!(auto[0].closed_by, "flow");
 }

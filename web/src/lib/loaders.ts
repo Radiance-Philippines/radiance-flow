@@ -68,6 +68,31 @@ export const overview: Loader = () => ({
     },
 });
 
+export const ALERT_STATES = ['open', 'closed', 'all'] as const;
+
+export type AlertState = (typeof ALERT_STATES)[number];
+
+/** The Alerts page: open (default) | closed | all, one kind or every kind, and the search box */
+export const alerts: Loader = ({ search }) => {
+    const asked = search.get('state') ?? '';
+    const state: AlertState = (ALERT_STATES as readonly string[]).includes(asked) ? (asked as AlertState) : 'open';
+    const kind = param(search, 'kind');
+    const list = listQuery(search);
+
+    return {
+        now: { state, kind },
+        deferred: {
+            alerts: () =>
+                pager.page<Any>(
+                    list,
+                    'Monitor/Alerts',
+                    filled({ state: state === 'all' ? null : state, kind, search: list.search }),
+                    'alerts',
+                ),
+        },
+    };
+};
+
 export const jobs: Loader = ({ search }) => {
     const asked = search.get('state') ?? '';
     const tab: JobTab = asked in JOB_TABS ? (asked as JobTab) : 'recent';
