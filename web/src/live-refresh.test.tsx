@@ -117,3 +117,34 @@ describe('the Schedules page', () => {
         await waitFor(() => expect(lists()).toBeGreaterThan(before));
     });
 });
+
+describe('the Alerts page', () => {
+    beforeEach(() => {
+        resetSession();
+        resetConnection();
+        hub.listeners.clear();
+    });
+    afterEach(() => vi.restoreAllMocks());
+
+    it('watches flow.alerts and reads the list again when one opens or closes', async () => {
+        const fetches = vi.spyOn(globalThis, 'fetch').mockImplementation(() =>
+            Promise.resolve(new Response(JSON.stringify({ alerts: [], page: { next: '', total: '0' } }), { status: 200 })),
+        );
+
+        markSignedIn();
+        render(
+            <MemoryRouter initialEntries={['/alerts']}>
+                <MeProvider value={{ name: 'Dran', role: 'owner' }}>
+                    <AppRoutes />
+                </MeProvider>
+            </MemoryRouter>,
+        );
+        await waitFor(() => expect(hub.listeners.get('flow.alerts')?.size).toBe(1));
+
+        const lists = () => fetches.mock.calls.filter(([u]) => String(u).includes('Monitor/Alerts')).length;
+        const before = lists();
+
+        await push('flow.alerts', { id: 'A1', by: 'Dran' });
+        await waitFor(() => expect(lists()).toBeGreaterThan(before));
+    });
+});

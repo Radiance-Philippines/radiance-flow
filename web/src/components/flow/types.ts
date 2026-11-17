@@ -114,6 +114,8 @@ export type Alert = {
     message?: string;
     at?: string;
     open?: boolean;
+    closedAt?: string;
+    closedBy?: string;
 };
 
 export type HostStats = {

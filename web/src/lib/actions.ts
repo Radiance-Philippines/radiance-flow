@@ -81,6 +81,11 @@ export const handlers: Record<string, Handler> = {
 
         return { message: 'Alert closed.' };
     },
+    'alerts.reopen': async (id) => {
+        await call('Admin/ReopenAlert', { id });
+
+        return { message: 'Alert reopened.' };
+    },
 
     'jobs.retry': async (id) => {
         await call('Jobs/Retry', { id });

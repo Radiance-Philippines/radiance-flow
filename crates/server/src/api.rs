@@ -493,6 +493,11 @@ impl Api {
         self.engine.close_alert(&r.id, &p.who()).await.map(|()| pb::Empty {})
     }
 
+    pub async fn admin_reopen_alert(&self, p: &Principal, r: pb::AlertRef) -> Result<pb::Empty> {
+        p.require_admin()?;
+        self.engine.reopen_alert(&r.id, &p.who()).await.map(|()| pb::Empty {})
+    }
+
     #[allow(dead_code)]
     pub fn parse_id(s: &str) -> Result<Id> {
         Id::parse(s).ok_or_else(|| Error::Invalid("id".into()))

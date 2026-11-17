@@ -107,50 +107,131 @@ impl Engine {
         }
     }
 
+    /// The cause went away by itself (a runner came back, a queue drained, an approval was given): closed by `flow`.
     pub async fn close_alert_for(self: &Arc<Self>, kind: &str, subject: &str) {
         let now = self.now();
         let (k, s) = (kind.to_string(), subject.to_string());
-        let _ = self
+        let closed = self
             .store
             .write(move |c| {
-                c.execute("UPDATE alerts SET open = 0, closed_at = ?3 WHERE kind = ?1 AND subject = ?2 AND open = 1", params![k, s, now])
-                    .map(|_| ())
+                c.execute(
+                    "UPDATE alerts SET open = 0, closed_at = ?3, closed_by = 'flow' WHERE kind = ?1 AND subject = ?2 AND open = 1",
+                    params![k, s, now],
+                )
             })
             .await;
+        if matches!(closed, Ok(n) if n > 0) {
+            self.emit("flow.alerts", "closed", serde_json::json!({"kind": kind, "subject": subject, "by": "flow", "at": now}));
+        }
     }
 
+    /// Closes one alert by hand; `actor` is kept as who closed it. Closing a closed alert changes nothing.
     pub async fn close_alert(self: &Arc<Self>, id: &str, actor: &str) -> Result<()> {
         let aid = Id::parse(id).ok_or_else(|| Error::Invalid("alert id".into()))?;
         let now = self.now();
-        self.store
-            .write(move |c| c.execute("UPDATE alerts SET open = 0, closed_at = ?2 WHERE id = ?1", params![aid.to_bytes(), now]).map(|_| ()))
+        let who = actor.to_string();
+        let (closed, exists) = self
+            .store
+            .write(move |c| {
+                let key = aid.to_bytes();
+                let closed = c.execute("UPDATE alerts SET open = 0, closed_at = ?2, closed_by = ?3 WHERE id = ?1 AND open = 1", params![key, now, who])?;
+                let exists = closed > 0 || c.query_row("SELECT COUNT(*) FROM alerts WHERE id = ?1", params![key], |r| r.get::<_, i64>(0))? > 0;
+                Ok((closed > 0, exists))
+            })
             .await?;
-        self.audit(actor, "", "alert.close", id, "");
+        if !exists {
+            return Err(Error::NotFound(format!("alert {id}")));
+        }
+        if closed {
+            self.audit(actor, "", "alert.close", id, "");
+            self.emit("flow.alerts", "closed", serde_json::json!({"id": id, "by": actor, "at": now}));
+        }
         Ok(())
+    }
+
+    /// Opens a closed alert again. Refused when another alert of the same kind and subject is open now.
+    pub async fn reopen_alert(self: &Arc<Self>, id: &str, actor: &str) -> Result<()> {
+        let aid = Id::parse(id).ok_or_else(|| Error::Invalid("alert id".into()))?;
+        // 0 = reopened, 1 = already open, 2 = another one of the same kind and subject is open, 3 = no such alert
+        let outcome = self
+            .store
+            .write(move |c| {
+                let key = aid.to_bytes();
+                let row: Option<(i64, String, String)> = c
+                    .query_row("SELECT open, kind, subject FROM alerts WHERE id = ?1", params![key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                    .ok();
+                let Some((open, kind, subject)) = row else { return Ok(3_u8) };
+                if open != 0 {
+                    return Ok(1);
+                }
+                let twin: i64 =
+                    c.query_row("SELECT COUNT(*) FROM alerts WHERE kind = ?1 AND subject = ?2 AND open = 1", params![kind, subject], |r| r.get(0))?;
+                if twin > 0 {
+                    return Ok(2);
+                }
+                c.execute("UPDATE alerts SET open = 1, closed_at = 0, closed_by = '' WHERE id = ?1", params![key])?;
+                Ok(0)
+            })
+            .await?;
+        match outcome {
+            0 => {
+                self.audit(actor, "", "alert.reopen", id, "");
+                self.emit("flow.alerts", "reopened", serde_json::json!({"id": id, "by": actor, "at": self.now()}));
+                Ok(())
+            }
+            1 => Ok(()),
+            2 => Err(Error::Precondition("another alert for the same thing is open now".into())),
+            _ => Err(Error::NotFound(format!("alert {id}"))),
+        }
     }
 
     pub async fn alerts(self: &Arc<Self>, req: pb::AlertsRequest) -> Result<pb::AlertsResponse> {
         let size = page_size(req.page.as_ref());
         let after = req.page.as_ref().and_then(|p| Id::parse(&p.after)).unwrap_or(Id(u128::MAX));
-        let open = req.open_only;
+        let one = if req.id.is_empty() { None } else { Some(Id::parse(&req.id).ok_or_else(|| Error::Invalid("alert id".into()))?) };
+        // 1 = open only, 2 = closed only, 0 = both
+        let state: i64 = match req.state.as_str() {
+            "open" => 1,
+            "closed" => 2,
+            _ if req.open_only => 1,
+            _ => 0,
+        };
+        let kind = req.kind.clone();
+        let like = if req.search.trim().is_empty() {
+            String::new()
+        } else {
+            let q = req.search.trim().replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+            format!("%{q}%")
+        };
         self.store
             .read(move |c| {
-                let mut s = c.prepare(
-                    "SELECT id, kind, subject, message, at, open, closed_at FROM alerts WHERE id < ?1 AND (?2 = 0 OR open = 1)
-                     ORDER BY id DESC LIMIT ?3",
-                )?;
+                const COLS: &str = "id, kind, subject, message, at, open, closed_at, closed_by";
+                const FILTER: &str = "(?2 = 0 OR (?2 = 1 AND open = 1) OR (?2 = 2 AND open = 0))
+                     AND (?3 = '' OR kind = ?3)
+                     AND (?4 = '' OR subject LIKE ?4 ESCAPE '\\' OR message LIKE ?4 ESCAPE '\\')";
+                let map = |r: &rusqlite::Row<'_>| {
+                    Ok(pb::Alert {
+                        id: id_col(r, 0)?.to_string(),
+                        kind: r.get(1)?,
+                        subject: r.get(2)?,
+                        message: r.get(3)?,
+                        at: r.get(4)?,
+                        open: r.get::<_, i64>(5)? != 0,
+                        closed_at: r.get(6)?,
+                        closed_by: r.get(7)?,
+                    })
+                };
+                if let Some(id) = one {
+                    let alerts = c
+                        .prepare(&format!("SELECT {COLS} FROM alerts WHERE id = ?1"))?
+                        .query_map(params![id.to_bytes()], map)?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    let total = alerts.len() as i64;
+                    return Ok(pb::AlertsResponse { alerts, page: Some(pb::PageInfo { next: String::new(), total }) });
+                }
+                let mut s = c.prepare(&format!("SELECT {COLS} FROM alerts WHERE id < ?1 AND {FILTER} ORDER BY id DESC LIMIT ?5"))?;
                 let mut alerts = s
-                    .query_map(params![after.to_bytes(), open, size as i64 + 1], |r| {
-                        Ok(pb::Alert {
-                            id: id_col(r, 0)?.to_string(),
-                            kind: r.get(1)?,
-                            subject: r.get(2)?,
-                            message: r.get(3)?,
-                            at: r.get(4)?,
-                            open: r.get::<_, i64>(5)? != 0,
-                            closed_at: r.get(6)?,
-                        })
-                    })?
+                    .query_map(params![after.to_bytes(), state, kind, like, size as i64 + 1], map)?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 let next = if alerts.len() > size {
                     alerts.truncate(size);
@@ -158,7 +239,12 @@ impl Engine {
                 } else {
                     String::new()
                 };
-                Ok(pb::AlertsResponse { alerts, page: Some(pb::PageInfo { next, total: -1 }) })
+                let total: i64 = c.query_row(
+                    &format!("SELECT COUNT(*) FROM alerts WHERE ?1 = ?1 AND {FILTER}"),
+                    params![0, state, kind, like],
+                    |r| r.get(0),
+                )?;
+                Ok(pb::AlertsResponse { alerts, page: Some(pb::PageInfo { next, total }) })
             })
             .await
     }

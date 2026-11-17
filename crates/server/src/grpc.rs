@@ -129,6 +129,7 @@ grpc_service!(pb::admin_server::Admin {
     runner_action(pb::RunnerActionRequest) -> pb::RunnerSecret => admin_runner_action;
     audit(pb::AuditRequest) -> pb::AuditResponse => admin_audit;
     close_alert(pb::AlertRef) -> pb::Empty => admin_close_alert;
+    reopen_alert(pb::AlertRef) -> pb::Empty => admin_reopen_alert;
 });
 
 type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'static>>;

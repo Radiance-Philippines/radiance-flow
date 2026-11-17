@@ -15,6 +15,7 @@ service Admin {
   rpc RunnerAction(RunnerActionRequest) returns (RunnerSecret);
   rpc Audit(AuditRequest) returns (AuditResponse);
   rpc CloseAlert(AlertRef) returns (Empty);
+  rpc ReopenAlert(AlertRef) returns (Empty);
 }
 
 message QueueSettings {

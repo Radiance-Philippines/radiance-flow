@@ -155,11 +155,16 @@ message Alert {
   int64 at = 5;
   bool open = 6;
   int64 closed_at = 7;
+  string closed_by = 8;   // who closed it: a person, or "flow" when the cause went away by itself
 }
 
 message AlertsRequest {
   bool open_only = 1;
   Page page = 2;
+  string state = 3;       // "" (all, or open_only) | open | closed
+  string kind = 4;        // "" = every kind
+  string search = 5;      // in the subject and the message
+  string id = 6;          // one alert (its detail); the other filters are ignored
 }
 
 message AlertsResponse {
