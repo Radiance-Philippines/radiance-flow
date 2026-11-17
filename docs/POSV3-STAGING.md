@@ -20,7 +20,10 @@ si posv3?" → "Pareho, staging muna". Research 2026-11-17 (read-only; radiance-
 - **Small POS v3 PR:** `RPOS_STAGING=1` (forces mail capture, skips the News fetch, shows a STAGING ribbon),
   `tools/staging-sanitize.php` + test, `deploy/staging-*.sh`.
 - **Flow:** ribs02 jobs `posv3.stage.deploy` (sha → deploy-branch tree → activate.sh), `posv3.stage.refresh`,
-  `posv3.stage.check` (200 + X-Rpos-Release per shop, sign-in, a sale → mail capture, no outbound connections);
+  `posv3.stage.check` (200 + X-Rpos-Release per shop, sign-in, a sale → mail capture, no outbound connections),
+  through `deploy/ribs02/flow-posv3`: the deploy runs as `ghrunner` (downloads with its own token into
+  `/srv/data/staging/posv3-incoming`, which `posv3stg` only reads); refresh and check run as `posv3stg` and only start
+  their network-blocked units, so no staging code ever runs outside a unit and `posv3stg` reads no secret;
   pipeline `posv3-staging` on every push to `deploy`. rpos-canary.sh refuses a sha staging didn't pass.
 
 ## Release pipeline (second)

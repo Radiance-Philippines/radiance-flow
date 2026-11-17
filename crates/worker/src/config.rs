@@ -433,7 +433,9 @@ mod tests {
         let c = Config::parse(&text).unwrap();
         let names: Vec<&str> = c.jobs.iter().map(|j| j.name.as_str()).collect();
         assert_eq!(names, ["posv3.stage.deploy", "posv3.stage.refresh", "posv3.stage.check"]);
-        assert!(c.jobs.iter().all(|j| j.user == "posv3stg" && j.command[0] == "/opt/radiance-flow/flow-posv3"));
+        assert!(c.jobs.iter().all(|j| j.command[0] == "/opt/radiance-flow/flow-posv3"));
+        let users: Vec<&str> = c.jobs.iter().map(|j| j.user.as_str()).collect();
+        assert_eq!(users, ["ghrunner", "posv3stg", "posv3stg"], "the GitHub token's user downloads; posv3stg only starts units");
     }
 
     /// deploy/ribs02/worker.site.toml is appended to ribs02's worker.toml as is: it must stay valid.

@@ -1,11 +1,13 @@
-# Appended to /etc/radiance-flow/worker.toml on ribs02 (radiance-flow#16): POS v3 staging jobs, run as posv3stg through
-# /opt/radiance-flow/flow-posv3. The mode is fixed here; a job only brings typed parameters.
+# Appended to /etc/radiance-flow/worker.toml on ribs02 (radiance-flow#16): POS v3 staging jobs through
+# /opt/radiance-flow/flow-posv3. The mode is fixed here; a job only brings typed parameters. The deploy runs as ghrunner
+# (it downloads with ghrunner's GitHub token, which posv3stg must never read); refresh and check run as posv3stg and only
+# start their network-blocked units (ribs02-base staging/posv3, exact sudoers lines).
 
 [[job]]
 name = "posv3.stage.deploy"
 command = ["/opt/radiance-flow/flow-posv3", "deploy"]
-user = "posv3stg"
-workdir = "/srv/data/staging/posv3"
+user = "ghrunner"
+workdir = "/srv/build/runners/home"
 timeout = 3000
 
 [job.params.sha]
