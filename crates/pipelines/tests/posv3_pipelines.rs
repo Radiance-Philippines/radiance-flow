@@ -1,9 +1,8 @@
 //! deploy/posv3-pipelines/.flow/*.yml (radiance-flow#26) are copied into radiance-pos as they are: they must parse and
 //! validate with ribs02 as a machine label, and call the jobs of deploy/ribs02/worker.posv3-build.toml.
 //!
-//! The steps carry `github_token: read|write` (the GitHub App token contract). This crate's StepDef does not know that key
-//! yet (another change adds it), so the check strips those lines before parsing and asserts them from the text: which
-//! step has which level, and that the steps that run repo code have none.
+//! The steps carry `github_token: read|write` (the GitHub App token, radiance-flow#28): which step has which level, and
+//! that the steps that run repo code have none.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use radiance_flow_pipelines::{ValidateOptions, parse, validate};
@@ -34,8 +33,14 @@ fn token_levels(yaml: &str) -> Vec<(String, String)> {
 }
 
 fn load(yaml: &str) -> radiance_flow_pipelines::PipelineDef {
-    let stripped: String = yaml.lines().filter(|l| !l.trim_start().starts_with("github_token:")).map(|l| format!("{l}\n")).collect();
-    let def = parse(&stripped).unwrap_or_else(|e| panic!("parse: {e:?}"));
+    let def = parse(yaml).unwrap_or_else(|e| panic!("parse: {e:?}"));
+    // the parsed steps carry the same levels as the text says
+    let parsed: Vec<(String, String)> = def.steps.iter().filter_map(|(id, s)| s.github_token.clone().map(|t| (id.clone(), t))).collect();
+    let mut text = token_levels(yaml);
+    text.sort();
+    let mut parsed_sorted = parsed;
+    parsed_sorted.sort();
+    assert_eq!(parsed_sorted, text, "github_token levels as parsed");
     let opts = ValidateOptions { machine_labels: vec!["ribs02".into(), "store-vps".into(), "machine".into()] };
     let errs = validate(&def, &opts);
     assert!(errs.is_empty(), "validate: {errs:?}");
