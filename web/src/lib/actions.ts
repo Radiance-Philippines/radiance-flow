@@ -82,6 +82,9 @@ function secretName(v: unknown): string {
     return name.toUpperCase();
 }
 
+/** A variable group's name (what a pipeline's `groups:` says): lower case letters, digits and -, starting with a letter */
+export const GROUP_NAME = /^[a-z][a-z0-9-]{0,63}$/;
+
 type Handler = (key: string, data: Data) => Promise<Result>;
 
 const call = (method: Parameters<typeof api>[0], body: Data = {}): Promise<Answer> => api<Answer>(method, body);
@@ -377,6 +380,22 @@ export const handlers: Record<string, Handler> = {
         await call('Secrets/DeleteVariable', { scope: str(d.scope), name: str(d.name) });
 
         return { message: `Variable ${str(d.name)} deleted.` };
+    },
+    'groups.put': async (_k, d) => {
+        const name = str(d.name).trim();
+
+        if (!GROUP_NAME.test(name)) {
+            throw new FieldFailure('name', 'Use lower case letters, digits and -, starting with a letter, up to 64.');
+        }
+
+        await call('Secrets/PutGroup', { name, description: String(d.description ?? '').trim() });
+
+        return { message: `Variable group ${name} saved.` };
+    },
+    'groups.destroy': async (_k, d) => {
+        await call('Secrets/DeleteGroup', { name: str(d.name) });
+
+        return { message: `Variable group ${str(d.name)} deleted.` };
     },
 };
 

@@ -129,3 +129,56 @@ fn status_links_point_at_the_web_app() {
     let without: FlowToml = toml::from_str("db = \"/x/flow.sqlite\"\npublic_url = \"https://live.example:8443\"\n").unwrap();
     assert_eq!(without.engine_config().unwrap().web_url, "");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn groups_staff_read_only_the_admin_changes_and_a_linked_group_cannot_be_deleted() {
+    let (addr, _dir) = start().await;
+    let put = r#"{"name":"smtp-hello","description":"hello mail"}"#;
+    for token in [APP, STAFF] {
+        assert_eq!(call(addr, "PutGroup", token, put).await.0, 403);
+        assert_eq!(call(addr, "DeleteGroup", token, r#"{"name":"smtp-hello"}"#).await.0, 403);
+    }
+    assert_eq!(call(addr, "PutGroup", "nope", put).await.0, 401);
+    assert_eq!(call(addr, "ListGroups", APP, "{}").await.0, 403);
+    // a bad name is a 400; a value into a group that is not there is a 404
+    assert_eq!(call(addr, "PutGroup", ADMIN, r#"{"name":"Bad_Name"}"#).await.0, 400);
+    assert_eq!(call(addr, "PutSecret", ADMIN, &format!(r#"{{"scope":"group:smtp-hello","name":"A","value":"{NEEDLE}"}}"#)).await.0, 404);
+    let (st, body) = call(addr, "PutGroup", ADMIN, put).await;
+    assert_eq!(st, 200, "{body}");
+    assert!(body.contains("smtp-hello") && body.contains("hello mail"), "{body}");
+    assert_eq!(call(addr, "PutSecret", ADMIN, &format!(r#"{{"scope":"group:smtp-hello","name":"smtp_password","value":"{NEEDLE}"}}"#)).await.0, 200);
+    assert_eq!(call(addr, "PutVariable", ADMIN, r#"{"scope":"group:smtp-hello","name":"smtp_host","value":"smtp.example.com"}"#).await.0, 200);
+    // staff read the group with its counts, never a value
+    let (st, body) = call(addr, "ListGroups", STAFF, "{}").await;
+    assert_eq!(st, 200, "{body}");
+    assert!(body.contains("smtp-hello") && body.contains("\"secrets\":\"1\"") && body.contains("\"variables\":\"1\"") && !body.contains(NEEDLE), "{body}");
+    let (st, body) = call(addr, "ListSecrets", STAFF, r#"{"scope":"group:smtp-hello"}"#).await;
+    assert_eq!(st, 200);
+    assert!(body.contains("SMTP_PASSWORD") && !body.contains(NEEDLE), "{body}");
+    // a pipeline that links it blocks the delete, and the answer names the pipeline
+    let yaml = "name: mailer\\ngroups: [smtp-hello]\\nsteps:\\n  r:\\n    run: echo hi\\n";
+    let r = reqwest::Client::new()
+        .post(format!("http://{addr}/radiance.flow.v1.Pipelines/Put"))
+        .bearer_auth(ADMIN)
+        .header("Content-Type", "application/json")
+        .body(format!(r#"{{"yaml":"{yaml}"}}"#))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200, "{}", r.text().await.unwrap());
+    let (st, body) = call(addr, "ListGroups", STAFF, "{}").await;
+    assert!(st == 200 && body.contains("\"usedBy\":[\"mailer\"]"), "{body}");
+    let (st, body) = call(addr, "DeleteGroup", ADMIN, r#"{"name":"smtp-hello"}"#).await;
+    assert!(st >= 400 && body.contains("mailer"), "{st} {body}");
+    // the audit log has the group, never a value
+    let r = reqwest::Client::new()
+        .post(format!("http://{addr}/radiance.flow.v1.Admin/Audit"))
+        .bearer_auth(ADMIN)
+        .header("Content-Type", "application/json")
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    let audit = r.text().await.unwrap();
+    assert!(audit.contains("group.create") && audit.contains("smtp-hello") && !audit.contains(NEEDLE), "{audit}");
+}

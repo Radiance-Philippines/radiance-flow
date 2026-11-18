@@ -173,18 +173,48 @@ export const schedules: Loader = ({ search }) => {
     };
 };
 
-/** Secrets and variables of one scope (`org`, `repo:<owner/name>` or `pipeline:<name>`), and the scopes to pick from */
+/** A variable group as the page uses it: counts are numbers, `usedBy` is always a list */
+const groupRow = (g: Any): Any => ({
+    name: g.name,
+    description: g.description ?? '',
+    secrets: Number(g.secrets ?? 0),
+    variables: Number(g.variables ?? 0),
+    usedBy: (g.usedBy ?? []) as string[],
+    createdAt: g.createdAt,
+    updatedAt: g.updatedAt,
+    updatedBy: g.updatedBy,
+});
+
+/**
+ * Secrets and variables of one scope (`org`, `repo:<owner/name>`, `pipeline:<name>` or `group:<name>`), the scopes to
+ * pick from, and, on the Variable groups tab (`?tab=groups`), the groups. A group's own page is `?scope=group:<name>`.
+ */
 export const secrets: Loader = ({ search }) => {
     const scope = param(search, 'scope') ?? 'org';
-    const tab = search.get('tab') === 'variables' ? 'variables' : 'secrets';
+    const groupName = scope.startsWith('group:') ? scope.slice(6) : null;
+    const tab =
+        search.get('tab') === 'variables' ? 'variables' : search.get('tab') === 'groups' && groupName === null ? 'groups' : 'secrets';
     const sl = listQuery(search, { prefix: 'secrets_' });
     const vl = listQuery(search, { prefix: 'vars_' });
+    const gl = listQuery(search, { prefix: 'groups_' });
 
     return {
         now: { scope, tab },
         deferred: {
-            secrets: () => pager.page<Any>(sl, 'Secrets/ListSecrets', filled({ scope, query: sl.search }), 'secrets'),
-            variables: () => pager.page<Any>(vl, 'Secrets/ListVariables', filled({ scope, query: vl.search }), 'variables'),
+            // only what the page shows is asked for
+            groups: tab === 'groups' ? () => pager.page<Any>(gl, 'Secrets/ListGroups', filled({ query: gl.search }), 'groups', groupRow) : null,
+            group:
+                groupName === null
+                    ? null
+                    : async () => {
+                          const r = await api<Any>('Secrets/ListGroups', { query: groupName, page: { size: 500 } });
+                          const g = ((r.groups ?? []) as Any[]).find((x) => x.name === groupName);
+
+                          return g ? groupRow(g) : null;
+                      },
+            secrets: tab === 'groups' ? null : () => pager.page<Any>(sl, 'Secrets/ListSecrets', filled({ scope, query: sl.search }), 'secrets'),
+            variables:
+                tab === 'groups' ? null : () => pager.page<Any>(vl, 'Secrets/ListVariables', filled({ scope, query: vl.search }), 'variables'),
             scopes: async () => {
                 const [ps, st, sc] = await Promise.all([
                     api<Any>('Pipelines/List', { page: { size: 500 } }),

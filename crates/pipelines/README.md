@@ -18,6 +18,7 @@ let again = rerun_failed(&run_state);                    // "re-run failed"
 ```yaml
 name: posv3-snapshot              # ^[a-z0-9][a-z0-9._-]{0,63}$
 description: Snapshot each shop, then prune, then roll up
+groups: [smtp-hello]              # optional: variable groups to read ${{ secrets.X }} / ${{ vars.X }} from (^[a-z][a-z0-9-]{0,63}$; docs/STEPS.md §6.1)
 on:                               # optional; default: manual only
   push:                           # repo pipelines: a push to these branches (glob * allowed) runs it
     branches: [main]

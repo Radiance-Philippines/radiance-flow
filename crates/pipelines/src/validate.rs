@@ -28,6 +28,15 @@ fn valid_pipeline_name(s: &str) -> bool {
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'))
 }
 
+/// A variable group's name: `^[a-z][a-z0-9-]{0,63}$`.
+pub fn valid_group_name(s: &str) -> bool {
+    let mut chars = s.chars();
+    s.len() <= 64 && chars.next().is_some_and(|c| c.is_ascii_lowercase()) && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+/// The most variable groups one pipeline links.
+pub const MAX_GROUPS: usize = 16;
+
 fn valid_step_id(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 64
@@ -75,6 +84,17 @@ pub fn validate(def: &PipelineDef, opts: &ValidateOptions) -> Vec<Error> {
     }
     if let Some(pr) = &def.on.pull_request {
         validate_trigger(&mut v, "pull_request", &pr.branches, &pr.paths, &pr.paths_ignore);
+    }
+    if def.groups.len() > MAX_GROUPS {
+        v.err(top("groups"), format!("a pipeline links at most {MAX_GROUPS} variable groups"));
+    }
+    let mut seen_groups = HashSet::new();
+    for g in &def.groups {
+        if !valid_group_name(g) {
+            v.err(top("groups"), format!("variable group `{g}` must match ^[a-z][a-z0-9-]{{0,63}}$"));
+        } else if !seen_groups.insert(g.as_str()) {
+            v.err(top("groups"), format!("variable group `{g}` is listed twice"));
+        }
     }
     if def.steps.is_empty() {
         v.err(top("steps"), "a pipeline needs at least one step");
@@ -550,6 +570,23 @@ mod tests {
     #[test]
     fn valid_passes() {
         assert!(errs(OK).is_empty());
+    }
+
+    #[test]
+    fn groups_are_checked_by_name_only() {
+        let y = |g: &str| format!("name: p\ngroups: {g}\nsteps:\n  a:\n    run: echo hi\n");
+        assert!(errs(&y("[smtp-hello, b2]")).is_empty());
+        assert!(errs(&y("[]")).is_empty());
+        assert!(has(&errs(&y("[Smtp]")), "variable group `Smtp`"));
+        assert!(has(&errs(&y("[1a]")), "must match"));
+        assert!(has(&errs(&y("[a_b]")), "must match"));
+        assert!(has(&errs(&y("[a, a]")), "listed twice"));
+        let many = format!("[{}]", (0..17).map(|i| format!("g{i}")).collect::<Vec<_>>().join(", "));
+        assert!(has(&errs(&y(&many)), "at most 16"));
+        assert!(valid_group_name(&format!("a{}", "b".repeat(63))));
+        assert!(!valid_group_name(&format!("a{}", "b".repeat(64))));
+        // a pipeline with no `groups:` has none
+        assert!(parse("name: p\nsteps:\n  a:\n    run: echo hi\n").unwrap().groups.is_empty());
     }
 
     #[test]

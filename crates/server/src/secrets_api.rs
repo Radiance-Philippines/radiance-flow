@@ -32,6 +32,21 @@ impl Api {
         self.engine.list_scopes().await
     }
 
+    pub async fn secrets_list_groups(&self, p: &Principal, r: pb::ListGroupsRequest) -> Result<pb::ListGroupsResponse> {
+        p.require_monitor()?;
+        self.engine.list_groups(r).await
+    }
+
+    pub async fn secrets_put_group(&self, p: &Principal, r: pb::PutGroupRequest) -> Result<pb::VariableGroup> {
+        p.require_admin()?;
+        self.engine.put_group(r, &p.who()).await
+    }
+
+    pub async fn secrets_delete_group(&self, p: &Principal, r: pb::GroupRef) -> Result<pb::Empty> {
+        p.require_admin()?;
+        self.engine.delete_group(&r.name, &p.who()).await.map(|()| pb::Empty {})
+    }
+
     pub async fn secrets_put_variable(&self, p: &Principal, r: pb::PutVariableRequest) -> Result<pb::Variable> {
         p.require_admin()?;
         self.engine.put_variable(r, &p.who()).await

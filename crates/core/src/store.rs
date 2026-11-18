@@ -16,7 +16,7 @@ use tokio::sync::oneshot;
 use crate::error::{Error, Result};
 
 const GROUP_MAX: usize = 512;
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 
 type Value = Box<dyn Any + Send>;
 type Op = Box<dyn FnOnce(&Connection) -> rusqlite::Result<Value> + Send>;
@@ -286,9 +286,25 @@ fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
         ensure_alerts_closed_by(&tx)?;
         tx.execute_batch(SCHEMA_V6)?;
     }
+    if v < 7 {
+        tx.execute_batch(SCHEMA_V7)?;
+    }
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()
 }
+
+/// v7: variable groups (issue #29). A group is a name and a description; its secrets and variables are the rows of
+/// `secrets` / `variables` with scope `group:<name>` (a secret's AAD is then `group:<name>|NAME`).
+pub(crate) const SCHEMA_V7: &str = r"
+CREATE TABLE IF NOT EXISTS variable_groups (
+  name TEXT PRIMARY KEY,
+  description TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  created_by TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  updated_by TEXT NOT NULL
+) WITHOUT ROWID;
+";
 
 /// v6: secrets (encrypted, AES-256-GCM, AAD = scope|name) and variables for `${{ secrets.X }}` / `${{ vars.X }}`.
 /// `scope` is `org`, `repo:<owner/name>` (lower case) or `pipeline:<name>`; `name` is upper case.

@@ -155,6 +155,9 @@ grpc_service!(pb::secrets_server::Secrets {
     put_variable(pb::PutVariableRequest) -> pb::Variable => secrets_put_variable;
     delete_variable(pb::VariableRef) -> pb::Empty => secrets_delete_variable;
     list_scopes(pb::ListScopesRequest) -> pb::ListScopesResponse => secrets_list_scopes;
+    list_groups(pb::ListGroupsRequest) -> pb::ListGroupsResponse => secrets_list_groups;
+    put_group(pb::PutGroupRequest) -> pb::VariableGroup => secrets_put_group;
+    delete_group(pb::GroupRef) -> pb::Empty => secrets_delete_group;
 });
 
 type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'static>>;

@@ -361,7 +361,7 @@ async fn schema_v4_adds_status_posted_to_an_existing_database() {
         // back to a v3 database: no status_posted
         let conn = rusqlite::Connection::open(&db).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 6);
+        assert_eq!(v, 7);
         conn.execute_batch("ALTER TABLE pipeline_runs DROP COLUMN status_posted; ALTER TABLE alerts DROP COLUMN closed_by; DROP TABLE secrets; DROP TABLE variables; PRAGMA user_version = 3;").unwrap();
         assert!(conn.prepare("SELECT status_posted FROM pipeline_runs").is_err());
     }
@@ -372,7 +372,7 @@ async fn schema_v4_adds_status_posted_to_an_existing_database() {
     drop(e);
     let conn = rusqlite::Connection::open(&db).unwrap();
     let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-    assert_eq!(v, 6);
+    assert_eq!(v, 7);
     let posted: i64 = conn.query_row("SELECT status_posted FROM pipeline_runs", [], |r| r.get(0)).unwrap();
     assert_eq!(posted, 0, "old rows start at 0");
     // the run's YAML snapshot column (v1) is what a pull request run carries
@@ -387,6 +387,7 @@ async fn schema_opens_from_v4_v5_and_a_v5_that_only_had_the_secrets_tables() {
         ("v5 with closed_by only", "DROP TABLE secrets; DROP TABLE variables; PRAGMA user_version = 5;"),
         ("v5 with the secrets tables only", "ALTER TABLE alerts DROP COLUMN closed_by; PRAGMA user_version = 5;"),
         ("v6 again", "PRAGMA user_version = 6;"),
+        ("v6 without the groups table", "DROP TABLE variable_groups; PRAGMA user_version = 6;"),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let c = clock();
@@ -400,7 +401,8 @@ async fn schema_opens_from_v4_v5_and_a_v5_that_only_had_the_secrets_tables() {
         drop(e);
         let conn = rusqlite::Connection::open(&db).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 6, "{label}");
+        assert_eq!(v, 7, "{label}");
+        conn.prepare("SELECT description FROM variable_groups").unwrap_or_else(|e| panic!("{label}: {e}"));
         conn.prepare("SELECT closed_by FROM alerts").unwrap_or_else(|e| panic!("{label}: {e}"));
         conn.prepare("SELECT ciphertext FROM secrets").unwrap_or_else(|e| panic!("{label}: {e}"));
         conn.prepare("SELECT value FROM variables").unwrap_or_else(|e| panic!("{label}: {e}"));
