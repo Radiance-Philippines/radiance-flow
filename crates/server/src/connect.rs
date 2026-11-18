@@ -191,6 +191,7 @@ async fn call(api: &Arc<Api>, path: &str, headers: &HeaderMap, p: Principal, bod
         "Secrets/ListVariables" => secrets_list_variables(pb::ListVariablesRequest);
         "Secrets/PutVariable" => secrets_put_variable(pb::PutVariableRequest);
         "Secrets/DeleteVariable" => secrets_delete_variable(pb::VariableRef);
+        "Secrets/ListScopes" => secrets_list_scopes(pb::ListScopesRequest);
         "Admin/PutQueue" => admin_put_queue(pb::QueueSettings);
         "Admin/CreateRegistration" => admin_create_registration(pb::CreateRegistrationRequest);
         "Admin/PutHttpsRunner" => admin_put_https_runner(pb::HttpsRunnerRequest);

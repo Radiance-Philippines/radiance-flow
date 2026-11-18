@@ -27,6 +27,11 @@ impl Api {
         self.engine.list_variables(r).await
     }
 
+    pub async fn secrets_list_scopes(&self, p: &Principal, _r: pb::ListScopesRequest) -> Result<pb::ListScopesResponse> {
+        p.require_monitor()?;
+        self.engine.list_scopes().await
+    }
+
     pub async fn secrets_put_variable(&self, p: &Principal, r: pb::PutVariableRequest) -> Result<pb::Variable> {
         p.require_admin()?;
         self.engine.put_variable(r, &p.who()).await

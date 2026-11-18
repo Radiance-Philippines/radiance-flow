@@ -326,6 +326,49 @@ impl Engine {
         Ok(())
     }
 
+    /// Every scope with saved secrets or variables, plus the organisation, each with its counts. `exists` is false for
+    /// a pipeline that is not saved (yet, or any more) and for a repository Flow does not know: the values stay reachable.
+    pub async fn list_scopes(self: &Arc<Self>) -> Result<pb::ListScopesResponse> {
+        let scopes = self
+            .store
+            .read(|c| {
+                let mut counts: BTreeMap<String, (i64, i64)> = BTreeMap::new();
+                let mut s = c.prepare("SELECT scope, COUNT(*) FROM secrets GROUP BY scope")?;
+                for r in s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
+                    let (k, n) = r?;
+                    counts.entry(k).or_default().0 = n;
+                }
+                let mut s = c.prepare("SELECT scope, COUNT(*) FROM variables GROUP BY scope")?;
+                for r in s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
+                    let (k, n) = r?;
+                    counts.entry(k).or_default().1 = n;
+                }
+                let mut known = std::collections::BTreeSet::new();
+                let mut s = c.prepare("SELECT name, repo FROM pipelines")?;
+                for r in s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+                    let (name, repo) = r?;
+                    known.insert(format!("pipeline:{name}"));
+                    if !repo.is_empty() {
+                        known.insert(format!("repo:{}", repo.to_ascii_lowercase()));
+                    }
+                }
+                let mut s = c.prepare("SELECT full_name FROM gh_repos")?;
+                for r in s.query_map([], |r| r.get::<_, String>(0))? {
+                    known.insert(format!("repo:{}", r?.to_ascii_lowercase()));
+                }
+                counts.entry("org".into()).or_default();
+                Ok(counts
+                    .into_iter()
+                    .map(|(scope, (secrets, variables))| {
+                        let exists = scope == "org" || known.contains(&scope);
+                        pb::ScopeInfo { scope, secrets, variables, exists }
+                    })
+                    .collect::<Vec<_>>())
+            })
+            .await?;
+        Ok(pb::ListScopesResponse { scopes, store_ready: self.secrets_ready() })
+    }
+
     /// The secrets and variables in effect for a run of `pipeline` (loaded from `repo`, may be empty): the pipeline's
     /// scope wins over the repository's, which wins over the organisation's, which wins over flow.toml's `[secrets]`.
     /// Names are upper case (flow.toml's keep their own case). A secret that cannot be decrypted (no key, a wrong key)

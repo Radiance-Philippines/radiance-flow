@@ -74,6 +74,12 @@ async fn only_admin_changes_staff_read_names_and_values_never_come_back() {
     let (st, body) = call(addr, "ListVariables", STAFF, r#"{"scope":"org"}"#).await;
     assert_eq!(st, 200);
     assert!(body.contains("manila"));
+    // staff list the scopes with their counts (never a value); an app token may not
+    let (st, body) = call(addr, "ListScopes", STAFF, "{}").await;
+    assert_eq!(st, 200, "{body}");
+    assert!(body.contains("\"scope\":\"org\"") && body.contains("\"secrets\":\"1\"") && !body.contains(NEEDLE), "{body}");
+    assert_eq!(call(addr, "ListScopes", APP, "{}").await.0, 403);
+    assert_eq!(call(addr, "ListScopes", "nope", "{}").await.0, 401);
     // a bad scope is a 400
     assert_eq!(call(addr, "ListSecrets", STAFF, r#"{"scope":"nope"}"#).await.0, 400);
     // the audit log names who and what, never the value

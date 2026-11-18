@@ -186,13 +186,21 @@ export const secrets: Loader = ({ search }) => {
             secrets: () => pager.page<Any>(sl, 'Secrets/ListSecrets', filled({ scope, query: sl.search }), 'secrets'),
             variables: () => pager.page<Any>(vl, 'Secrets/ListVariables', filled({ scope, query: vl.search }), 'variables'),
             scopes: async () => {
-                const [ps, st] = await Promise.all([
+                const [ps, st, sc] = await Promise.all([
                     api<Any>('Pipelines/List', { page: { size: 500 } }),
                     api<Any>('Secrets/ListSecrets', { scope: 'org', page: { size: 1 } }),
+                    // every scope that has saved values (#36): without it the picker still works from the pipelines alone
+                    api<Any>('Secrets/ListScopes', {}).catch(() => ({}) as Any),
                 ]);
 
                 return {
                     pipelines: ((ps.pipelines ?? []) as Any[]).map((p) => ({ name: p.name, repo: p.repo ?? '' })),
+                    saved: ((sc.scopes ?? []) as Any[]).map((s) => ({
+                        scope: String(s.scope),
+                        secrets: Number(s.secrets ?? 0),
+                        variables: Number(s.variables ?? 0),
+                        exists: s.exists === true,
+                    })),
                     storeReady: st.storeReady === true,
                 };
             },

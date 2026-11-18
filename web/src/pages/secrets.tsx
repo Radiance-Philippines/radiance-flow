@@ -35,7 +35,7 @@ import flow from '@/lib/routes';
 
 type Secret = { scope: string; name: string; updatedAt?: string; updatedBy?: string };
 type Variable = Secret & { value?: string };
-type Scopes = { pipelines: { name: string; repo: string }[]; storeReady: boolean };
+type Scopes = { pipelines: { name: string; repo: string }[]; saved?: ScopeEntry[]; storeReady: boolean };
 type Kind = 'secret' | 'variable';
 /** What the dialog is for: a new one, or a replacement (the name is fixed, the value starts empty for a secret) */
 type Edit = { kind: Kind; name: string; value: string; isNew: boolean };
@@ -53,11 +53,66 @@ export function scopeLabel(scope: string): string {
             : scope;
 }
 
+/** One line of the picker: a scope, what is saved in it, and whether its pipeline or repository is still there */
+export type ScopeEntry = { scope: string; secrets: number; variables: number; exists: boolean };
+
+/** "1 secret · 5 variables"; empty when nothing is saved there */
+export function countsText(e: { secrets: number; variables: number }): string {
+    const part = (n: number, one: string, many: string) => (n > 0 ? `${n} ${n === 1 ? one : many}` : '');
+
+    return [part(e.secrets, 'secret', 'secrets'), part(e.variables, 'variable', 'variables')].filter(Boolean).join(' · ');
+}
+
+/**
+ * What the picker lists: the organisation, then the repositories, then the pipelines. A pipeline or repository Flow
+ * knows is always offered; so is every scope that has saved values, even when its pipeline or repository is gone or
+ * not created yet (flagged `exists: false`), so nothing saved is ever hidden (#36).
+ */
+export function pickerEntries(scopes: Scopes | undefined, scope: string) {
+    const saved = new Map((scopes?.saved ?? []).map((s) => [s.scope, s]));
+    const livePipes = new Set((scopes?.pipelines ?? []).map((p) => `pipeline:${p.name}`));
+    const liveRepos = new Set((scopes?.pipelines ?? []).map((p) => p.repo.toLowerCase()).filter(Boolean).map((r) => `repo:${r}`));
+    const entry = (s: string, live: boolean): ScopeEntry => {
+        const c = saved.get(s);
+
+        return { scope: s, secrets: c?.secrets ?? 0, variables: c?.variables ?? 0, exists: live || c?.exists === true };
+    };
+    const repoScopes = new Set(liveRepos);
+    const pipeScopes = new Set(livePipes);
+
+    for (const s of saved.keys()) {
+        if (s.startsWith('repo:')) {
+            repoScopes.add(s);
+        } else if (s.startsWith('pipeline:')) {
+            pipeScopes.add(s);
+        }
+    }
+
+    // a scope that came from the address but is neither known nor saved is still offered, so the picker never lies
+    const known = scope === ORG || scope.startsWith('group:') || repoScopes.has(scope) || pipeScopes.has(scope);
+
+    return {
+        org: entry(ORG, true),
+        repos: [...repoScopes].sort().map((s) => entry(s, liveRepos.has(s))),
+        pipes: [...pipeScopes].sort().map((s) => entry(s, livePipes.has(s))),
+        extra: known ? [] : [scope],
+    };
+}
+
+function ScopeItem({ e, icon: Icon, label }: { e: ScopeEntry; icon: typeof Building2; label: string }) {
+    const counts = countsText(e);
+
+    return (
+        <SelectItem value={e.scope} data-test={`scope-${e.scope}`}>
+            <Icon className="size-4" /> <span className="truncate">{label}</span>
+            {counts !== '' && <span className="text-xs text-muted-foreground">{counts}</span>}
+            {!e.exists && <span className="text-xs text-amber-700 dark:text-amber-400">not created yet / removed</span>}
+        </SelectItem>
+    );
+}
+
 function ScopePicker({ scope, scopes }: { scope: string; scopes: Scopes | undefined }) {
-    const repos = [...new Set((scopes?.pipelines ?? []).map((p) => p.repo.toLowerCase()).filter(Boolean))].sort();
-    const pipes = (scopes?.pipelines ?? []).map((p) => p.name).sort();
-    // a scope that came from the address but has no pipeline (yet) is still offered, so the picker never lies
-    const extra = scope !== ORG && !repos.includes(scope.slice(5)) && !pipes.includes(scope.slice(9)) ? [scope] : [];
+    const { org, repos, pipes, extra } = pickerEntries(scopes, scope);
 
     return (
         <Field label="Scope" htmlFor="sv-scope" hint="Pipeline wins over repository, repository over organisation.">
@@ -73,27 +128,21 @@ function ScopePicker({ scope, scopes }: { scope: string; scopes: Scopes | undefi
                 <SelectContent>
                     <SelectGroup>
                         <SelectLabel>Everything</SelectLabel>
-                        <SelectItem value={ORG}>
-                            <Building2 className="size-4" /> Organisation
-                        </SelectItem>
+                        <ScopeItem e={org} icon={Building2} label="Organisation" />
                     </SelectGroup>
                     {repos.length > 0 && (
                         <SelectGroup>
                             <SelectLabel>Repository</SelectLabel>
-                            {repos.map((r) => (
-                                <SelectItem key={r} value={`repo:${r}`}>
-                                    <GitBranch className="size-4" /> {r}
-                                </SelectItem>
+                            {repos.map((e) => (
+                                <ScopeItem key={e.scope} e={e} icon={GitBranch} label={e.scope.slice(5)} />
                             ))}
                         </SelectGroup>
                     )}
                     {pipes.length > 0 && (
                         <SelectGroup>
                             <SelectLabel>Pipeline</SelectLabel>
-                            {pipes.map((p) => (
-                                <SelectItem key={p} value={`pipeline:${p}`}>
-                                    <Workflow className="size-4" /> {p}
-                                </SelectItem>
+                            {pipes.map((e) => (
+                                <ScopeItem key={e.scope} e={e} icon={Workflow} label={e.scope.slice(9)} />
                             ))}
                         </SelectGroup>
                     )}

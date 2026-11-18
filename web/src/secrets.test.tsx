@@ -7,6 +7,7 @@ import { handlers } from '@/lib/actions';
 import { resetConnection } from '@/lib/connection';
 import { MeProvider } from '@/lib/page-data';
 import { markSignedIn, resetSession, type Me } from '@/lib/session';
+import { countsText, pickerEntries } from '@/pages/secrets';
 
 const json = (body: unknown, status = 200) => () => new Response(JSON.stringify(body), { status });
 
@@ -164,5 +165,80 @@ describe('the secrets actions', () => {
         expect(calls[1]).toEqual({ method: 'Secrets/DeleteSecret', body: { scope: 'org', name: 'TOK' } });
         await handlers['variables.put']('', { scope: 'org', name: 'region', value: 'manila' });
         expect(calls[2].body).toEqual({ scope: 'org', name: 'REGION', value: 'manila' });
+    });
+});
+
+describe('the scope picker lists every scope with saved values (#36)', () => {
+    beforeEach(() => {
+        resetSession();
+        resetConnection();
+    });
+    afterEach(() => vi.restoreAllMocks());
+
+    const saved = [
+        { scope: 'org', secrets: '0', variables: '1', exists: true },
+        { scope: 'pipeline:deploy-site', secrets: '1', variables: '0', exists: true },
+        { scope: 'pipeline:posv3-config', secrets: '1', variables: '5', exists: false },
+        { scope: 'repo:gone/repo', secrets: '2', variables: '0', exists: false },
+    ];
+    const picker = () => document.querySelector('[data-test="scope-picker"]')?.textContent ?? '';
+
+    it('counts read like "1 secret · 5 variables"', () => {
+        expect(countsText({ secrets: 1, variables: 5 })).toBe('1 secret · 5 variables');
+        expect(countsText({ secrets: 2, variables: 1 })).toBe('2 secrets · 1 variable');
+        expect(countsText({ secrets: 0, variables: 3 })).toBe('3 variables');
+        expect(countsText({ secrets: 0, variables: 0 })).toBe('');
+    });
+
+    it('orders organisation, repositories, pipelines and flags a scope whose pipeline or repository is gone', () => {
+        const scopes = {
+            pipelines: [
+                { name: 'deploy-site', repo: 'Acme/App' },
+                { name: 'nightly', repo: '' },
+            ],
+            saved: saved.map((s) => ({ ...s, secrets: Number(s.secrets), variables: Number(s.variables) })),
+            storeReady: true,
+        };
+        const e = pickerEntries(scopes, 'org');
+
+        expect(e.org).toMatchObject({ scope: 'org', variables: 1, exists: true });
+        expect(e.repos.map((r) => [r.scope, r.exists])).toEqual([
+            ['repo:acme/app', true],
+            ['repo:gone/repo', false],
+        ]);
+        expect(e.pipes.map((p) => [p.scope, p.secrets, p.variables, p.exists])).toEqual([
+            ['pipeline:deploy-site', 1, 0, true],
+            ['pipeline:nightly', 0, 0, true],
+            ['pipeline:posv3-config', 1, 5, false],
+        ]);
+        expect(e.extra).toEqual([]);
+        // an address scope nothing knows is still offered
+        expect(pickerEntries(scopes, 'pipeline:ghost').extra).toEqual(['pipeline:ghost']);
+    });
+
+    it('opens a scope that has no pipeline and shows its values, counts and the note', async () => {
+        flow({
+            ...base,
+            'Secrets/ListScopes': json({ scopes: saved, storeReady: true }),
+            'Secrets/ListSecrets': json({
+                secrets: [{ scope: 'pipeline:posv3-config', name: 'SMTP_PASSWORD' }],
+                page: { next: '', total: '1' },
+                storeReady: true,
+            }),
+        });
+        open({ name: 'Dran', role: 'owner' }, '/secrets?scope=pipeline:posv3-config');
+
+        expect(await screen.findByText('SMTP_PASSWORD')).toBeInTheDocument();
+        await waitFor(() => expect(picker()).toContain('posv3-config'));
+        expect(picker()).toContain('1 secret · 5 variables');
+        expect(picker()).toContain('not created yet / removed');
+    });
+
+    it('still works when Flow cannot list scopes (an older server): the pipelines alone', async () => {
+        flow({ ...base, 'Secrets/ListScopes': json({ code: 'unimplemented', message: 'x' }, 501) });
+        open({ name: 'Dran', role: 'owner' });
+
+        expect(await screen.findByText('DEPLOY_TOKEN')).toBeInTheDocument();
+        await waitFor(() => expect(picker()).toContain('Organisation'));
     });
 });

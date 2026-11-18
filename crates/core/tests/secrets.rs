@@ -202,3 +202,51 @@ async fn names_are_case_insensitive_validated_and_listed_in_pages() {
     assert!(matches!(e.delete_variable("org", "NOPE", "o").await, Err(Error::NotFound(_))));
     assert!(matches!(e.delete_secret("org", "NOPE", "o").await, Err(Error::NotFound(_))));
 }
+
+#[tokio::test]
+async fn list_scopes_shows_every_scope_with_a_saved_value_even_when_its_pipeline_does_not_exist() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_with(dir.path(), Some(1), &[]);
+    // the empty store still offers the organisation
+    let none = e.list_scopes().await.unwrap();
+    assert_eq!(none.scopes.len(), 1);
+    assert_eq!((none.scopes[0].scope.as_str(), none.scopes[0].exists, none.scopes[0].secrets, none.scopes[0].variables), ("org", true, 0, 0));
+    assert!(none.store_ready);
+    // the SMTP case of issue #36: values saved for a pipeline that was never created
+    put_secret(&e, "pipeline:posv3-config", "SMTP_PASSWORD", PLAIN).await;
+    for (n, v) in [("SMTP_HOST", "smtp.example.com"), ("SMTP_PORT", "465"), ("SMTP_CRYPTO", "ssl"), ("SMTP_USER", "hello"), ("SMTP_FROM", "hello@example.com")] {
+        put_var(&e, "pipeline:posv3-config", n, v).await;
+    }
+    put_var(&e, "org", "REGION", "manila").await;
+    put_secret(&e, "repo:ghost/app", "TOK", "x").await;
+    // a saved repo pipeline: it exists, and so does its repository
+    e.put_pipeline(
+        pb::PutPipelineRequest {
+            yaml: "name: u\nsteps:\n  r:\n    run: echo hi\n".into(),
+            source: pb::PipelineSource::Repo as i32,
+            repo: "Acme/App".into(),
+            path: ".flow/u.yml".into(),
+            ..Default::default()
+        },
+        "owner",
+    )
+    .await
+    .unwrap();
+    put_var(&e, "pipeline:u", "LEVEL", "1").await;
+    put_var(&e, "repo:acme/app", "A", "1").await;
+    let l = e.list_scopes().await.unwrap();
+    let get = |s: &str| l.scopes.iter().find(|x| x.scope == s).unwrap_or_else(|| panic!("{s} missing: {:?}", l.scopes));
+    let smtp = get("pipeline:posv3-config");
+    assert_eq!((smtp.secrets, smtp.variables, smtp.exists), (1, 5, false));
+    assert_eq!((get("org").secrets, get("org").variables, get("org").exists), (0, 1, true));
+    assert_eq!((get("pipeline:u").variables, get("pipeline:u").exists), (1, true));
+    assert_eq!((get("repo:acme/app").variables, get("repo:acme/app").exists), (1, true));
+    // a repository nothing in Flow knows about is marked, not hidden
+    assert_eq!((get("repo:ghost/app").secrets, get("repo:ghost/app").exists), (1, false));
+    // sorted by scope, and the response never carries a value
+    let names: Vec<_> = l.scopes.iter().map(|s| s.scope.clone()).collect();
+    let mut sorted = names.clone();
+    sorted.sort();
+    assert_eq!(names, sorted);
+    assert!(!format!("{l:?}").contains(PLAIN));
+}
