@@ -16,14 +16,22 @@
 #     build          the static musl report engine, the checks, the release tree, a commit on the deploy tip in a
 #                    git bundle (it never pushes)
 #
+# The version (radiance-flow#32): fetch-release works out YYYY.MM.DD.N (Asia/Manila date, N = 1 + the highest N among the
+# remote tags refs/tags/vYYYY.MM.DD.*) and writes it, with prev_sha (the main commit of the release now on deploy), to its
+# outputs. build and push take it as the optional parameter `version` (FLOW_PARAM_VERSION). With it, build writes VERSION
+# at the root of the release tree and appends it to public/build.txt (`<sha7> <utc time> <version>`), and push, after the
+# deploy push and only when it changed deploy, creates the GitHub Release v<version> through the REST API (a curl POST,
+# not a git push: the push refspec rule is unchanged), target = the new deploy commit, notes = the PRs merged on main
+# between the deploy's previous release and sha, and the issues they close. Without `version` both behave as before.
+#
 # posv3ci reads the mirror over file:// (group posv3ci, mode 750: primary groups only). posv3git reads posv3ci's output
 # folder (group posv3git, setgid). posv3git never checks out or runs anything it got from posv3ci: it reads a bundle with
 # git, checks the one new commit (parent, exact message, author, ancestry of main) and pushes it.
 #
 # Test-only switches, never set by worker.posv3-build.toml (the worker refuses FLOW_ names in a job's env), and refused
 # unless FLOW_POSV3_REPO_URL is a file:// remote: FLOW_POSV3_REPO_URL, FLOW_POSV3_GIT_USER / _CI_USER (the users the modes
-# must run as), _GIT_ROOT, _CI_ROOT, _OUT, _GIT_HOME, _CI_HOME, _TOKEN_FILE (stands in for the worker's FLOW_GITHUB_TOKEN_FILE), FLOW_POSV3_TEST_PUSH_DEST and FLOW_POSV3_SKIP_MUSL=1 (a glibc
-# rpos-report stands in for the musl one on a host without musl-gcc).
+# must run as), _GIT_ROOT, _CI_ROOT, _OUT, _GIT_HOME, _CI_HOME, _TOKEN_FILE (stands in for the worker's FLOW_GITHUB_TOKEN_FILE), FLOW_POSV3_TEST_PUSH_DEST, FLOW_POSV3_TEST_API (the GitHub API base: a local stub) and
+# FLOW_POSV3_SKIP_MUSL=1 (a glibc rpos-report stands in for the musl one on a host without musl-gcc).
 set -Eeuo pipefail
 
 REPO_URL="${FLOW_POSV3_REPO_URL:-https://github.com/Radiance-Philippines/radiance-pos.git}"
@@ -63,7 +71,7 @@ test_mode=""
 if [[ "$REPO_URL" == file://* ]]; then test_mode=1; fi
 if [[ -z "$test_mode" ]]; then
     for v in FLOW_POSV3_GIT_USER FLOW_POSV3_CI_USER FLOW_POSV3_GIT_ROOT FLOW_POSV3_CI_ROOT FLOW_POSV3_OUT FLOW_POSV3_GIT_HOME \
-        FLOW_POSV3_CI_HOME FLOW_POSV3_TOKEN_FILE FLOW_POSV3_SKIP_MUSL FLOW_POSV3_TEST_PUSH_DEST; do
+        FLOW_POSV3_CI_HOME FLOW_POSV3_TOKEN_FILE FLOW_POSV3_SKIP_MUSL FLOW_POSV3_TEST_PUSH_DEST FLOW_POSV3_TEST_API; do
         [[ -z "${!v:-}" ]] || die "$v is for a test against a file:// remote only"
     done
 fi
@@ -78,12 +86,14 @@ esac
 sha="${FLOW_PARAM_SHA:-}"
 [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || die "sha must be 40 hex characters"
 sha7="${sha:0:7}"
+version="${FLOW_PARAM_VERSION:-}"   # optional: YYYY.MM.DD.N from fetch-release (build and push only)
+[[ -z "$version" || "$version" =~ ^[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[0-9]{1,3}$ ]] || die "version must look like 2026.11.18.1"
 if [[ -z "${FLOW_OUTPUT:-}" && -z "$test_mode" ]]; then die "FLOW_OUTPUT is not set (run this through the Flow worker)"; fi
 
 # lowest priority, once (the worker may already have done it)
 if [[ -z "${FLOW_POSV3_NICED:-}" ]]; then FLOW_POSV3_NICED=1 exec nice -n 19 "$0" "$@"; fi
 
-for c in git flock find nice; do command -v "$c" > /dev/null || die "$c is not installed"; done
+for c in git flock find nice curl; do command -v "$c" > /dev/null || die "$c is not installed"; done
 work=""
 work_out=""
 php_tmp=""
@@ -180,6 +190,84 @@ EOF
         done <<< "$out"
         [[ "$n" -eq 1 ]] || die "git reported $n pushed refs, expected exactly refs/heads/deploy"
     }
+    # The main commit of the release now on deploy (full sha), from the tip's "Release <sha7>:" subject; empty if none.
+    prev_of_deploy() {
+        local last
+        m rev-parse -q --verify refs/heads/deploy > /dev/null || return 0
+        last="$(m log -1 --format=%s refs/heads/deploy | sed -nE 's/^Release ([0-9a-f]{7,40}):.*/\1/p')"
+        [[ -n "$last" ]] || return 0
+        m rev-parse -q --verify "$last^{commit}" 2> /dev/null || true
+    }
+    # YYYY.MM.DD.N: today's date in Asia/Manila (UTC+8, no DST, so no tzdata needed) and 1 + the highest N among the
+    # remote tags vYYYY.MM.DD.* (peeled lines and non-numeric tails are ignored).
+    next_version() {
+        local day tags ref rest max=0 rc=0
+        day="$(date -u -d '+8 hours' +%Y.%m.%d)"
+        tags="$(m ls-remote -q --tags origin "refs/tags/v$day.*")" || rc=$?
+        [[ "$rc" -eq 0 ]] || die "cannot read the tags of $REPO_URL (git ls-remote exit $rc)"
+        while read -r _ ref; do
+            rest="${ref#refs/tags/v"$day".}"
+            [[ "$rest" != "$ref" && "$rest" =~ ^[0-9]{1,3}$ ]] || continue
+            [[ $((10#$rest)) -le "$max" ]] || max=$((10#$rest))
+        done <<< "$tags"
+        [[ "$max" -lt 999 ]] || die "v$day.999 exists: no version number left for today"
+        echo "$day.$((max + 1))"
+    }
+    json_str() {   # the inside of a JSON string: control characters dropped but tab, newline and return; then escaped
+        local s
+        s="$(printf '%s' "$1" | tr -d '\000-\010\013\014\016-\037')"
+        s="${s//\\/\\\\}"; s="${s//\"/\\\"}"; s="${s//$'\n'/\\n}"; s="${s//$'\t'/\\t}"; s="${s//$'\r'/\\r}"
+        printf '%s' "$s"
+    }
+    # The release notes: "Built from <sha7> (main)", one line per PR merged on main's first-parent history in (prev, sha]
+    # ("Merge pull request #N from ..." plus the PR title, the merge commit's first body line; a squash "Title (#N)" too),
+    # then "Closes #n" for every closes|fixes|resolves #n in the commits of that range. deploy/ribs02/
+    # posv3-backfill-releases.sh carries the same function (the harness compares the two).
+    release_notes() {   # <sha> <prev sha or empty>
+        local s="$1" prev="$2" rec subj body title lines="" issues n
+        printf 'Built from %s (main)\n' "${s:0:7}"
+        [[ -n "$prev" ]] || return 0
+        while IFS= read -r -d $'\x1e' rec; do
+            rec="${rec#$'\n'}"
+            subj="${rec%%$'\x1f'*}"; body="${rec#*$'\x1f'}"
+            title="$(sed -n '/./{p;q}' <<< "$body")"
+            if [[ "$subj" =~ ^Merge\ pull\ request\ \#([0-9]+)\ from\ (.*)$ ]]; then
+                lines+="- #${BASH_REMATCH[1]} ${title:-${BASH_REMATCH[2]}}"$'\n'
+            elif [[ "$subj" =~ ^(.*)\ \(\#([0-9]+)\)$ ]]; then
+                lines+="- #${BASH_REMATCH[2]} ${BASH_REMATCH[1]}"$'\n'
+            fi
+        done < <(m log --first-parent --reverse --format='%s%x1f%b%x1e' "$prev..$s")
+        [[ -z "$lines" ]] || printf '\n%s' "$lines"
+        issues="$(m log --format=%B "$prev..$s" | grep -ioE '\b(close[sd]?|fix(es|ed)?|resolve[sd]?)[: ]+#[0-9]+' | grep -oE '[0-9]+$' | sort -un || true)"
+        if [[ -n "$issues" ]]; then
+            printf '\n'
+            while read -r n; do printf 'Closes #%s\n' "$n"; done <<< "$issues"
+        fi
+    }
+    # POST /repos/Radiance-Philippines/radiance-pos/releases: tag v<version> at the new deploy commit. The token goes to
+    # curl through its config on stdin (-K -), never argv or env. Deploy is already pushed when this runs.
+    create_release() {   # <deploy commit> <prev sha or empty>
+        local commit="$1" prev="$2" tag="v$version" api="https://api.github.com" notes json code url
+        [[ -z "$test_mode" || -z "${FLOW_POSV3_TEST_API:-}" ]] || api="$FLOW_POSV3_TEST_API"
+        [[ -s "$TOKEN_FILE" ]] || die "no GitHub token for this job: deploy is already pushed (${commit:0:7}) but $tag has no release"
+        notes="$(release_notes "$sha" "$prev")"
+        json="{\"tag_name\":\"$(json_str "$tag")\",\"target_commitish\":\"$commit\",\"name\":\"$(json_str "POS v3 $version")\",\"body\":\"$(json_str "$notes")\"}"
+        printf '%s' "$json" > "$work/release.json"
+        code="$(printf 'header = "Authorization: Bearer %s"\n' "$(tr -d '[:space:]' < "$TOKEN_FILE")" \
+            | curl -sS -K - -X POST --max-time 60 -A radiance-flow -H 'Accept: application/vnd.github+json' \
+                -H 'X-GitHub-Api-Version: 2026-03-10' -H 'Content-Type: application/json' --data-binary "@$work/release.json" \
+                -o "$work/release.resp" -w '%{http_code}' "$api/repos/Radiance-Philippines/radiance-pos/releases")" \
+            || die "could not reach the GitHub API: deploy is already pushed (${commit:0:7}) but $tag has no release"
+        if [[ "$code" == 422 ]] && grep -Eq '"code": *"already_exists"' "$work/release.resp"; then
+            die "$tag already exists: deploy is already pushed (${commit:0:7}), no release was created"
+        fi
+        [[ "$code" == 201 ]] || die "GitHub answered $code creating $tag (deploy is already pushed, ${commit:0:7}): $(head -c 300 "$work/release.resp" | tr '\n' ' ')"
+        url="$(grep -oE '"html_url": *"[^"]*"' "$work/release.resp" | head -n1 | sed -E 's/.*: *"(.*)"/\1/' || true)"
+        [[ -n "$url" ]] || url="https://github.com/Radiance-Philippines/radiance-pos/releases/tag/$tag"
+        echo "› created release $tag: $url"
+        out_line "version=$version"
+        out_line "release_url=$url"
+    }
     # fetch main in full and deploy at depth 1 (or drop the local deploy ref when origin has none)
     fetch_main_and_deploy() {
         local rc=0
@@ -222,6 +310,10 @@ EOF
                 m update-ref -d "refs/flow/skip/$sha" 2> /dev/null || true
                 out_line "skip=false"
             fi
+            new_version="$(next_version)"
+            out_line "version=$new_version"
+            out_line "prev_sha=$(prev_of_deploy)"
+            echo "› next version: $new_version"
             m gc --auto -q
             echo "› mirror has ${sha7} (main) and the deploy tip"
             ;;
@@ -230,6 +322,7 @@ EOF
             [[ -r "$status" ]] || die "no build result for ${sha7} in $OUT_DIR"
             fetch_main_and_deploy
             tip="$(m rev-parse -q --verify refs/heads/deploy || true)"
+            prev_sha="$(prev_of_deploy)"   # the release this one follows, for the notes
             if grep -qx 'changed=false' "$status"; then
                 echo "› the build changed nothing for ${sha7}: nothing to push"
                 out_line "release_commit=${tip:-none}"
@@ -282,6 +375,10 @@ EOF
             out_line "release_commit=$cand"
             out_line "rel_sha7=$sha7"
             out_line "changed=true"
+            if [[ -n "$version" ]]; then
+                say "Create the GitHub Release v$version"
+                create_release "$cand" "$prev_sha"
+            fi
             ;;
     esac
     exit 0
@@ -459,6 +556,11 @@ shopt -u nullglob
 node_modules/.bin/esbuild "$out"/public/css/rpos*.css --minify --target=chrome99 --log-level=warning --outdir="$work/min/css"
 cp "$work"/min/css/*.css "$out/public/css/"
 printf '%s %s\n' "${sha:0:7}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$out/public/build.txt"
+if [[ -n "$version" ]]; then
+    # the version (fetch-release works it out): VERSION at the tree's root, and the third field of build.txt
+    printf '%s\n' "$version" > "$out/VERSION"
+    printf '%s %s %s\n' "${sha:0:7}" "$(cut -d' ' -f2 "$out/public/build.txt")" "$version" > "$out/public/build.txt"
+fi
 # the built-in VAT-exempt list made searchable once, here, instead of in every Items request (#330)
 php "$out/tools/vat-exempt-index.php"
 # every static file versioned by its content (rpos_asset reads public/asset-hashes.php; the CSS's url()s too) and
@@ -469,6 +571,7 @@ for f in public/boot.php public/index.php engine/ignition.php modules/guard/Guar
     public/images/.htaccess public/fonts/.htaccess; do
     [[ -e "$out/$f" ]] || die "the release tree has no $f"
 done
+[[ -z "$version" || "$(cat "$out/VERSION")" == "$version" ]] || die "the release tree's VERSION is not $version"
 
 say "Release commit on the deploy tip"
 if [[ -n "$tip" ]]; then
@@ -504,3 +607,4 @@ echo "› bundle $OUT_DIR/$sha.bundle"
 out_line "changed=true"
 out_line "rel_sha7=$sha7"
 out_line "candidate=$release_commit"
+[[ -z "$version" ]] || out_line "version=$version"

@@ -64,6 +64,18 @@ fn worker_jobs() -> Vec<(String, String, String)> {
         .collect()
 }
 
+/// The typed params of a worker job: name -> (pattern, required).
+fn worker_params(job: &str) -> std::collections::BTreeMap<String, (String, bool)> {
+    let v: toml::Value = toml::from_str(WORKER).unwrap();
+    let j = v["job"].as_array().unwrap().iter().find(|j| j["name"].as_str() == Some(job)).unwrap_or_else(|| panic!("no job {job}"));
+    j["params"]
+        .as_table()
+        .unwrap()
+        .iter()
+        .map(|(k, p)| (k.clone(), (p["pattern"].as_str().unwrap().to_owned(), p["required"].as_bool().unwrap())))
+        .collect()
+}
+
 #[test]
 fn ci_pipeline_is_valid_and_runs_on_every_branch_push() {
     let def = load(CI);
@@ -106,6 +118,16 @@ fn release_pipeline_is_valid_and_runs_on_main_only() {
         assert_eq!(s.with["sha"], "${{ source.sha }}");
         assert!(uniques.insert(s.unique.clone().unwrap()), "unique is per step and sha");
     }
+    // the version (radiance-flow#32): fetch works it out, build and push take it; fetch itself takes only the sha
+    assert_eq!(def.steps["fetch"].with.keys().collect::<Vec<_>>(), ["sha"]);
+    for id in ["build", "push"] {
+        assert_eq!(def.steps[id].with["version"], "${{ steps.fetch.outputs.version }}", "{id} gets the version from fetch");
+    }
+    let params = worker_params("posv3.build");
+    let (pattern, required) = &params["version"];
+    assert!(!required, "version stays optional: a build without it is the old build");
+    assert_eq!(pattern, r"^[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[0-9]{1,3}$");
+    assert_eq!(worker_params("posv3.push")["version"], params["version"], "build and push declare the same version param");
     // the write token only for the push; none for the build, which runs the repo's code
     assert_eq!(token_levels(RELEASE), [("fetch".to_owned(), "read".to_owned()), ("push".to_owned(), "write".to_owned())]);
 }
@@ -128,6 +150,14 @@ fn pipelines_and_worker_jobs_agree() {
             let job = jobs.iter().find(|j| j.0 == s.job).unwrap_or_else(|| panic!("worker has no job {}", s.job));
             let asked = levels.iter().find(|l| &l.0 == id).map_or("", |l| l.1.as_str());
             assert_eq!(asked, job.2, "step {id}: the step asks for the level the job may get, no more");
+            // every `with` key is a typed param of the job, and every required param is given
+            let params = worker_params(&s.job);
+            for k in s.with.keys() {
+                assert!(params.contains_key(k), "step {id}: `with.{k}` is not a param of {}", s.job);
+            }
+            for (k, (_, required)) in &params {
+                assert!(!required || s.with.contains_key(k), "step {id}: required param {k} of {} is not given", s.job);
+            }
         }
     }
 }

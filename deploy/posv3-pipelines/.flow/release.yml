@@ -5,10 +5,12 @@
 #
 # Three steps, two users. The one that touches GitHub never runs repo code and the one that runs repo code never touches
 # GitHub:
-#   fetch  (posv3git, read token)   main and the deploy tip into a mirror; the sha must be on main
+#   fetch  (posv3git, read token)   main and the deploy tip into a mirror; the sha must be on main; works out the
+#                                   version YYYY.MM.DD.N (radiance-flow#32), which build and push take as `version`
 #   build  (posv3ci, no token)      report engine, checks, release tree, the commit in a bundle (it cannot push)
 #   push   (posv3git, write token)  checks the bundle (one commit on the deploy tip, exact message, author, sha on main)
-#                                   and pushes it to refs/heads/deploy, fast-forward only, nothing else
+#                                   and pushes it to refs/heads/deploy, fast-forward only, nothing else; then creates the
+#                                   GitHub Release v<version> through the REST API (outputs release_url)
 # The write token exists only for the push step, on a run from the default branch.
 #
 # Pushes queue and never run twice at once: build takes a lock on ribs02, so a second push waits for the first. `unique`
@@ -35,7 +37,7 @@ steps:
     job: posv3.build
     queue: ribs
     runs_on: [ribs02]
-    with: { sha: "${{ source.sha }}" }
+    with: { sha: "${{ source.sha }}", version: "${{ steps.fetch.outputs.version }}" }
     unique: "posv3-release-build-${{ source.sha }}"
     timeout: 2700
     retries: 0
@@ -44,11 +46,12 @@ steps:
     job: posv3.push
     queue: ribs
     runs_on: [ribs02]
-    with: { sha: "${{ source.sha }}" }
+    with: { sha: "${{ source.sha }}", version: "${{ steps.fetch.outputs.version }}" }
     github_token: write
     unique: "posv3-release-push-${{ source.sha }}"
     timeout: 600
     retries: 0
 outputs:
+  version: ${{ steps.fetch.outputs.version }}
   release_commit: ${{ steps.push.outputs.release_commit }}
   rel_sha7: ${{ steps.push.outputs.rel_sha7 }}

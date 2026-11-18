@@ -87,3 +87,44 @@ the hook) so Flow stops building too. The workflows are untouched by this change
 different folders and the remote is a local bare repo (`POS_SRC=<radiance-pos clone> D=<scratch> PHPUNIT=<phar>`). The
 `FLOW_POSV3_*` overrides it uses are refused unless the remote is `file://`, and the worker cannot set them (`FLOW_` names are
 refused in a job's env). `FLOW_POSV3_SKIP_MUSL=1` builds a glibc stand-in on a host without musl-gcc.
+
+## Version, tag and GitHub Release (radiance-flow#32)
+Every main build gets a version `YYYY.MM.DD.N`, a git tag `v<version>` and a GitHub Release on radiance-pos.
+- **The version.** `fetch-release` takes today's date in Asia/Manila (UTC+8, no DST) and `N = 1 + the highest N` among the remote
+  tags `refs/tags/vYYYY.MM.DD.*` (`git ls-remote --tags origin`; peeled lines and non-numeric tails are ignored). Outputs
+  `version=` and `prev_sha=` (the full main sha of the release now on deploy, from the tip's `Release <sha7>:` subject, resolved in
+  the mirror; empty if none). `release.yml` passes `version: "${{ steps.fetch.outputs.version }}"` to `build` and `push`. Both jobs
+  declare it as an optional param (`^[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[0-9]{1,3}$`, `FLOW_PARAM_VERSION`): without it they behave
+  exactly as before.
+- **In the build.** `build` writes `VERSION` (one line) at the root of the release tree and `public/build.txt` becomes
+  `<sha7> <utc time> <version>`.
+- **The Release.** After the deploy push, and only when it changed deploy, `push` calls
+  `POST /repos/Radiance-Philippines/radiance-pos/releases` with `tag_name: v<version>`, `target_commitish: <the new deploy commit>`,
+  `name: "POS v3 <version>"` and the notes. It is a curl call, not a git push: the refspec rule above is unchanged (only
+  `refs/heads/deploy`; the harness checks that no git tag appears). The token is read from `$FLOW_GITHUB_TOKEN_FILE` and goes to
+  curl through its config on stdin (`curl -K -`), never argv or env; headers `User-Agent: radiance-flow` and
+  `X-GitHub-Api-Version: 2026-03-10`. Outputs `version=` and `release_url=`. If the tag exists (422 `already_exists`) the job fails
+  with `v<version> already exists: deploy is already pushed (<sha7>), no release was created`. Two builds of one burst can be
+  given the same N by `fetch-release` (the fetches run before the builds): the second one then fails this way after its deploy
+  push; run the pipeline again to get the next number.
+- **The notes.** `Built from <sha7> (main)`, then one line per PR merged on main's first-parent history between the previous
+  release's main commit (`prev_sha`, exclusive) and the built sha (inclusive): `- #N <title>` from the merge commit's
+  `Merge pull request #N from ...` subject and the first line of its body (a squash subject `Title (#N)` also counts), then one
+  `Closes #n` line for every `closes|fixes|resolves #n` in the commits of that range. No previous release: only the first line.
+- **Backfill (once, by hand).** `deploy/ribs02/posv3-backfill-releases.sh [--dry-run] [--repo <clone>] --token-file <file>` reads
+  `<version> <deploy_commit> <main_sha> <prev_main_sha|->` lines on stdin, resolves the full shas with git and creates the same
+  Releases with the same notes (same functions; the harness compares the two request bodies byte for byte). `--dry-run` prints each
+  request and sends nothing. The four builds of 2026-11-18, oldest first, from a radiance-pos clone with `origin/main` and
+  `origin/deploy` fetched:
+  ```
+  2026.11.18.1 2120a9b fa692e9 -
+  2026.11.18.2 6db7256 81ef22f fa692e9
+  2026.11.18.3 177c509 31d7ecb 81ef22f
+  2026.11.18.4 f8e289e 1a25279 31d7ecb
+  ```
+  Run it with `--dry-run` first. A tag that exists is reported and skipped; the exit status is 1 if any line failed. Needs a token
+  that may create releases on radiance-pos; it is not part of the worker install and is never run by a job.
+- **Tests.** `test-flow-posv3-build.sh release` computes the version from fake tags and checks `VERSION`, `build.txt`, the request
+  (a local stub, `FLOW_POSV3_TEST_API`, honoured only for a `file://` remote) and the PR lines against git; `guards` checks that a
+  push without a version makes no request, a bad version is refused, and a 422 is refused clearly; `notes` checks the backfill
+  script on a synthetic repo with known merges and its POST against the stub.

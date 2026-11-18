@@ -485,7 +485,13 @@ mod tests {
         let timeouts: Vec<u64> = c.jobs.iter().map(|j| j.timeout).collect();
         assert_eq!(timeouts, [600, 1800, 600, 2700, 600]);
         for j in &c.jobs {
-            assert_eq!(j.params.keys().collect::<Vec<_>>(), ["sha"], "{}: only the sha parameter", j.name);
+            // the sha, and (radiance-flow#32) the optional version on the two jobs that make the release
+            let want: &[&str] = if j.name == "posv3.build" || j.name == "posv3.push" { &["sha", "version"] } else { &["sha"] };
+            assert_eq!(j.params.keys().map(String::as_str).collect::<Vec<_>>(), want, "{}: its parameters", j.name);
+            if let Some(v) = j.params.get("version") {
+                assert!(!v.required, "{}: version is optional", j.name);
+                assert_eq!(v.pattern.as_deref(), Some(r"^[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[0-9]{1,3}$"));
+            }
             assert_eq!(j.env.contains_key("POSV3_PHPUNIT_PHAR"), j.user == "posv3ci", "{}: the phar path is for the jobs that run PHPUnit", j.name);
         }
         // appended to the other ribs02 job files, as the real worker.toml is: the names stay unique
