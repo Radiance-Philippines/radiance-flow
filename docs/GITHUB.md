@@ -60,6 +60,11 @@ once it runs, `completed` with `success`, `failure` or `cancelled`, an output ti
 `details_url` to the run in Flow. Each rung is posted once (table `gh_check_runs`), retried after 5 and 30 minutes
 if GitHub is down, and swept after a restart. A repo the App does not cover keeps commit statuses (PR runs only).
 
+## Which branch saves a pipeline (radiance-flow#33)
+
+A pipeline's saved definition comes from the default branch only; other branches run their own copy without saving
+it. A push to a feature branch therefore never changes what a manual run uses (see docs/STEPS.md, "Repo pipelines").
+
 ## Tokens in steps
 
 `uses: checkout` renders `${{ secrets.github }}`. Flow now also gives every run `${{ secrets.github_app }}`: the
