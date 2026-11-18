@@ -315,7 +315,7 @@ function Alerts({ alerts }: { alerts: Alert[] }) {
                 </ul>
             )}
             <Dialog open={all} onOpenChange={setAll}>
-                <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-[min(64rem,calc(100vw-2rem))]">
+                <DialogContent className="scroll-thin max-h-[90vh] overflow-y-auto sm:max-w-[min(64rem,calc(100vw-2rem))]">
                     <DialogHeader>
                         <DialogTitle>All open alerts</DialogTitle>
                         <DialogDescription>

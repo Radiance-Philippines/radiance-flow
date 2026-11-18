@@ -146,7 +146,7 @@ function StepPanel({ run, step }: { run: Run; step: StepRun }) {
             {step.jobId && <JobLog id={step.jobId} />}
             {step.jobId && (
                 <Sheet open={job} onOpenChange={setJob}>
-                    <SheetContent className="w-full overflow-y-auto sm:max-w-xl">
+                    <SheetContent className="scroll-thin w-full overflow-y-auto sm:max-w-xl">
                         <SheetHeader>
                             <SheetTitle>Job of {step.key}</SheetTitle>
                             <SheetDescription>
@@ -289,14 +289,14 @@ function View({ run }: { run: Run }) {
                 </p>
             ) : (
                 <div
-                    className="grid gap-4 lg:h-[calc(100dvh-20rem)] lg:min-h-[28rem] lg:grid-cols-[minmax(0,1.15fr)_minmax(0,1fr)]"
+                    className="grid gap-4 lg:grid-cols-[minmax(0,1.15fr)_minmax(0,1fr)] lg:items-start"
                     data-test="run-split"
                 >
                     <div
-                        className="order-2 flex min-h-0 flex-col gap-2 lg:order-1"
+                        className="order-2 flex min-h-0 flex-col gap-2 lg:sticky lg:top-4 lg:order-1 lg:self-start"
                         data-test="run-graph-col"
                     >
-                        <div className="h-[22rem] min-h-0 lg:h-auto lg:flex-1">
+                        <div className="h-[22rem] min-h-0 lg:h-[calc(100dvh-2rem)] lg:max-h-[56rem] lg:min-h-[24rem]">
                             <RunCanvas
                                 steps={steps}
                                 picked={picked}
@@ -305,7 +305,7 @@ function View({ run }: { run: Run }) {
                         </div>
                     </div>
                     <div
-                        className="order-1 flex min-h-0 flex-col gap-3 lg:order-2 lg:overflow-y-auto lg:pr-1"
+                        className="order-1 flex min-h-0 flex-col gap-3 lg:order-2"
                         data-test="run-detail-col"
                     >
                         <RunHistory

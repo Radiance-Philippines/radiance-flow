@@ -155,7 +155,7 @@ function FacetItems({ facet }: { facet: ColumnFacet }) {
                     />
                 </div>
             )}
-            <div className="max-h-64 overflow-y-auto">
+            <div className="scroll-thin max-h-64 overflow-y-auto">
                 <DropdownMenuRadioGroup
                     value={facet.value}
                     onValueChange={facet.onChange}

@@ -180,7 +180,7 @@ export default function FlowJobs({
                 open={open !== null}
                 onOpenChange={(o) => !o && setOpen(null)}
             >
-                <SheetContent className="w-full overflow-y-auto sm:max-w-xl">
+                <SheetContent className="scroll-thin w-full overflow-y-auto sm:max-w-xl">
                     <SheetHeader>
                         <SheetTitle>{open?.spec?.name ?? 'Job'}</SheetTitle>
                         <SheetDescription>

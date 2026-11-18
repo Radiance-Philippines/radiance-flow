@@ -272,7 +272,7 @@ export function AlertSheet({
 
     return (
         <Sheet open={id !== null} onOpenChange={(o) => !o && onClose()}>
-            <SheetContent className="w-full overflow-y-auto sm:max-w-xl">
+            <SheetContent className="scroll-thin w-full overflow-y-auto sm:max-w-xl">
                 <SheetHeader>
                     <SheetTitle className="flex items-center gap-2">{alert ? <AlertKind kind={alert.kind} /> : 'Alert'}</SheetTitle>
                     <SheetDescription>

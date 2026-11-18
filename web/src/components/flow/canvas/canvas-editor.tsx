@@ -541,8 +541,8 @@ function Editor({
                             side={narrow ? 'bottom' : 'left'}
                             className={
                                 narrow
-                                    ? 'max-h-[85vh] overflow-y-auto rounded-t-2xl'
-                                    : 'w-72 overflow-y-auto'
+                                    ? 'scroll-thin max-h-[85vh] overflow-y-auto rounded-t-2xl'
+                                    : 'scroll-thin w-72 overflow-y-auto'
                             }
                             data-test="add-sheet"
                         >

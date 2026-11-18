@@ -171,7 +171,7 @@ export function PipelineWizard({
 
     return (
         <Dialog open={open} onOpenChange={onOpenChange}>
-            <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-2xl">
+            <DialogContent className="scroll-thin max-h-[90vh] overflow-y-auto sm:max-w-2xl">
                 <DialogHeader>
                     <DialogTitle>Write a pipeline step by step</DialogTitle>
                     <DialogDescription>
@@ -560,7 +560,7 @@ export function PipelineWizard({
                             the editor.
                         </p>
                         <pre
-                            className="max-h-72 overflow-auto rounded-lg border bg-muted/60 p-3 font-mono text-xs"
+                            className="scroll-thin max-h-72 overflow-auto rounded-lg border bg-muted/60 p-3 font-mono text-xs"
                             data-test="wizard-yaml"
                         >
                             {yaml}

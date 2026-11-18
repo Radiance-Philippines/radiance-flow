@@ -1513,7 +1513,7 @@ export function DataTable<T>(props: DataTableProps<T>) {
                             containerRef={scroller}
                             containerClassName={cn(
                                 pinned &&
-                                    'max-h-[calc(100svh-14rem)] min-h-64 overflow-auto overscroll-x-contain',
+                                    'scroll-thin max-h-[calc(100svh-14rem)] min-h-64 overflow-auto overscroll-x-contain',
                             )}
                         >
                             <TableHeader className="bg-muted/40">

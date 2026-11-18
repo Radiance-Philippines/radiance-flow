@@ -258,7 +258,7 @@ export default function FlowRunner({
                 open={open !== null}
                 onOpenChange={(o) => !o && setOpen(null)}
             >
-                <SheetContent className="w-full overflow-y-auto sm:max-w-xl">
+                <SheetContent className="scroll-thin w-full overflow-y-auto sm:max-w-xl">
                     <SheetHeader>
                         <SheetTitle>{open?.spec?.name}</SheetTitle>
                         <SheetDescription>Job details.</SheetDescription>

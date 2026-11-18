@@ -98,6 +98,7 @@
     --sidebar-ring: oklch(0.87 0 0);
     /* the Servers orange used as text: #f38a35 is 2.47:1 on white, this is 5:1 (the dark theme keeps the brand orange) */
     --orange-ink: #b2530a;
+    color-scheme: light;
 }
 
 .dark {
@@ -134,6 +135,13 @@
     --sidebar-border: oklch(0.269 0 0);
     --sidebar-ring: oklch(0.439 0 0);
     --orange-ink: #f38a35;
+    color-scheme: dark;
+}
+
+/* inner scroll areas (sheets, dialogs, palette, pickers, log terminals): thin scrollbars in the theme's own colours */
+@utility scroll-thin {
+    scrollbar-width: thin;
+    scrollbar-color: var(--ring) transparent;
 }
 
 @layer base {

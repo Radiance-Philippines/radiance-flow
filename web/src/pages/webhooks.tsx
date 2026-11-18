@@ -793,7 +793,7 @@ export default function FlowWebhooks({
                 open={dialog !== null}
                 onOpenChange={(o) => !o && setDialog(null)}
             >
-                <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-xl">
+                <DialogContent className="scroll-thin max-h-[90vh] overflow-y-auto sm:max-w-xl">
                     <DialogHeader>
                         <DialogTitle>
                             {dialog === 'hook'

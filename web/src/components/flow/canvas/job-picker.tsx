@@ -109,7 +109,7 @@ export function JobPicker({
                             id={list}
                             role="listbox"
                             aria-label="Jobs the runners take"
-                            className="mt-2 flex max-h-72 flex-col gap-1 overflow-y-auto"
+                            className="scroll-thin mt-2 flex max-h-72 flex-col gap-1 overflow-y-auto"
                         >
                             {source.status === 'loading' && (
                                 <li aria-busy className="flex flex-col gap-1.5 p-1">

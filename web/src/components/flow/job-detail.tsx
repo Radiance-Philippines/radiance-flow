@@ -181,7 +181,7 @@ export function Mono({
                       }
                     : undefined
             }
-            className={`max-h-72 overflow-auto rounded-lg border bg-muted/60 p-3 font-mono text-xs leading-relaxed break-words whitespace-pre-wrap ${className}`}
+            className={`scroll-thin max-h-72 overflow-auto rounded-lg border bg-muted/60 p-3 font-mono text-xs leading-relaxed break-words whitespace-pre-wrap ${className}`}
         >
             {children}
         </pre>
