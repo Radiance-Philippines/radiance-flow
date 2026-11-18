@@ -5,7 +5,10 @@ import {
     ArrowRight,
     CalendarClock,
     Check,
+    Clock,
+    GitCommitHorizontal,
     History,
+    List,
     Pencil,
     Play,
     Plus,
@@ -13,6 +16,7 @@ import {
     X,
 } from 'lucide-react';
 import { useState } from 'react';
+import { useSearchParams } from 'react-router';
 import { DataTable } from '@/components/data-table';
 import {
     ConfirmDialog,
@@ -26,6 +30,7 @@ import {
 } from '@/components/flow/flow-ui';
 import type { Answer, Fire, Paged, Schedule } from '@/components/flow/types';
 import { isError } from '@/components/flow/types';
+import { DEFAULT_WINDOW, ScheduleTimeline, WINDOWS, span } from '@/components/flow/schedule-timeline';
 import { Field, FieldError, StepRail } from '@/components/network-ui';
 import { Button } from '@/components/ui/button';
 import {
@@ -45,6 +50,7 @@ import {
 } from '@/components/ui/select';
 import { Switch } from '@/components/ui/switch';
 import { Textarea } from '@/components/ui/textarea';
+import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
 import { OWNER_ONLY_REASON } from '@/hooks/use-is-owner';
 import { Link } from '@/components/link';
 import { fireOutcome } from '@/lib/words';
@@ -463,6 +469,22 @@ export default function FlowSchedules({
     history?: Answer<Paged<Fire>> | null;
 }) {
     const owner = useOwner();
+    const [search, setSearch] = useSearchParams();
+    // Timeline first (owner, 2026-11-18); a link to one schedule's history (?history=) lands on the list that holds it
+    const view = (search.get('view') ?? (selected ? 'list' : 'timeline')) === 'list' ? 'list' : 'timeline';
+    const windowS = WINDOWS.includes(Number(search.get('window'))) ? Number(search.get('window')) : DEFAULT_WINDOW;
+    const notch = WINDOWS.indexOf(windowS);
+    const setParam = (key: string, value: string) =>
+        setSearch(
+            (cur) => {
+                const next = new URLSearchParams(cur);
+
+                next.set(key, value);
+
+                return next;
+            },
+            { replace: true, preventScrollReset: true },
+        );
     const [edit, setEdit] = useState<Form | null | 'new'>(null);
     const [drop, setDrop] = useState<Schedule | null>(null);
     const reason = owner ? undefined : OWNER_ONLY_REASON;
@@ -656,7 +678,61 @@ export default function FlowSchedules({
                 </Button>
             }
         >
-            {isError(schedules) ? (
+            <div className="flex flex-wrap items-end gap-x-6 gap-y-3" data-testid="schedule-toolbar">
+                <ToggleGroup
+                    type="single"
+                    value={view}
+                    onValueChange={(v) => v && setParam('view', v)}
+                    variant="outline"
+                    size="sm"
+                    aria-label="View"
+                    data-testid="schedule-view"
+                >
+                    <ToggleGroupItem value="timeline" aria-label="Timeline view">
+                        <GitCommitHorizontal className="size-4" /> Timeline
+                    </ToggleGroupItem>
+                    <ToggleGroupItem value="list" aria-label="List view">
+                        <List className="size-4" /> List
+                    </ToggleGroupItem>
+                </ToggleGroup>
+                {view === 'timeline' && (
+                    <div className="flex min-w-48 max-w-md flex-1 flex-col gap-1">
+                        <div className="flex items-center justify-between text-xs text-muted-foreground">
+                            <label htmlFor="schedule-window" className="flex items-center gap-1.5">
+                                <Clock className="size-3.5" /> Window
+                            </label>
+                            <span className="font-medium text-foreground tabular-nums">±{span(windowS)}</span>
+                        </div>
+                        <input
+                            id="schedule-window"
+                            type="range"
+                            min={0}
+                            max={WINDOWS.length - 1}
+                            step={1}
+                            value={notch}
+                            list="schedule-window-notches"
+                            aria-label="Window either side of now"
+                            aria-valuetext={`${span(windowS)} either side of now`}
+                            data-testid="schedule-window"
+                            className="h-2 w-full cursor-pointer accent-primary"
+                            onChange={(e) => setParam('window', String(WINDOWS[Number(e.target.value)]))}
+                        />
+                        <datalist id="schedule-window-notches">
+                            {WINDOWS.map((_, i) => (
+                                <option key={i} value={i} />
+                            ))}
+                        </datalist>
+                        <div className="flex justify-between text-[10px] text-muted-foreground">
+                            <span>{span(WINDOWS[0])}</span>
+                            <span>{span(WINDOWS[WINDOWS.length - 1])}</span>
+                        </div>
+                    </div>
+                )}
+            </div>
+
+            {view === 'timeline' ? (
+                <ScheduleTimeline windowS={windowS} canChange={owner} onNew={() => setEdit('new')} />
+            ) : isError(schedules) ? (
                 <Unavailable answer={schedules} />
             ) : (
                 <DataTable
