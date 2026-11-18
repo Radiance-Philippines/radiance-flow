@@ -101,6 +101,20 @@ fn gh(e: radiance_flow_ghclient::Error) -> Error {
     Error::Unavailable(e.to_string())
 }
 
+/// A GitHub answer that is not a success, as an error: `Unavailable` when waiting can help (5xx, 429, or a 403 that is a
+/// rate limit: `retry-after`, no requests remaining, or a message that says so), `Denied` for the rest (401, 403, 404,
+/// 422 and other 4xx), which will answer the same next time.
+fn status_error(res: &radiance_flow_ghclient::Resp, what: &str) -> Error {
+    let message = res.message().to_ascii_lowercase();
+    let limited = res.status == 429
+        || (res.status == 403 && (res.header("retry-after").is_some() || res.header("x-ratelimit-remaining") == Some("0") || message.contains("rate limit")));
+    if res.status >= 500 || limited {
+        Error::Unavailable(format!("GitHub {}: {what}", res.status))
+    } else {
+        Error::Denied(format!("GitHub {}: {what}", res.status))
+    }
+}
+
 fn org_ok(org: &str) -> bool {
     !org.is_empty() && org.len() <= 39 && org.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
@@ -345,7 +359,7 @@ impl GhApp {
             return Ok(None);
         }
         if !res.ok() {
-            return Err(Error::Unavailable(format!("GitHub {}: looking up the installation of {repo}", res.status)));
+            return Err(status_error(&res, &format!("looking up the installation of {repo}")));
         }
         #[derive(Deserialize)]
         struct Inst {
@@ -412,7 +426,7 @@ impl GhApp {
             .await
             .map_err(gh)?;
         if !res.ok() {
-            return Err(Error::Unavailable(format!("GitHub {}: making a {level} token for {repo}", res.status)));
+            return Err(status_error(&res, &format!("making a {level} token for {repo}")));
         }
         #[derive(Deserialize)]
         struct Minted {

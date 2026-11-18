@@ -12,7 +12,7 @@
 use std::sync::Arc;
 
 use base64::Engine as _;
-use radiance_flow_core::{CheckFuture, CheckPoster, CheckRun, CommitStatus, Error, PostFuture, RepoTokens, Result, ScopedFuture, StatusPoster, TokenFuture};
+use radiance_flow_core::{CheckFuture, CheckPoster, CheckRun, CommitStatus, Error, PostFuture, RepoTokens, Result, ScopedError, ScopedFuture, StatusPoster, TokenFuture};
 use radiance_flow_ghclient::{Cred, GhClient, Pacing, RateLimit, Req, Resp};
 use serde::Deserialize;
 
@@ -153,9 +153,10 @@ impl GitHub {
         Ok(self.tokens_for(repo).await?.remove(0))
     }
 
-    /// The App's installation token for `repo` only (steps use it; never the personal token).
+    /// The App's token for `repo` that steps use: that repo alone, `contents: read` (never the full installation token,
+    /// never the personal token).
     pub async fn app_token(&self, repo: &str) -> Option<String> {
-        self.app.as_ref()?.token_for_repo(repo).await.ok().flatten()
+        self.app.as_ref()?.scoped_token_for_repo(repo, "read").await.ok().flatten()
     }
 
     #[doc(hidden)]
@@ -470,12 +471,16 @@ impl RepoTokens for GitHub {
 
     fn scoped<'a>(&'a self, repo: &'a str, level: &'a str) -> ScopedFuture<'a> {
         Box::pin(async move {
-            let none = || format!("no GitHub App installation covers {repo}");
+            let none = || ScopedError::permanent(format!("no GitHub App installation covers {repo}"));
             let Some(app) = self.app.as_ref() else { return Err(none()) };
             match app.scoped_token_for_repo(repo, level).await {
                 Ok(Some(t)) => Ok(t),
                 Ok(None) => Err(none()),
-                Err(e) => Err(format!("could not make a GitHub {level} token for {repo}: {e}")),
+                Err(e) => {
+                    let message = format!("could not make a GitHub {level} token for {repo}: {e}");
+                    // only what can pass (network, 5xx, 429, a rate limit) is retried
+                    Err(if matches!(e, Error::Unavailable(_)) { ScopedError::transient(message) } else { ScopedError::permanent(message) })
+                }
             }
         })
     }

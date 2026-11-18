@@ -553,10 +553,11 @@ impl Engine {
         self.get_run(&rid.to_string()).await
     }
 
-    /// The secrets a run's steps may render: Flow's own, plus `github_app`, the GitHub App's installation token for the
-    /// run's repo (or the personal `github` secret when the App does not cover it). `github` itself becomes the
-    /// installation token only when no personal one is configured, so a pipeline that creates releases with the
-    /// personal token (the App's contents write is for jobs' own tokens, see `github_token`) keeps working until it is moved over on purpose.
+    /// The secrets a run's steps may render: Flow's own, plus `github_app`, a GitHub App token for the run's repo cut
+    /// down to that repo alone with `contents: read` (never the full installation token: the App's contents permission is
+    /// write, and a branch push can render this into a `run:` env), or the personal `github` secret when the App does not
+    /// cover it. `github` itself becomes that read token only when no personal one is configured, so a pipeline that
+    /// creates releases with the personal token keeps working until it is moved over on purpose.
     async fn run_secrets(self: &Arc<Self>, pipeline: &str, repo: &str) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
         let (mut secrets, vars) = self.resolve_scoped(pipeline, repo).await;
         let personal = secrets.get("github").cloned();

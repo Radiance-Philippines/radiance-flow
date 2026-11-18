@@ -61,8 +61,9 @@ struct Pick {
     spec: Option<pb::JobSpec>,
     /// The GitHub token made for this attempt (it goes into the `Assignment` only) and its level.
     token: Option<(String, String)>,
-    /// Why the attempt cannot start (no token could be made): it is ended as failed instead of being sent.
-    failed: Option<String>,
+    /// Why the attempt cannot start (no token could be made) and whether a retry may help: it is ended as failed
+    /// instead of being sent.
+    failed: Option<(String, bool)>,
 }
 
 /// What the "Set up job" section says about a runner.
@@ -260,8 +261,9 @@ impl Engine {
                     self.send_picks(keep, keep_cps);
                     // an attempt that could not be given its GitHub token ends here, plainly, and nothing runs
                     for p in failed {
-                        let error = p.failed.unwrap_or_default();
-                        if let Err(e) = self.end_attempt(p.job, Some(p.fence), End::Failed { error, no_retry: true }, None).await {
+                        let (error, retry) = p.failed.unwrap_or_default();
+                        // a transient failure goes through the job's normal backoff; a permanent one is final
+                        if let Err(e) = self.end_attempt(p.job, Some(p.fence), End::Failed { error, no_retry: !retry }, None).await {
                             tracing::warn!("job {}: could not end the attempt that had no GitHub token: {e}", p.job);
                         }
                     }
@@ -1100,7 +1102,7 @@ impl Engine {
                         picks[i].token = Some((t, spec.github_token.clone()));
                     }
                     Err(e) => {
-                        picks[i].failed = Some(e);
+                        picks[i].failed = Some((e.message, e.retry));
                         continue;
                     }
                 }
@@ -1125,12 +1127,13 @@ impl Engine {
     }
 
     /// The GitHub token for a job's request. Only a pipeline step's job (one that belongs to a run) is ever given one.
-    async fn job_token(&self, run: Option<Id>, spec: &pb::JobSpec) -> std::result::Result<String, String> {
+    async fn job_token(&self, run: Option<Id>, spec: &pb::JobSpec) -> std::result::Result<String, crate::ScopedError> {
+        use crate::ScopedError;
         let repo = spec.github_token_repo.as_str();
         if run.is_none() {
-            return Err("github_token: only a pipeline step can ask for a GitHub token".into());
+            return Err(ScopedError::permanent("github_token: only a pipeline step can ask for a GitHub token"));
         }
-        let Some(tokens) = self.repo_tokens() else { return Err(format!("no GitHub App installation covers {repo}")) };
+        let Some(tokens) = self.repo_tokens() else { return Err(ScopedError::permanent(format!("no GitHub App installation covers {repo}"))) };
         let token = tokens.scoped(repo, &spec.github_token).await?;
         self.audit("flow", "", "github.token", repo, &spec.github_token);
         Ok(token)

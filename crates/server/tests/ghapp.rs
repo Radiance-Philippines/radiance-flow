@@ -51,6 +51,8 @@ struct Gh {
     /// The answer to a PUT of a pipeline file.
     put_status: AtomicI64,
     yaml: Mutex<String>,
+    /// When set, the token mint answers this: (status, extra header, message).
+    mint_fail: Mutex<Option<(u16, Option<(&'static str, &'static str)>, &'static str)>>,
 }
 
 impl Gh {
@@ -96,6 +98,14 @@ async fn mock_answer(State(gh): State<Arc<Gh>>, req: Request) -> Response {
         )
             .into_response(),
         ("GET", "/repos/Acme/app/installation") => json(json!({"id": 77, "account": {"login": "Acme", "type": "Organization"}, "repository_selection": "selected"})),
+        ("POST", "/app/installations/77/access_tokens") if gh.mint_fail.lock().is_some() => {
+            let (status, header, message) = gh.mint_fail.lock().unwrap();
+            let mut res = (StatusCode::from_u16(status).unwrap(), axum::Json(json!({"message": message}))).into_response();
+            if let Some((k, v)) = header {
+                res.headers_mut().insert(k, v.parse().unwrap());
+            }
+            res
+        }
         ("POST", "/app/installations/77/access_tokens") => {
             let n = gh.mints.fetch_add(1, Ordering::SeqCst) + 1;
             (StatusCode::CREATED, axum::Json(json!({"token": format!("ghs_{n}"), "expires_at": iso(now_s() + gh.life.load(Ordering::SeqCst))}))).into_response()
@@ -129,6 +139,7 @@ async fn start_mock() -> (Arc<Gh>, String) {
         checks: AtomicI64::new(0),
         put_status: AtomicI64::new(200),
         yaml: Mutex::new(PIPE.into()),
+        mint_fail: Mutex::new(None),
     });
     let app = Router::new().fallback(mock).with_state(Arc::clone(&gh));
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -424,7 +435,7 @@ async fn a_job_token_is_refused_in_words_when_no_app_covers_the_repo_and_never_f
     let e = Env::connected(Some("pat-token")).await;
     // an uncovered repo: None from the App, and the engine's door says so by name (the personal token is not offered)
     assert!(e.app.scoped_token_for_repo("Other/repo", "read").await.unwrap().is_none());
-    let err = e.github.scoped("Other/repo", "read").await.unwrap_err();
+    let err = e.github.scoped("Other/repo", "read").await.unwrap_err().message;
     assert!(err.contains("no GitHub App installation covers Other/repo"), "{err}");
     assert!(!err.contains("pat-token"));
     // a covered one is a scoped token, not the personal one
@@ -433,7 +444,7 @@ async fn a_job_token_is_refused_in_words_when_no_app_covers_the_repo_and_never_f
     assert!(ok.starts_with("ghs_"));
     // no App connected at all
     let bare = Env::bare(Some("pat-token")).await;
-    let err = bare.github.scoped("Acme/app", "read").await.unwrap_err();
+    let err = bare.github.scoped("Acme/app", "read").await.unwrap_err().message;
     assert!(err.contains("no GitHub App installation covers Acme/app"), "{err}");
     assert!(bare.gh.calls("POST", "/access_tokens").is_empty());
 }
@@ -744,4 +755,51 @@ async fn every_github_call_carries_the_required_headers_and_the_rate_limit_shows
     }
     let seen = format!("{app:?}");
     assert!(!seen.contains("ghs_") && !seen.contains("pat-token"), "{seen}");
+}
+
+#[tokio::test]
+async fn a_mint_failure_is_retried_only_when_waiting_can_help() {
+    use radiance_flow_core::RepoTokens as _;
+    let e = Env::connected(None).await;
+    let cases: [(u16, Option<(&'static str, &'static str)>, &'static str, bool); 10] = [
+        (500, None, "boom", true),
+        (502, None, "bad gateway", true),
+        (503, None, "unavailable", true),
+        (429, None, "slow down", true),
+        (403, Some(("retry-after", "1")), "You have exceeded a secondary rate limit", true),
+        (403, None, "API rate limit exceeded for installation", true),
+        (401, None, "Bad credentials", false),
+        (403, None, "Resource not accessible by integration", false),
+        (404, None, "Not Found", false),
+        (422, None, "repositories: not installed", false),
+    ];
+    for (status, header, message, retry) in cases {
+        *e.gh.mint_fail.lock() = Some((status, header, message));
+        let err = e.github.scoped("Acme/app", "read").await.unwrap_err();
+        assert_eq!(err.retry, retry, "{status} {message}: {err:?}");
+        assert!(err.message.contains("Acme/app"), "names the repo: {}", err.message);
+    }
+    // a network error is transient: the App's API address is a closed port
+    let app = Arc::new(GhApp::new(Arc::clone(&e.engine), e.app_dir(), "Acme", "https://flow.example.org").unwrap().with_urls("http://127.0.0.1:1", "http://127.0.0.1:1"));
+    let github = GitHub::build(None, Some(app)).unwrap().with_api("http://127.0.0.1:1").with_retry_delays(&[1, 1, 1]);
+    let err = github.scoped("Acme/app", "read").await.unwrap_err();
+    assert!(err.retry && err.message.contains("Acme/app"), "{err:?}");
+    // permanent without a call: no App connected, or a repo it does not cover
+    *e.gh.mint_fail.lock() = None;
+    let none = Env::bare(None).await;
+    let err = none.github.scoped("Acme/app", "read").await.unwrap_err();
+    assert!(!err.retry && err.message.contains("no GitHub App installation covers Acme/app"));
+    let err = e.github.scoped("Other/repo", "read").await.unwrap_err();
+    assert!(!err.retry && err.message.contains("Other/repo"));
+}
+
+#[tokio::test]
+async fn the_token_steps_get_is_cut_down_to_the_repo_with_contents_read() {
+    use radiance_flow_core::RepoTokens as _;
+    let e = Env::connected(Some("pat-token")).await;
+    let t = e.github.token("Acme/app").await.unwrap();
+    assert!(t.starts_with("ghs_"));
+    let asked = e.gh.calls("POST", "/app/installations/77/access_tokens");
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].body, json!({"repositories": ["app"], "permissions": {"contents": "read", "metadata": "read"}}));
 }

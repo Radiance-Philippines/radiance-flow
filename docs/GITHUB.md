@@ -19,8 +19,9 @@ Events: `push`, `pull_request`, `installation`, `installation_repositories`, `ch
 Not granted: Workflows, Actions, Administration, Secrets or anything else. Contents is **write** since #28 (the
 manifest asks for it; an App created earlier has read, so the org owner must accept the raised permission on the
 App's page, which GitHub asks for). Flow's own calls (reads, checks, statuses) never use more than they need: the
-token Flow uses for a pipeline's `uses: checkout` is the full installation token, and a job's token is always cut down
-(see "Tokens for jobs"). Flow's **online edit** of a repo pipeline commits with the App first and the personal token
+full installation token (every installed repo, every permission above) is only used by the Flow server itself (statuses,
+check runs, the PR file list, reading `.flow`). Anything a pipeline can render is cut down: `secrets.github_app` is a
+token for the run's repo alone with `contents: read`, and a job's token is cut down to one level (see "Tokens for jobs"). Flow's **online edit** of a repo pipeline commits with the App first and the personal token
 only if the App is refused.
 
 ## Create and install it (owner only)
@@ -61,8 +62,9 @@ if GitHub is down, and swept after a restart. A repo the App does not cover keep
 ## Tokens in steps
 
 `uses: checkout` renders `${{ secrets.github }}`. Flow now also gives every run `${{ secrets.github_app }}`: the
-installation token for the run's repo, or the personal `github` secret when the App does not cover it. `github` itself
-becomes the installation token only when no personal `github` secret is configured, so pipelines that create releases
+token for the run's repo alone, `contents: read` and `metadata: read` (never the full installation token, because the App
+has contents write and a branch push can render this into a `run:` env), or the personal `github` secret when the App does
+not cover it. `github` itself becomes that read token only when no personal `github` secret is configured, so pipelines that create releases
 with the personal token keep working.
 
 ## Tokens for jobs (radiance-flow#28)
@@ -75,6 +77,15 @@ private file for the job (`FLOW_GITHUB_TOKEN_FILE`), and is deleted with the job
 only on runs of the repository's default branch; the worker's `worker.toml` says per job the most it may get. The
 rules, the failure messages and the worker side are in docs/STEPS.md section 8. Jobs' tokens are cached apart from the
 full-scope token above (per installation, repository and level, renewed 5 minutes before expiry).
+
+What a read-only `secrets.github_app` cannot do: `uses: checkout` only reads and works. `uses: release` creates releases and
+needs a write token: give it the personal `github` secret until a release moves to a `job:` step with `github_token: write`.
+The diff-coverage step reads `GET /repos/{repo}/pulls/{n}/files`, which needs *Pull requests: read*, so with the cut-down token
+it is left out (the totals still come). Neither was widened.
+
+A mint that fails is retried through the job's normal backoff only when waiting can help: a network error, a GitHub 5xx or
+429, or a rate limit (including a secondary one). No App, a repository it does not cover, 401, 403, 404 and 422 fail the
+attempt for good, with a message that names the repository.
 
 ## GitHub's REST best practices (issue #25)
 

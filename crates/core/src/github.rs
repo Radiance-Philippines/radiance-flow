@@ -58,8 +58,26 @@ const DELIVERY_KEEP_MS: i64 = 14 * 86_400_000;
 
 pub type CheckFuture<'a> = Pin<Box<dyn Future<Output = std::result::Result<Option<i64>, String>> + Send + 'a>>;
 pub type TokenFuture<'a> = Pin<Box<dyn Future<Output = Option<String>> + Send + 'a>>;
-/// A job token, or the plain-words reason there is none (it names the repository).
-pub type ScopedFuture<'a> = Pin<Box<dyn Future<Output = std::result::Result<String, String>> + Send + 'a>>;
+/// Why a job token could not be made: the plain-words reason (it names the repository), and whether trying again
+/// later can help (a network error, GitHub 5xx, 429 or a rate limit) or not (no App, repo not covered, 401, 403, 404, 422).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopedError {
+    pub message: String,
+    pub retry: bool,
+}
+
+impl ScopedError {
+    pub fn permanent(message: impl Into<String>) -> Self {
+        Self { message: message.into(), retry: false }
+    }
+
+    pub fn transient(message: impl Into<String>) -> Self {
+        Self { message: message.into(), retry: true }
+    }
+}
+
+/// A cut-down token, or why there is none.
+pub type ScopedFuture<'a> = Pin<Box<dyn Future<Output = std::result::Result<String, ScopedError>> + Send + 'a>>;
 
 /// Where a Check Run goes (the server's GitHub client).
 pub trait CheckPoster: Send + Sync {
@@ -68,8 +86,8 @@ pub trait CheckPoster: Send + Sync {
     fn post<'a>(&'a self, check: &'a CheckRun) -> CheckFuture<'a>;
 }
 
-/// An installation access token for a repo, for the steps (`uses: checkout`) that read it. `None`: the App does not
-/// cover the repo.
+/// Tokens the App makes for a repo. `token` is what the steps (`uses: checkout`) read through `secrets.github_app`:
+/// cut down to that repo with `contents: read`, never the full installation token. `None`: the App does not cover the repo.
 pub trait RepoTokens: Send + Sync {
     fn token<'a>(&'a self, repo: &'a str) -> TokenFuture<'a>;
 
@@ -77,7 +95,7 @@ pub trait RepoTokens: Send + Sync {
     /// `github_token` step gets (docs/STEPS.md §8). `Err` is the reason there is none, ready to show.
     fn scoped<'a>(&'a self, repo: &'a str, level: &'a str) -> ScopedFuture<'a> {
         let _ = level;
-        Box::pin(async move { Err(format!("no GitHub App installation covers {repo}")) })
+        Box::pin(async move { Err(ScopedError::permanent(format!("no GitHub App installation covers {repo}"))) })
     }
 }
 

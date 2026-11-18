@@ -11,19 +11,25 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use common::*;
 use parking_lot::Mutex;
 use radiance_flow_core::pb::{self, JobState};
-use radiance_flow_core::{Engine, Installation, ManualClock, PullRequest, RepoIn, RepoTokens, ScopedFuture, SyncOutcome, TokenFuture};
+use radiance_flow_core::{Engine, Installation, ManualClock, PullRequest, RepoIn, RepoTokens, ScopedError, ScopedFuture, SyncOutcome, TokenFuture};
 
 /// Records what is asked of the "App" and answers with a recognisable token, or with `fail`.
 #[derive(Default)]
 struct App {
     asked: Mutex<Vec<(String, String)>>,
     made: AtomicUsize,
-    fail: Mutex<Option<String>>,
+    /// What steps' `secrets.github_app` asked for: (repo, level).
+    steps: Mutex<Vec<(String, String)>>,
+    fail: Mutex<Option<ScopedError>>,
 }
 
 impl RepoTokens for App {
-    fn token<'a>(&'a self, _repo: &'a str) -> TokenFuture<'a> {
-        Box::pin(async { None })
+    fn token<'a>(&'a self, repo: &'a str) -> TokenFuture<'a> {
+        // what steps get as `secrets.github_app`: a cut-down read token (the real one asks for contents: read), recorded apart
+        Box::pin(async move {
+            self.steps.lock().push((repo.to_owned(), "read".to_owned()));
+            Some("ghs_steps_read_0123456789".to_owned())
+        })
     }
 
     fn scoped<'a>(&'a self, repo: &'a str, level: &'a str) -> ScopedFuture<'a> {
@@ -214,7 +220,7 @@ async fn a_run_without_a_repository_cannot_ask_for_a_token() {
 async fn no_covering_installation_fails_the_attempt_naming_the_repo_and_never_falls_back() {
     let dir = tempfile::tempdir().unwrap();
     let app = Arc::new(App::default());
-    *app.fail.lock() = Some("no GitHub App installation covers Acme/app".into());
+    *app.fail.lock() = Some(ScopedError::permanent("no GitHub App installation covers Acme/app"));
     let e = open_app(dir.path(), &app);
     repo(&e).await;
     let mut line = machine(&e, &["site.deploy"]).await;
@@ -282,4 +288,47 @@ async fn a_job_that_asks_for_nothing_gets_no_token() {
     let a = line.assignments().remove(0);
     assert!(a.github_token.is_empty() && a.github_token_level.is_empty());
     assert!(app.asked.lock().is_empty());
+}
+
+#[tokio::test]
+async fn a_transient_mint_failure_goes_through_the_normal_backoff_and_a_permanent_one_does_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = Arc::new(App::default());
+    *app.fail.lock() = Some(ScopedError::transient("could not make a GitHub read token for Acme/app: GitHub 502"));
+    let e = open_app(dir.path(), &app);
+    repo(&e).await;
+    let mut line = machine(&e, &["site.deploy"]).await;
+    let y = pipe("read").replace("retries: 0", "retries: 2");
+    let files = vec![(".flow/dep.yml".to_string(), y)];
+    let mut out = e.sync_repo("Acme/app", "refs/heads/main", SHA1, files, serde_json::json!({})).await.unwrap();
+    let SyncOutcome::Started(run) = out.remove(0).1 else { panic!("not started") };
+    e.pump_now().await;
+    e.follow_ups_now().await;
+    assert!(line.assignments().is_empty(), "nothing was sent");
+    let detail = e.get_run(&run).await.unwrap();
+    let job = e.get_job(&detail.steps[0].job_id).await.unwrap();
+    assert_eq!(job.job.as_ref().unwrap().state, JobState::Retrying as i32, "waits for its backoff, not failed");
+    assert!(job.attempts[0].error.contains("Acme/app"));
+    assert_ne!(detail.steps[0].state, pb::StepState::Failed as i32);
+}
+
+#[tokio::test]
+async fn the_app_token_steps_render_is_the_read_scoped_one_and_a_write_token_is_never_a_secret() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = Arc::new(App::default());
+    let e = open_app(dir.path(), &app);
+    repo(&e).await;
+    let mut line = machine(&e, &["flow.uses"]).await;
+    let y = "name: co\non:\n  push: { branches: [main] }\nsteps:\n  c:\n    uses: checkout\n    runs_on: [ribs02]\n    retries: 0\n    env: { GITHUB_TOKEN: \"${{ secrets.github_app }}\", ALSO: \"${{ secrets.github }}\" }\n    with: { repo: \"${{ source.repo }}\", sha: \"${{ source.sha }}\" }\n";
+    let files = vec![(".flow/co.yml".to_string(), y.to_string())];
+    e.sync_repo("Acme/app", "refs/heads/main", SHA1, files, serde_json::json!({})).await.unwrap();
+    e.pump_now().await;
+    let a = line.assignments().remove(0);
+    let payload = String::from_utf8(a.job.unwrap().spec.unwrap().payload).unwrap();
+    assert!(payload.contains("ghs_steps_read_"), "{payload}");
+    assert!(!payload.contains("ghs_jobtoken_"));
+    assert!(app.steps.lock().iter().all(|(r, l)| r == "Acme/app" && l == "read"), "{:?}", app.steps.lock());
+    assert!(!app.steps.lock().is_empty());
+    assert!(app.asked.lock().iter().all(|(_, l)| l != "write"), "a write token is never asked for by a step");
+    assert!(a.github_token.is_empty(), "a step is not a job token");
 }
