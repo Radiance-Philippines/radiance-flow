@@ -572,7 +572,7 @@ export default function FlowSchedules({
             header: '',
             cell: ({ row: { original: s } }) => (
                 <div
-                    className="flex flex-wrap gap-1.5"
+                    className="flex flex-nowrap gap-1.5 whitespace-nowrap"
                     onClick={(e) => e.stopPropagation()}
                 >
                     <Button
