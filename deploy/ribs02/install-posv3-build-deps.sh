@@ -66,13 +66,13 @@ nologin=/usr/sbin/nologin
 if id posv3git > /dev/null 2>&1; then
     echo "user posv3git: already there"
 else
-    useradd --system --user-group --no-create-home --home-dir "$GIT_HOME" --shell "$nologin" --comment "POS v3 CI: git and curl only" posv3git
+    useradd --system --user-group --no-create-home --home-dir "$GIT_HOME" --shell "$nologin" --comment "POS v3 CI, git and curl only" posv3git
     echo "user posv3git: created"
 fi
 if id posv3ci > /dev/null 2>&1; then
     echo "user posv3ci: already there"
 else
-    useradd --system --user-group --no-create-home --home-dir "$CI_HOME" --shell "$nologin" --comment "POS v3 CI: runs the repo's code, no token" posv3ci
+    useradd --system --user-group --no-create-home --home-dir "$CI_HOME" --shell "$nologin" --comment "POS v3 CI, runs the repo code, no token" posv3ci
     echo "user posv3ci: created"
 fi
 # the worker starts each job with its user's primary group only: posv3ci's group (posv3ci) reads the mirror, posv3git's

@@ -94,30 +94,35 @@ else
     put "$work/osv-scanner" osv-scanner
 fi
 
-if have opengrep "$OPENGREP_BIN_SHA256"; then
-    echo "opengrep $OPENGREP_VERSION: already installed"
-else
-    echo "opengrep $OPENGREP_VERSION: installing"
-    fetch "$OPENGREP_URL" "$work/opengrep" "$OPENGREP_BIN_SHA256"
-    put "$work/opengrep" opengrep
-fi
-
+# SKIP_OPENGREP=1: gitleaks and osv-scanner only. Opengrep's release has no checksums file (trust on first use);
+# the owner's 2026-11-18 dialog installed the two with published checksums first, Opengrep waits for its sigstore check.
 rules="$PREFIX/rules/opengrep-rules"
-if [ -d "$rules/.git" ] && [ "$(git -C "$rules" rev-parse HEAD 2>/dev/null)" = "$RULES_COMMIT" ] && [ -z "$(git -C "$rules" status --porcelain)" ]; then
-    echo "opengrep-rules ${RULES_COMMIT:0:12}: already installed"
-else
-    echo "opengrep-rules ${RULES_COMMIT:0:12}: installing"
-    git clone --quiet --no-checkout "$RULES_REPO" "$work/rules"
-    git -C "$work/rules" checkout --quiet --detach "$RULES_COMMIT"
-    [ "$(git -C "$work/rules" rev-parse HEAD)" = "$RULES_COMMIT" ] || die "the rules checkout is not the pinned commit"
-    rm -rf "$rules.new"
-    mv "$work/rules" "$rules.new"
-    chown -R root:root "$rules.new"
-    chmod -R go-w,a+rX "$rules.new"
-    rm -rf "$rules.old"
-    [ -e "$rules" ] && mv "$rules" "$rules.old"
-    mv "$rules.new" "$rules"
-    rm -rf "$rules.old"
+if [ -z "${SKIP_OPENGREP:-}" ]; then
+    if have opengrep "$OPENGREP_BIN_SHA256"; then
+        echo "opengrep $OPENGREP_VERSION: already installed"
+    else
+        echo "opengrep $OPENGREP_VERSION: installing"
+        fetch "$OPENGREP_URL" "$work/opengrep" "$OPENGREP_BIN_SHA256"
+        put "$work/opengrep" opengrep
+    fi
+
+    if [ -d "$rules/.git" ] && [ "$(git -C "$rules" rev-parse HEAD 2>/dev/null)" = "$RULES_COMMIT" ] && [ -z "$(git -C "$rules" status --porcelain)" ]; then
+        echo "opengrep-rules ${RULES_COMMIT:0:12}: already installed"
+    else
+        echo "opengrep-rules ${RULES_COMMIT:0:12}: installing"
+        git clone --quiet --no-checkout "$RULES_REPO" "$work/rules"
+        git -C "$work/rules" checkout --quiet --detach "$RULES_COMMIT"
+        [ "$(git -C "$work/rules" rev-parse HEAD)" = "$RULES_COMMIT" ] || die "the rules checkout is not the pinned commit"
+        rm -rf "$rules.new"
+        mv "$work/rules" "$rules.new"
+        chown -R root:root "$rules.new"
+        chmod -R go-w,a+rX "$rules.new"
+        rm -rf "$rules.old"
+        [ -e "$rules" ] && mv "$rules" "$rules.old"
+        mv "$rules.new" "$rules"
+        rm -rf "$rules.old"
+    fi
+
 fi
 
 chown root:root "$PREFIX" "$PREFIX/bin" "$PREFIX/rules"
@@ -127,6 +132,10 @@ echo
 echo "installed in $PREFIX:"
 "$PREFIX/bin/gitleaks" version 2>&1 | head -1 | sed 's/^/  gitleaks     /'
 "$PREFIX/bin/osv-scanner" --version 2>&1 | head -1 | sed 's/^/  osv-scanner  /'
-"$PREFIX/bin/opengrep" --version 2>&1 | head -1 | sed 's/^/  opengrep     /'
-echo "  rules        opengrep-rules @ $(git -C "$rules" rev-parse --short=12 HEAD)"
+if [ -z "${SKIP_OPENGREP:-}" ]; then
+    "$PREFIX/bin/opengrep" --version 2>&1 | head -1 | sed 's/^/  opengrep     /'
+    echo "  rules        opengrep-rules @ $(git -C "$rules" rev-parse --short=12 HEAD)"
+else
+    echo "  opengrep     skipped (SKIP_OPENGREP=1)"
+fi
 ls -l "$PREFIX/bin"
