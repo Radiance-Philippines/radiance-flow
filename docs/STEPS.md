@@ -357,8 +357,9 @@ steps:
   GitHub refuses with 401, 403, 404 or 422 fails the same way, naming the repository. A transient failure (a network
   error, GitHub 5xx or 429, a rate limit or secondary rate limit) goes through the job's normal retries and backoff.
 - **`secrets.github_app` and `secrets.github`** (section 6) are never the full installation token: they are a token for
-  the run's repository alone with `contents: read` (and `metadata: read`). A write token is only ever a job token. So
-  `uses: release` (creates releases) and the diff-coverage step (needs Pull requests: read) cannot use `github_app`.
+  the run's repository alone with `contents: read`, `pull_requests: read` (diff coverage reads the PR's files) and
+  `metadata: read`, cached apart from job tokens (which are contents and metadata only). A write token is only ever a
+  job token. So `uses: release` (creates releases) cannot use `github_app`.
 - **Who gets it:** machine runners only (the `radiance-flow worker`). A job that asks for a token is never leased to
   a stream runner or an HTTPS (Hostinger) runner; it waits until a machine that may run it is free.
 - **The worker's allow-list:** a `[[job]]` in `worker.toml` takes `github_token = "read"` or `"write"`: the most that

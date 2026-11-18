@@ -408,6 +408,18 @@ impl GhApp {
         if !matches!(level, "read" | "write") {
             return Err(Error::Invalid("github_token level".into()));
         }
+        self.mint_cut_down(repo, level).await
+    }
+
+    /// The token pipeline steps render as `secrets.github_app`: `repo` alone, `contents: read`, `pull_requests: read` (the
+    /// diff-coverage step reads a PR's files) and `metadata: read`. Cached apart from the job tokens and the full-scope one.
+    pub async fn step_token_for_repo(&self, repo: &str) -> Result<Option<String>> {
+        self.mint_cut_down(repo, "steps").await
+    }
+
+    /// `kind` is `read` or `write` (a job's token: contents at that level) or `steps` (see above); the cache key keeps them apart.
+    async fn mint_cut_down(&self, repo: &str, kind: &str) -> Result<Option<String>> {
+        let level = kind;
         let Some((_, name)) = repo.split_once('/').filter(|(o, n)| !o.is_empty() && !n.is_empty() && !n.contains('/')) else {
             return Err(Error::Invalid("github_token repository".into()));
         };
@@ -419,7 +431,12 @@ impl GhApp {
         {
             return Ok(Some(t.clone()));
         }
-        let body = json!({"repositories": [name], "permissions": {"contents": level, "metadata": "read"}});
+        let permissions = if kind == "steps" {
+            json!({"contents": "read", "pull_requests": "read", "metadata": "read"})
+        } else {
+            json!({"contents": level, "metadata": "read"})
+        };
+        let body = json!({"repositories": [name], "permissions": permissions});
         let res = self
             .client
             .send(&self.app_cred(&creds)?, Req::post(format!("{}/app/installations/{inst}/access_tokens", self.api)).json(body))

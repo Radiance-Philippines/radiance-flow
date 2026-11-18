@@ -794,12 +794,19 @@ async fn a_mint_failure_is_retried_only_when_waiting_can_help() {
 }
 
 #[tokio::test]
-async fn the_token_steps_get_is_cut_down_to_the_repo_with_contents_read() {
+async fn the_token_steps_get_is_cut_down_to_the_repo_with_contents_and_pull_requests_read() {
     use radiance_flow_core::RepoTokens as _;
     let e = Env::connected(Some("pat-token")).await;
     let t = e.github.token("Acme/app").await.unwrap();
     assert!(t.starts_with("ghs_"));
     let asked = e.gh.calls("POST", "/app/installations/77/access_tokens");
     assert_eq!(asked.len(), 1);
-    assert_eq!(asked[0].body, json!({"repositories": ["app"], "permissions": {"contents": "read", "metadata": "read"}}));
+    assert_eq!(asked[0].body, json!({"repositories": ["app"], "permissions": {"contents": "read", "pull_requests": "read", "metadata": "read"}}));
+    // cached apart from a job's read token, which has no pull_requests
+    let job = e.app.scoped_token_for_repo("Acme/app", "read").await.unwrap().unwrap();
+    assert_ne!(job, t);
+    let asked = e.gh.calls("POST", "/app/installations/77/access_tokens");
+    assert_eq!(asked[1].body, json!({"repositories": ["app"], "permissions": {"contents": "read", "metadata": "read"}}));
+    assert_eq!(e.github.token("Acme/app").await.unwrap(), t, "cached");
+    assert_eq!(e.gh.mints.load(Ordering::SeqCst), 2);
 }

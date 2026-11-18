@@ -153,10 +153,10 @@ impl GitHub {
         Ok(self.tokens_for(repo).await?.remove(0))
     }
 
-    /// The App's token for `repo` that steps use: that repo alone, `contents: read` (never the full installation token,
+    /// The App's token for `repo` that steps use: that repo alone, `contents: read` and `pull_requests: read` (never the full installation token,
     /// never the personal token).
     pub async fn app_token(&self, repo: &str) -> Option<String> {
-        self.app.as_ref()?.scoped_token_for_repo(repo, "read").await.ok().flatten()
+        self.app.as_ref()?.step_token_for_repo(repo).await.ok().flatten()
     }
 
     #[doc(hidden)]
