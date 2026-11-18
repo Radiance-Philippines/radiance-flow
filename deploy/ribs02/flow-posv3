@@ -30,8 +30,10 @@ case "${1:-}" in
         # one deploy at a time: a second one would rewrite next.env while the unit runs the first
         exec 9>"$IN/.deploy.lock"
         flock -w 3000 9 || die "another staging deploy holds $IN/.deploy.lock"
-        tokfile="$HOME/.config/radiance-flow/github-token"
-        [[ -r "$tokfile" ]] || die "no $tokfile"
+        # the job's own App token (FLOW_GITHUB_TOKEN_FILE, github_token: read in worker.posv3.toml) first; the old ghrunner
+        # file is a fallback until the App is live, then it goes
+        tokfile="${FLOW_GITHUB_TOKEN_FILE:-$HOME/.config/radiance-flow/github-token}"
+        [[ -s "$tokfile" ]] || die "no GitHub token for this job ($tokfile)"
         # the token reaches curl on stdin (-K -), never on its command line (any ribs02 user can read argv)
         auth() { printf 'header = "Authorization: Bearer %s"\nheader = "Accept: application/vnd.github+json"\n' "$(tr -d '[:space:]' < "$tokfile")"; }
         api() { auth | curl -fsS -K - "https://api.github.com/repos/$REPO/$1"; }

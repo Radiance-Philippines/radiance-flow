@@ -1,26 +1,54 @@
 # POS v3's release build on Radiance Flow (radiance-flow#26): replaces .github/workflows/deploy.yml. Every push to main:
 # the static rpos-report, the checks, the release tree, and one commit "Release <sha7>: <subject>" on the deploy branch,
-# built on ribs02 (deploy/ribs02/flow-posv3-build release, docs/POSV3-CI.md). The deploy-branch commit then starts
-# the staging pipeline (posv3-staging, on every push to deploy) as it did.
+# built on ribs02 (deploy/ribs02/flow-posv3-build, docs/POSV3-CI.md). The deploy-branch commit then starts the staging
+# pipeline (posv3-staging, on every push to deploy) as it did.
 #
-# Pushes queue and never run twice at once: the job takes a lock on ribs02 (/srv/build/flow-posv3/.release.lock), so a
-# second push waits for the first and is built after it (a step's `unique` would drop it instead). `unique` here only
-# makes the SAME commit (a re-delivered push) one run. The job refuses a commit that is not on main and skips one older
-# than the release already on deploy.
+# Three steps, two users. The one that touches GitHub never runs repo code and the one that runs repo code never touches
+# GitHub:
+#   fetch  (posv3git, read token)   main and the deploy tip into a mirror; the sha must be on main
+#   build  (posv3ci, no token)      report engine, checks, release tree, the commit in a bundle (it cannot push)
+#   push   (posv3git, write token)  checks the bundle (one commit on the deploy tip, exact message, author, sha on main)
+#                                   and pushes it to refs/heads/deploy, fast-forward only, nothing else
+# The write token exists only for the push step, on a run from the default branch.
+#
+# Pushes queue and never run twice at once: build takes a lock on ribs02, so a second push waits for the first. `unique`
+# is per step and sha: it only makes the SAME commit (a re-delivered push) one run (a step's `unique` would drop a second,
+# different commit instead of queueing it). A release for a commit older than the one already on deploy is skipped; if
+# deploy moved between build and push, push says "deploy moved, run again" (run the pipeline again from Flow).
 name: posv3-release
 description: POS v3 release - static report engine, checks, release tree, Release commit on the deploy branch (ribs02)
 on:
   push:
     branches: [main]
 steps:
-  release:
-    job: posv3.release
+  fetch:
+    job: posv3.fetch-release
     queue: ribs
     runs_on: [ribs02]
     with: { sha: "${{ source.sha }}" }
-    unique: "posv3-release-${{ source.sha }}"
+    github_token: read
+    unique: "posv3-release-fetch-${{ source.sha }}"
+    timeout: 600
+    retries: 0
+  build:
+    needs: [fetch]
+    job: posv3.build
+    queue: ribs
+    runs_on: [ribs02]
+    with: { sha: "${{ source.sha }}" }
+    unique: "posv3-release-build-${{ source.sha }}"
     timeout: 2700
     retries: 0
+  push:
+    needs: [build]
+    job: posv3.push
+    queue: ribs
+    runs_on: [ribs02]
+    with: { sha: "${{ source.sha }}" }
+    github_token: write
+    unique: "posv3-release-push-${{ source.sha }}"
+    timeout: 600
+    retries: 0
 outputs:
-  release_commit: ${{ steps.release.outputs.release_commit }}
-  rel_sha7: ${{ steps.release.outputs.rel_sha7 }}
+  release_commit: ${{ steps.push.outputs.release_commit }}
+  rel_sha7: ${{ steps.push.outputs.rel_sha7 }}

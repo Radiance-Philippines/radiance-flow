@@ -9,6 +9,7 @@ command = ["/opt/radiance-flow/flow-posv3", "deploy"]
 user = "ghrunner"
 workdir = "/srv/build/runners/home"
 timeout = 3000
+github_token = "read"   # the job's own GitHub App token (FLOW_GITHUB_TOKEN_FILE), contents: read
 
 [job.params.sha]
 type = "string"

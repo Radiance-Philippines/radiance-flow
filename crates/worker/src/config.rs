@@ -459,7 +459,7 @@ mod tests {
     /// deploy/ribs02/worker.posv3.toml (POS v3 staging jobs) is appended to ribs02's worker.toml as is.
     #[test]
     fn the_ribs02_posv3_staging_jobs_parse() {
-        let text = format!("url = \"http://100.115.18.3:50052\"\ntoken_file = \"/etc/radiance-flow/worker.token\"\n{}", include_str!("../../../deploy/ribs02/worker.posv3.toml"));
+        let text = format!("url = \"http://100.115.18.3:50052\"\ntoken_file = \"/etc/radiance-flow/worker.token\"\n{}", plain(include_str!("../../../deploy/ribs02/worker.posv3.toml")));
         let c = Config::parse(&text).unwrap();
         let names: Vec<&str> = c.jobs.iter().map(|j| j.name.as_str()).collect();
         assert_eq!(names, ["posv3.stage.deploy", "posv3.stage.refresh", "posv3.stage.check"]);
@@ -471,24 +471,58 @@ mod tests {
     /// deploy/ribs02/worker.posv3-build.toml (POS v3 CI and release build, radiance-flow#26) is appended as is.
     #[test]
     fn the_ribs02_posv3_build_jobs_parse() {
-        let text = format!("url = \"http://100.115.18.3:50052\"\ntoken_file = \"/etc/radiance-flow/worker.token\"\n{}", include_str!("../../../deploy/ribs02/worker.posv3-build.toml"));
+        let text = format!("url = \"http://100.115.18.3:50052\"\ntoken_file = \"/etc/radiance-flow/worker.token\"\n{}", plain(include_str!("../../../deploy/ribs02/worker.posv3-build.toml")));
         let c = Config::parse(&text).unwrap();
         let names: Vec<&str> = c.jobs.iter().map(|j| j.name.as_str()).collect();
-        assert_eq!(names, ["posv3.ci", "posv3.release"]);
-        assert!(c.jobs.iter().all(|j| j.user == "ghrunner" && j.command[0] == "/opt/radiance-flow/flow-posv3-build"));
-        assert_eq!(c.jobs[0].command[1], "ci");
-        assert_eq!(c.jobs[1].command[1], "release");
-        assert_eq!((c.jobs[0].timeout, c.jobs[1].timeout), (1200, 2700));
-        assert!(c.jobs.iter().all(|j| j.env["POSV3_PHPUNIT_PHAR"] == "/opt/flow-tools/phpunit/phpunit-11.phar"));
+        assert_eq!(names, ["posv3.fetch-ci", "posv3.ci", "posv3.fetch-release", "posv3.build", "posv3.push"]);
+        assert!(c.jobs.iter().all(|j| j.command[0] == "/opt/radiance-flow/flow-posv3-build"));
+        let modes: Vec<&str> = c.jobs.iter().map(|j| j.command[1].as_str()).collect();
+        assert_eq!(modes, ["fetch-ci", "ci", "fetch-release", "build", "push"], "the mode is fixed in the command");
+        assert!(c.jobs.iter().all(|j| j.command.len() == 2), "no other argument");
+        // the user that can reach GitHub (posv3git: git and curl) never runs repo code; the one that runs it (posv3ci) has no token
+        let users: Vec<&str> = c.jobs.iter().map(|j| j.user.as_str()).collect();
+        assert_eq!(users, ["posv3git", "posv3ci", "posv3git", "posv3ci", "posv3git"]);
+        let timeouts: Vec<u64> = c.jobs.iter().map(|j| j.timeout).collect();
+        assert_eq!(timeouts, [600, 1800, 600, 2700, 600]);
+        for j in &c.jobs {
+            assert_eq!(j.params.keys().collect::<Vec<_>>(), ["sha"], "{}: only the sha parameter", j.name);
+            assert_eq!(j.env.contains_key("POSV3_PHPUNIT_PHAR"), j.user == "posv3ci", "{}: the phar path is for the jobs that run PHPUnit", j.name);
+        }
         // appended to the other ribs02 job files, as the real worker.toml is: the names stay unique
-        let all = format!("{text}{}{}", include_str!("../../../deploy/ribs02/worker.posv3.toml"), include_str!("../../../deploy/ribs02/worker.site.toml"));
-        assert_eq!(Config::parse(&all).unwrap().jobs.len(), 7);
+        let all = format!("{text}{}{}", plain(include_str!("../../../deploy/ribs02/worker.posv3.toml")), plain(include_str!("../../../deploy/ribs02/worker.site.toml")));
+        assert_eq!(Config::parse(&all).unwrap().jobs.len(), 10);
+    }
+
+    /// `github_token = "read" | "write"` (the GitHub App token contract) is a key this Config does not know yet (another
+    /// change adds it), so the deploy files are parsed without it by `plain`; the levels are checked here from the text.
+    #[test]
+    fn the_ribs02_github_token_levels() {
+        fn levels(text: &str) -> Vec<(String, String)> {
+            let v: toml::Value = toml::from_str(text).unwrap();
+            v["job"].as_array().unwrap().iter().map(|j| (j["name"].as_str().unwrap().to_owned(), j.get("github_token").and_then(toml::Value::as_str).unwrap_or("").to_owned())).collect()
+        }
+        let pair = |a: &str, b: &str| (a.to_owned(), b.to_owned());
+        assert_eq!(
+            levels(include_str!("../../../deploy/ribs02/worker.posv3-build.toml")),
+            [pair("posv3.fetch-ci", "read"), pair("posv3.ci", ""), pair("posv3.fetch-release", "read"), pair("posv3.build", ""), pair("posv3.push", "write")],
+            "read for the fetches, write only for the push, nothing for the jobs that run repo code"
+        );
+        assert_eq!(
+            levels(include_str!("../../../deploy/ribs02/worker.posv3.toml")),
+            [pair("posv3.stage.deploy", "read"), pair("posv3.stage.refresh", ""), pair("posv3.stage.check", "")]
+        );
+        assert_eq!(levels(include_str!("../../../deploy/ribs02/worker.site.toml")), [pair("site.build", "read"), pair("site.deploy", "write")]);
+    }
+
+    /// A deploy file without its `github_token = …` lines (see `the_ribs02_github_token_levels`).
+    fn plain(text: &str) -> String {
+        text.lines().filter(|l| !l.trim_start().starts_with("github_token")).map(|l| format!("{l}\n")).collect()
     }
 
     /// deploy/ribs02/worker.site.toml is appended to ribs02's worker.toml as is: it must stay valid.
     #[test]
     fn the_ribs02_site_jobs_parse() {
-        let text = format!("url = \"http://100.115.18.3:50052\"\ntoken_file = \"/etc/radiance-flow/worker.token\"\n{}", include_str!("../../../deploy/ribs02/worker.site.toml"));
+        let text = format!("url = \"http://100.115.18.3:50052\"\ntoken_file = \"/etc/radiance-flow/worker.token\"\n{}", plain(include_str!("../../../deploy/ribs02/worker.site.toml")));
         let c = Config::parse(&text).unwrap();
         let names: Vec<&str> = c.jobs.iter().map(|j| j.name.as_str()).collect();
         assert_eq!(names, ["site.build", "site.deploy"]);
@@ -674,7 +708,7 @@ user = "radmin"
         assert_eq!(s.shells.deno, Path::new("/usr/local/bin/deno"));
         assert_eq!(c.job_names(), ["flow.run", "flow.uses"]);
         // it also sits beside the site jobs
-        let both = format!("{text}{}", include_str!("../../../deploy/ribs02/worker.site.toml"));
+        let both = format!("{text}{}", plain(include_str!("../../../deploy/ribs02/worker.site.toml")));
         assert_eq!(Config::parse(&both).unwrap().job_names(), ["site.build", "site.deploy", "flow.run", "flow.uses"]);
     }
 

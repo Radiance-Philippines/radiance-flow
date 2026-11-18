@@ -9,7 +9,9 @@ set -euo pipefail
 
 HOME_DIR=/srv/build/runners/home
 SITE_DEPLOY="$HOME_DIR/bin/site-deploy"
-TOKEN_FILE="$HOME_DIR/.config/radiance-flow/github-token"
+# the job's own App token (FLOW_GITHUB_TOKEN_FILE; github_token in worker.site.toml) first; the old ghrunner file is a
+# fallback until the App is live, then it goes
+TOKEN_FILE="${FLOW_GITHUB_TOKEN_FILE:-$HOME_DIR/.config/radiance-flow/github-token}"
 WORK_ROOT="$HOME_DIR/flow-work"
 
 die() { echo "✗ $*" >&2; exit 2; }
@@ -19,7 +21,7 @@ case "$site" in
     radianceph) repo=Radiance-Philippines/radianceph; site_env=deploy/radianceph.com.env ;;
     *) die "unknown site '$site'" ;;
 esac
-[[ -r "$TOKEN_FILE" ]] || die "no GitHub token at $TOKEN_FILE"
+[[ -s "$TOKEN_FILE" ]] || die "no GitHub token at $TOKEN_FILE"
 GITHUB_TOKEN="$(tr -d '[:space:]' < "$TOKEN_FILE")"
 export GITHUB_TOKEN GITHUB_REPOSITORY="$repo" SITE_ENV="$site_env" SITE_DEPLOY HOME="$HOME_DIR"
 [[ -n "${FLOW_OUTPUT:-}" ]] || die "FLOW_OUTPUT is not set (run this through the Flow worker)"
@@ -31,8 +33,11 @@ trap 'exit 143' TERM INT   # a timeout or cancel still cleans the work folder
 export TMPDIR="$work/tmp"
 mkdir -p "$TMPDIR"
 
-api() { curl -fsS -H "Authorization: Bearer $GITHUB_TOKEN" -H "Accept: application/vnd.github+json" "https://api.github.com/repos/$repo/$1"; }
+# the token reaches curl on stdin (-K -), never on its command line (any ribs02 user can read argv)
+curl_auth() { printf 'header = "Authorization: Bearer %s"\nheader = "Accept: %s"\n' "$GITHUB_TOKEN" "$1" | curl -fsS -K - "${@:2}"; }
+api() { curl_auth "application/vnd.github+json" "https://api.github.com/repos/$repo/$1"; }
 # git reads the token from the environment through this helper; it never appears in a command line
+# shellcheck disable=SC2016  # the helper's $GITHUB_TOKEN is meant to expand inside the helper, not here
 git_auth=(-c "credential.helper=" -c 'credential.helper=!f() { echo username=x-access-token; echo "password=$GITHUB_TOKEN"; }; f')
 
 case "$mode" in
@@ -59,8 +64,7 @@ case "$mode" in
         [[ "$tag" =~ ^[a-z][a-z0-9]*-[0-9]{8}-[0-9]{6}-[0-9a-f]{7}$ ]] || die "not a release tag: '$tag'"
         # site-deploy reads the site's env file from the repo (main), as the Actions deploy job's sparse checkout did
         mkdir -p "$work/src/deploy" && cd "$work/src"
-        curl -fsS -H "Authorization: Bearer $GITHUB_TOKEN" -H "Accept: application/vnd.github.raw" \
-            "https://api.github.com/repos/$repo/contents/$site_env?ref=main" -o "$site_env"
+        curl_auth "application/vnd.github.raw" "https://api.github.com/repos/$repo/contents/$site_env?ref=main" -o "$site_env"
         "$SITE_DEPLOY" deploy "$tag"
         echo "live=$tag" >> "$FLOW_OUTPUT"
         ;;

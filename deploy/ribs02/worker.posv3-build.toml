@@ -1,14 +1,32 @@
 # Appended to /etc/radiance-flow/worker.toml on ribs02 (radiance-flow#26): POS v3's CI and release build, replacing the
-# GitHub Actions workflows ci.yml and deploy.yml of radiance-pos. Run as ghrunner (it holds the org's token, which the
-# build needs to fetch the repo and push the deploy branch) through /opt/radiance-flow/flow-posv3-build. The mode is
-# fixed here; a job only brings the typed parameter. docs/POSV3-CI.md.
+# GitHub Actions workflows ci.yml and deploy.yml of radiance-pos, through /opt/radiance-flow/flow-posv3-build.
+#
+# Two users, so the one that can reach GitHub never runs repo code:
+#   posv3git  git and curl only. Its jobs get the GitHub App installation token of their own run (github_token: "read"
+#             for the fetches, "write" for the one push to deploy), cut down to radiance-pos and contents; the worker
+#             leaves it in a 0600 file named by FLOW_GITHUB_TOKEN_FILE and removes it after the job.
+#   posv3ci   runs the repo's code (PHPUnit, npm, cargo). No github_token key: it never gets one.
+# The mode is fixed in each command; a job only brings the typed parameter sha. docs/POSV3-CI.md.
+
+[[job]]
+name = "posv3.fetch-ci"
+command = ["/opt/radiance-flow/flow-posv3-build", "fetch-ci"]
+user = "posv3git"
+workdir = "/var/lib/posv3git"
+timeout = 600
+github_token = "read"
+
+[job.params.sha]
+type = "string"
+pattern = '^[0-9a-f]{40}$'
+required = true
 
 [[job]]
 name = "posv3.ci"
 command = ["/opt/radiance-flow/flow-posv3-build", "ci"]
-user = "ghrunner"
-workdir = "/srv/build/runners/home"
-timeout = 1200
+user = "posv3ci"
+workdir = "/srv/build/flow-posv3-ci"
+timeout = 1800
 env = { POSV3_PHPUNIT_PHAR = "/opt/flow-tools/phpunit/phpunit-11.phar" }
 
 [job.params.sha]
@@ -17,12 +35,38 @@ pattern = '^[0-9a-f]{40}$'
 required = true
 
 [[job]]
-name = "posv3.release"
-command = ["/opt/radiance-flow/flow-posv3-build", "release"]
-user = "ghrunner"
-workdir = "/srv/build/runners/home"
+name = "posv3.fetch-release"
+command = ["/opt/radiance-flow/flow-posv3-build", "fetch-release"]
+user = "posv3git"
+workdir = "/var/lib/posv3git"
+timeout = 600
+github_token = "read"
+
+[job.params.sha]
+type = "string"
+pattern = '^[0-9a-f]{40}$'
+required = true
+
+[[job]]
+name = "posv3.build"
+command = ["/opt/radiance-flow/flow-posv3-build", "build"]
+user = "posv3ci"
+workdir = "/srv/build/flow-posv3-ci"
 timeout = 2700
 env = { POSV3_PHPUNIT_PHAR = "/opt/flow-tools/phpunit/phpunit-11.phar" }
+
+[job.params.sha]
+type = "string"
+pattern = '^[0-9a-f]{40}$'
+required = true
+
+[[job]]
+name = "posv3.push"
+command = ["/opt/radiance-flow/flow-posv3-build", "push"]
+user = "posv3git"
+workdir = "/var/lib/posv3git"
+timeout = 600
+github_token = "write"
 
 [job.params.sha]
 type = "string"

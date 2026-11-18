@@ -1,27 +1,37 @@
 # POS v3 CI on Radiance Flow (radiance-flow#26): replaces .github/workflows/ci.yml. PHP syntax of every file, the browser
-# code's types (tsc strict), then PHPUnit 11, built on ribs02 (deploy/ribs02/flow-posv3-build ci, docs/POSV3-CI.md).
+# code's types (tsc strict), then PHPUnit 11, built on ribs02 (deploy/ribs02/flow-posv3-build, docs/POSV3-CI.md).
+# Two steps, two users: `fetch` (posv3git, the run's own read-only GitHub App token, git only) puts the commit in a mirror;
+# `ci` (posv3ci, no token at all) fetches it from the mirror and runs the repo's code.
 # ci.yml ran on every push and every pull request; "*" is every branch (Flow's globs have no "not main", and CI on
 # main is what ci.yml did too).
 #
 # NO pull_request trigger, on purpose: Flow refuses `job:` steps on pull requests ("job steps don't run on pull
 # requests", docs/STEPS.md section 5), so on.pull_request here would put a red status on every PR. The code of a PR
-# branch is tested by this pipeline when its branch is pushed (the run is at flow.radianceph.com, named after the sha).
-# A PR status needs the GitHub App checks (radiance-flow#19) or a `uses` step; then add:
-#   pull_request:
-#     branches: [main]
+# branch is tested when its branch is pushed. Once the Flow with push statuses is deployed (main 31797b9: a repo
+# push run posts `flow/posv3-ci` on the pushed sha), the PR shows that status on its head sha. At 3b372d9 it does not.
 name: posv3-ci
 description: POS v3 CI - php -l, tsc, PHPUnit 11 on ribs02
 on:
   push:
     branches: ["*"]
 steps:
-  ci:
-    job: posv3.ci
+  fetch:
+    job: posv3.fetch-ci
     queue: ribs
     runs_on: [ribs02]
     # source.sha = the commit this file was loaded from (trusted; a webhook body never reaches ribs02)
     with: { sha: "${{ source.sha }}" }
+    github_token: read
     # the same commit pushed twice (or re-delivered) is one run
+    unique: "posv3-ci-fetch-${{ source.sha }}"
+    timeout: 600
+    retries: 0
+  ci:
+    needs: [fetch]
+    job: posv3.ci
+    queue: ribs
+    runs_on: [ribs02]
+    with: { sha: "${{ source.sha }}" }
     unique: "posv3-ci-${{ source.sha }}"
-    timeout: 1200
+    timeout: 1800
     retries: 0

@@ -1,33 +1,46 @@
 #!/usr/bin/env bash
 # Radiance Flow CI and release build for POS v3 on ribs02 (radiance-flow#26, docs/POSV3-CI.md). It replaces the two
-# GitHub Actions workflows of Radiance-Philippines/radiance-pos (.github/workflows/ci.yml and deploy.yml) and builds
-# the same thing. The ribs02 runner runs it as ghrunner, with the mode fixed in worker.posv3-build.toml and only typed
-# parameters from the job (FLOW_PARAM_*):
-#   flow-posv3-build ci       sha=<40 hex>   fetch exactly that commit, php -l, npm ci + tsc/esbuild, PHPUnit 11;
-#                                            writes ok, tests, failures to $FLOW_OUTPUT
-#   flow-posv3-build release  sha=<40 hex>   (a commit on main) the report engine (static musl), the same checks, the
-#                                            release tree, and one commit "Release <sha7>: <subject>" on the deploy branch;
-#                                            writes release_commit, rel_sha7, changed to $FLOW_OUTPUT
-# The GitHub token (the org's, in ghrunner's home) reaches git only through GIT_ASKPASS reading the file: it is never
-# on a command line, in a URL or in the environment.
+# GitHub Actions workflows of Radiance-Philippines/radiance-pos (ci.yml and deploy.yml) and builds the same thing.
 #
-# Test-only switches, never set by worker.posv3-build.toml (the worker passes only the job's own env and params):
-#   FLOW_POSV3_REPO_URL     the repo to fetch from and push to (default the org's radiance-pos on GitHub; file://… to test)
-#   FLOW_POSV3_DRY_RUN=1    build everything, commit on the deploy branch locally, but never push
-#   FLOW_POSV3_SKIP_MUSL=1  (dry run only) a glibc rpos-report stands in for the musl one, for a host without musl-gcc
-#   FLOW_POSV3_EXPORT=<dir> (dry run only) leaves the deploy commit's `ls-tree -r` and file list in <dir>
-#   FLOW_POSV3_HOME, FLOW_POSV3_WORK_ROOT, FLOW_POSV3_TOKEN_FILE   other homes and folders for the same
+# The rule of this design: the user that holds the GitHub token never runs repo code, and the user that runs repo code
+# (PHPUnit, npm, cargo of any pushed branch) never sees the token. Two users, five fixed modes; the ribs02 worker runs
+# each mode as the user named in worker.posv3-build.toml, with only the typed parameter sha (FLOW_PARAM_SHA):
+#
+#   as posv3git (git and curl only, never repo code; no token file of its own: the job's GitHub App token comes in
+#   $FLOW_GITHUB_TOKEN_FILE, read for the fetches, write for the push):
+#     fetch-ci       fetch exactly the sha into the bare mirror (refs/flow/sha/<sha>)
+#     fetch-release  main in full and deploy (depth 1) into the mirror; the sha must be an ancestor of main
+#     push           take the bundle the build made, check it, fast-forward origin/deploy with it
+#   as posv3ci (no token; runs the repo's code):
+#     ci             shallow fetch of the sha from the mirror, php -l, npm ci, tsc/esbuild, PHPUnit 11
+#     build          the static musl report engine, the checks, the release tree, a commit on the deploy tip in a
+#                    git bundle (it never pushes)
+#
+# posv3ci reads the mirror over file:// (group posv3ci, mode 750: primary groups only). posv3git reads posv3ci's output
+# folder (group posv3git, setgid). posv3git never checks out or runs anything it got from posv3ci: it reads a bundle with
+# git, checks the one new commit (parent, exact message, author, ancestry of main) and pushes it.
+#
+# Test-only switches, never set by worker.posv3-build.toml (the worker refuses FLOW_ names in a job's env), and refused
+# unless FLOW_POSV3_REPO_URL is a file:// remote: FLOW_POSV3_REPO_URL, FLOW_POSV3_GIT_USER / _CI_USER (the users the modes
+# must run as), _GIT_ROOT, _CI_ROOT, _OUT, _GIT_HOME, _CI_HOME, _TOKEN_FILE (stands in for the worker's FLOW_GITHUB_TOKEN_FILE), FLOW_POSV3_TEST_PUSH_DEST and FLOW_POSV3_SKIP_MUSL=1 (a glibc
+# rpos-report stands in for the musl one on a host without musl-gcc).
 set -Eeuo pipefail
 
-HOME_DIR="${FLOW_POSV3_HOME:-/srv/build/runners/home}"
-WORK_ROOT="${FLOW_POSV3_WORK_ROOT:-/srv/build/flow-posv3}"
 REPO_URL="${FLOW_POSV3_REPO_URL:-https://github.com/Radiance-Philippines/radiance-pos.git}"
-TOKEN_FILE="${FLOW_POSV3_TOKEN_FILE:-$HOME_DIR/.config/radiance-flow/github-token}"
-DRY_RUN="${FLOW_POSV3_DRY_RUN:-}"
+GIT_USER="${FLOW_POSV3_GIT_USER:-posv3git}"
+CI_USER="${FLOW_POSV3_CI_USER:-posv3ci}"
+GIT_ROOT="${FLOW_POSV3_GIT_ROOT:-/srv/build/flow-posv3}"            # posv3git:posv3ci 2750: the mirror and its lock
+CI_ROOT="${FLOW_POSV3_CI_ROOT:-/srv/build/flow-posv3-ci}"           # posv3ci: work folders, the build lock
+OUT_DIR="${FLOW_POSV3_OUT:-/srv/build/flow-posv3-out}"              # posv3ci:posv3git 2750: bundles and status files
+GIT_HOME="${FLOW_POSV3_GIT_HOME:-/var/lib/posv3git}"
+CI_HOME="${FLOW_POSV3_CI_HOME:-$CI_ROOT/home}"
+TOKEN_FILE="${FLOW_GITHUB_TOKEN_FILE:-${FLOW_POSV3_TOKEN_FILE:-}}"   # the worker's per-job file; the second is a test stand-in
 SKIP_MUSL="${FLOW_POSV3_SKIP_MUSL:-}"
 PHPUNIT_PHAR="${POSV3_PHPUNIT_PHAR:-/opt/flow-tools/phpunit/phpunit-11.phar}"   # worker.posv3-build.toml sets it
-EXPORT_DIR="${FLOW_POSV3_EXPORT:-}"
+MIRROR="$GIT_ROOT/mirror.git"
 DISK_STOP=90
+BOT_NAME="Radiance Flow"
+BOT_EMAIL="flow@radianceph.com"
 
 STEP="start"
 say() { STEP="$*"; echo "› $*"; }
@@ -35,104 +48,266 @@ die() { echo "✗ $*" >&2; exit 2; }
 on_err() { local rc=$1 line=$2; trap - ERR; echo "✗ $STEP failed (exit $rc, line $line)" >&2; exit "$rc"; }
 trap 'on_err $? $LINENO' ERR
 
+test_mode=""
+if [[ "$REPO_URL" == file://* ]]; then test_mode=1; fi
+if [[ -z "$test_mode" ]]; then
+    for v in FLOW_POSV3_GIT_USER FLOW_POSV3_CI_USER FLOW_POSV3_GIT_ROOT FLOW_POSV3_CI_ROOT FLOW_POSV3_OUT FLOW_POSV3_GIT_HOME \
+        FLOW_POSV3_CI_HOME FLOW_POSV3_TOKEN_FILE FLOW_POSV3_SKIP_MUSL FLOW_POSV3_TEST_PUSH_DEST; do
+        [[ -z "${!v:-}" ]] || die "$v is for a test against a file:// remote only"
+    done
+fi
+
 mode="${1:-}"
-case "$mode" in ci|release) ;; *) die "mode must be ci or release" ;; esac
+case "$mode" in
+    fetch-ci | fetch-release | push) role=git; want_user="$GIT_USER" ;;
+    ci | build) role=ci; want_user="$CI_USER" ;;
+    *) die "mode must be fetch-ci, fetch-release, push, ci or build" ;;
+esac
+[[ "$(id -un)" == "$want_user" ]] || die "$mode runs as $want_user (worker.posv3-build.toml), not $(id -un)"
 sha="${FLOW_PARAM_SHA:-}"
 [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || die "sha must be 40 hex characters"
 sha7="${sha:0:7}"
-[[ -z "$SKIP_MUSL$EXPORT_DIR" || -n "$DRY_RUN" ]] || die "FLOW_POSV3_SKIP_MUSL and FLOW_POSV3_EXPORT are for a dry run only"
+if [[ -z "${FLOW_OUTPUT:-}" && -z "$test_mode" ]]; then die "FLOW_OUTPUT is not set (run this through the Flow worker)"; fi
 
 # lowest priority, once (the worker may already have done it)
 if [[ -z "${FLOW_POSV3_NICED:-}" ]]; then FLOW_POSV3_NICED=1 exec nice -n 19 "$0" "$@"; fi
 
-export HOME="$HOME_DIR"
-# the same locale and clock as GitHub's runner: tests must not depend on this host's settings
+for c in git flock find nice; do command -v "$c" > /dev/null || die "$c is not installed"; done
+work=""
+work_out=""
+php_tmp=""
+cleanup() {
+    cd / || true
+    [[ -n "$work_out" && -f "$work_out" ]] && { echo "test output:"; sed 's/^/  /' "$work_out"; } || true
+    [[ -z "$work" ]] || rm -rf -- "$work"
+    case "$php_tmp" in /var/tmp/flow-posv3.?*) rm -rf -- "$php_tmp" ;; esac
+    if [[ "$role" == git ]]; then
+        find "$GIT_HOME" -maxdepth 1 -name 'run.*' -mmin +1440 -exec rm -rf {} + 2> /dev/null || true
+    else
+        find "$CI_ROOT" -maxdepth 1 -name '.*.lock' ! -name '.release.lock' -mtime +7 -delete 2> /dev/null || true
+    fi
+}
+trap cleanup EXIT
+trap 'exit 143' TERM INT   # a timeout or a cancel still cleans the work folder
 export TZ=UTC LANG=C.UTF-8 LC_ALL=C.UTF-8
-export PATH="$HOME_DIR/.cargo/bin:$PATH"
-export CARGO_HOME="$HOME_DIR/.cargo" RUSTUP_HOME="$HOME_DIR/.rustup"
-export npm_config_cache="$HOME_DIR/.cache/flow-posv3-npm"
+export GIT_TERMINAL_PROMPT=0 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
+
+out_line() {
+    if [[ -n "${FLOW_OUTPUT:-}" ]]; then echo "$1" >> "$FLOW_OUTPUT"; else echo "$1" >> "$work_out"; fi
+}
+disk_check() {
+    local pct
+    pct="$(df --output=pcent "$1" | tail -1 | tr -dc 0-9)"
+    [[ "${pct:-0}" -lt "$DISK_STOP" ]] || die "$(dirname "$1") is ${pct}% full (stops at ${DISK_STOP}%): clean it first"
+}
+
+# ================================================================================================================
+# posv3git: git and curl only
+# ================================================================================================================
+if [[ "$role" == git ]]; then
+    export HOME="$GIT_HOME"
+    umask 027   # group posv3ci reads the mirror, nobody else
+    [[ -z "$test_mode" ]] || mkdir -p "$GIT_HOME" "$GIT_ROOT" "$OUT_DIR"
+    [[ -d "$GIT_HOME" && -w "$GIT_HOME" && -d "$GIT_ROOT" && -w "$GIT_ROOT" ]] || die "$GIT_HOME or $GIT_ROOT is missing (deploy/ribs02/install-posv3-build-deps.sh)"
+    disk_check "$GIT_ROOT"
+    work="$(mktemp -d "$GIT_HOME/run.XXXXXX")"
+    [[ -n "${FLOW_OUTPUT:-}" ]] || work_out="$work/flow-output"
+    # The token is this job's own GitHub App installation token (Flow cuts it to this repo and contents: read for the
+    # fetches, write for the push). The worker leaves it in a 0600 file and names it in FLOW_GITHUB_TOKEN_FILE; git reads
+    # it only through GIT_ASKPASS, never argv or env. No user config of this host.
+    export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=credential.helper GIT_CONFIG_VALUE_0=
+    if [[ "$REPO_URL" == https://* ]]; then
+        [[ -s "$TOKEN_FILE" ]] || die "no GitHub token for this job (needs the GitHub App and github_token in the pipeline step)"
+        cat > "$work/askpass" << 'EOF'
+#!/bin/sh
+case "$1" in
+    Username*) echo x-access-token ;;
+    *) tr -d '[:space:]' < "$POSV3_ASKPASS_FILE" ;;
+esac
+EOF
+        chmod 700 "$work/askpass"
+        export GIT_ASKPASS="$work/askpass" POSV3_ASKPASS_FILE="$TOKEN_FILE"
+    fi
+    m() { git --git-dir="$MIRROR" "$@"; }
+
+    # one mirror operation at a time (fetches and the push share the mirror)
+    exec 8> "$GIT_ROOT/.mirror.lock"
+    say "waiting for the mirror lock"
+    flock -w 1500 8 || die "another job holds $GIT_ROOT/.mirror.lock"
+    if [[ ! -d "$MIRROR" ]]; then git init -q --bare "$MIRROR"; fi
+    if m remote get-url origin > /dev/null 2>&1; then m remote set-url origin "$REPO_URL"; else m remote add origin "$REPO_URL"; fi
+    m config gc.auto 256
+
+    # 0 when the deploy branch already has a release of a commit newer than $sha (the build must not put deploy back)
+    newer_release_on_deploy() {
+        local last last_full
+        m rev-parse -q --verify refs/heads/deploy > /dev/null || return 1
+        last="$(m log -1 --format=%s refs/heads/deploy | sed -nE 's/^Release ([0-9a-f]{7,40}):.*/\1/p')"
+        [[ -n "$last" && "$last" != "$sha7" ]] || return 1
+        last_full="$(m rev-parse -q --verify "$last^{commit}" 2> /dev/null)" || return 1
+        m merge-base --is-ancestor "$sha" "$last_full"
+    }
+    # The one push this wrapper ever makes. The App token can write contents (and GitHub Free has no branch protection), so
+    # the refspec is asserted to be exactly <40 hex>:refs/heads/deploy before git runs (no +, no other ref, no tag, no
+    # --all or --mirror), and the porcelain report is asserted to name exactly that one ref, accepted.
+    push_deploy() {   # <commit sha> <destination ref>
+        local src="$1" dest="$2" refspec out line n=0 flag to
+        [[ "$src" =~ ^[0-9a-f]{40}$ ]] || die "refusing to push: '$src' is not a commit sha"
+        [[ "$dest" == "refs/heads/deploy" ]] || die "refusing to push to '$dest': this job only pushes refs/heads/deploy"
+        refspec="$src:$dest"
+        [[ "$refspec" =~ ^[0-9a-f]{40}:refs/heads/deploy$ ]] || die "refusing refspec '$refspec'"
+        out="$(m push --porcelain --no-follow-tags origin "$refspec" 2>&1)" || die "git push to deploy was refused (did deploy move? run again): $(tr '\n' ' ' <<< "$out")"
+        while IFS= read -r line; do
+            [[ "$line" =~ ^[\ +*=!-]$'\t' ]] || continue
+            n=$((n + 1))
+            flag="${line:0:1}"
+            to="$(cut -f2 <<< "$line")"; to="${to#*:}"
+            [[ "$to" == "refs/heads/deploy" && ( "$flag" == " " || "$flag" == "*" ) ]] || die "git reported an unexpected push result: $line"
+        done <<< "$out"
+        [[ "$n" -eq 1 ]] || die "git reported $n pushed refs, expected exactly refs/heads/deploy"
+    }
+    # fetch main in full and deploy at depth 1 (or drop the local deploy ref when origin has none)
+    fetch_main_and_deploy() {
+        local rc=0
+        say "fetching main and deploy"
+        m fetch -q --no-tags origin "+refs/heads/main:refs/heads/main"
+        m ls-remote -q --exit-code --heads origin deploy > /dev/null || rc=$?
+        [[ "$rc" -eq 0 || "$rc" -eq 2 ]] || die "cannot read $REPO_URL (git ls-remote exit $rc)"
+        if [[ "$rc" -eq 0 ]]; then
+            m fetch -q --no-tags --depth 1 origin "+refs/heads/deploy:refs/heads/deploy"
+            # the one shallow boundary is the tip just fetched: drop the stale entries of earlier tips (they hide parents)
+            m rev-parse refs/heads/deploy > "$MIRROR/shallow"
+        else
+            m update-ref -d refs/heads/deploy 2> /dev/null || true
+        fi
+    }
+
+    case "$mode" in
+        fetch-ci)
+            say "fetching ${sha7} into the mirror"
+            m fetch -q --no-tags origin "+$sha:refs/flow/sha/$sha"
+            [[ "$(m rev-parse "refs/flow/sha/$sha^{commit}")" == "$sha" ]] || die "the mirror has not $sha"
+            # keep the refs of commits from the last 2 days (a CI that is still fetching needs its own)
+            cutoff=$(( $(date +%s) - 172800 ))
+            while read -r ref ts; do
+                [[ "$ts" -ge "$cutoff" ]] || m update-ref -d "$ref"
+            done < <(m for-each-ref --format='%(refname) %(committerdate:unix)' refs/flow/sha/)
+            m gc --auto -q
+            echo "› mirror has ${sha7}"
+            ;;
+        fetch-release)
+            fetch_main_and_deploy
+            m cat-file -e "$sha^{commit}" 2> /dev/null || die "$sha is not on main of $REPO_URL"
+            m merge-base --is-ancestor "$sha" refs/heads/main || die "$sha is not an ancestor of origin/main: only main is released"
+            m update-ref "refs/flow/sha/$sha" "$sha"
+            if newer_release_on_deploy; then
+                m update-ref "refs/flow/skip/$sha" "$(m rev-parse refs/heads/deploy)"
+                echo "› a release newer than ${sha7} is already on deploy: the build will skip"
+                out_line "skip=true"
+            else
+                m update-ref -d "refs/flow/skip/$sha" 2> /dev/null || true
+                out_line "skip=false"
+            fi
+            m gc --auto -q
+            echo "› mirror has ${sha7} (main) and the deploy tip"
+            ;;
+        push)
+            status="$OUT_DIR/$sha.status"
+            [[ -r "$status" ]] || die "no build result for ${sha7} in $OUT_DIR"
+            fetch_main_and_deploy
+            tip="$(m rev-parse -q --verify refs/heads/deploy || true)"
+            if grep -qx 'changed=false' "$status"; then
+                echo "› the build changed nothing for ${sha7}: nothing to push"
+                out_line "release_commit=${tip:-none}"
+                out_line "rel_sha7=$sha7"
+                out_line "changed=false"
+                exit 0
+            fi
+            grep -qx 'changed=true' "$status" || die "the build result for ${sha7} is neither changed=true nor changed=false"
+            m merge-base --is-ancestor "$sha" refs/heads/main || die "$sha is no longer on main: not pushing"
+            say "checking the bundle"
+            [[ -r "$OUT_DIR/$sha.bundle" ]] || die "no bundle for ${sha7} in $OUT_DIR"
+            cp -- "$OUT_DIR/$sha.bundle" "$work/candidate.bundle"   # our own copy: what is verified is what is fetched
+            m bundle verify -q "$work/candidate.bundle" > /dev/null 2>&1 || die "the bundle does not verify (git bundle verify)"
+            heads="$(m bundle list-heads "$work/candidate.bundle" | awk '{print $2}')"
+            [[ "$heads" == "refs/heads/deploy" ]] || die "the bundle must carry exactly refs/heads/deploy"
+            m fetch -q --no-tags "$work/candidate.bundle" "+refs/heads/deploy:refs/flow/candidate"
+            cand="$(m rev-parse "refs/flow/candidate^{commit}")"
+            parents="$(m rev-list --parents -n 1 "$cand" | awk '{$1=""; sub(/^ /, ""); print}')"
+            [[ "$parents" != *" "* ]] || die "the candidate is a merge: it must have one parent"
+            if [[ -n "$parents" ]]; then
+                if [[ "$parents" != "${tip:-none}" ]]; then
+                    if [[ -n "$tip" ]] && m merge-base --is-ancestor "$tip" "$parents"; then
+                        die "the bundle must hold exactly one new commit (it has more on top of ${tip:0:7})"
+                    fi
+                    if newer_release_on_deploy; then
+                        echo "› deploy moved and already has a release newer than ${sha7}: nothing to push"
+                        out_line "release_commit=$tip"
+                        out_line "rel_sha7=$sha7"
+                        out_line "changed=false"
+                        exit 0
+                    fi
+                    die "deploy moved (the bundle is on ${parents:0:7}, deploy is ${tip:0:7}): run again"
+                fi
+                [[ "$(m rev-list --count "$cand" "^$tip")" -eq 1 ]] || die "the bundle must hold exactly one new commit"
+                [[ "$(m rev-parse "$cand^{tree}")" != "$(m rev-parse "$tip^{tree}")" ]] || die "the candidate changes nothing"
+            else
+                [[ -z "$tip" ]] || die "the candidate is a root commit but deploy has history (deploy moved): run again"
+                [[ "$(m rev-list --count "$cand")" -eq 1 ]] || die "the bundle must hold exactly one commit"
+            fi
+            want_msg="Release ${sha7}: $(m log -1 --format=%s "$sha")"
+            [[ "$(m log -1 --format=%B "$cand")" == "$want_msg" ]] || die "the candidate's message is not \"$want_msg\""
+            ident="$(m log -1 --format='%an <%ae>|%cn <%ce>' "$cand")"
+            [[ "$ident" == "$BOT_NAME <$BOT_EMAIL>|$BOT_NAME <$BOT_EMAIL>" ]] || die "the candidate's author or committer is not $BOT_NAME <$BOT_EMAIL> ($ident)"
+            say "pushing ${cand:0:7} to deploy"
+            dest=refs/heads/deploy   # a constant; only a test against a file:// remote may name another, to see it refused
+            [[ -z "$test_mode" || -z "${FLOW_POSV3_TEST_PUSH_DEST:-}" ]] || dest="$FLOW_POSV3_TEST_PUSH_DEST"
+            push_deploy "$cand" "$dest"
+            m update-ref refs/heads/deploy "$cand"
+            echo "› pushed deploy ${cand:0:7}: $want_msg"
+            out_line "release_commit=$cand"
+            out_line "rel_sha7=$sha7"
+            out_line "changed=true"
+            ;;
+    esac
+    exit 0
+fi
+
+# ================================================================================================================
+# posv3ci: runs the repo's code, holds no token
+# ================================================================================================================
+export HOME="$CI_HOME"
+export PATH="$CI_HOME/.cargo/bin:$PATH"
+export CARGO_HOME="$CI_HOME/.cargo" RUSTUP_HOME="$CI_HOME/.rustup"
+export npm_config_cache="$CI_HOME/.cache/flow-posv3-npm"
 jobs=$(nproc); [[ "$jobs" -le 6 ]] || jobs=6
 export CARGO_BUILD_JOBS="$jobs" CARGO_TERM_COLOR=never
 export CI=true
-
-work_out=""
-php_tmp=""
-if [[ -z "${FLOW_OUTPUT:-}" ]]; then
-    [[ -n "$DRY_RUN" ]] || die "FLOW_OUTPUT is not set (run this through the Flow worker)"
-fi
-out_line() { if [[ -n "$work_out" ]]; then echo "$1" >> "$work_out"; else echo "$1" >> "$FLOW_OUTPUT"; fi; }
-
-for c in git php node npm flock jq find xargs nice; do command -v "$c" > /dev/null || die "$c is not installed"; done
-[[ -n "$DRY_RUN" ]] && install -d -m 750 "$WORK_ROOT"
-[[ -d "$WORK_ROOT" && -w "$WORK_ROOT" ]] || die "$WORK_ROOT is missing or not writable (deploy/ribs02/install-posv3-build-deps.sh)"
-pct="$(df --output=pcent "$WORK_ROOT" | tail -1 | tr -dc 0-9)"
-[[ "${pct:-0}" -lt "$DISK_STOP" ]] || die "$(dirname "$WORK_ROOT") is ${pct}% full (stops at ${DISK_STOP}%): clean it first"
+for c in php node npm xargs file; do command -v "$c" > /dev/null || die "$c is not installed"; done
+[[ -z "$test_mode" ]] || mkdir -p "$CI_ROOT" "$CI_HOME" "$OUT_DIR"
+[[ -d "$CI_ROOT" && -w "$CI_ROOT" ]] || die "$CI_ROOT is missing or not writable (deploy/ribs02/install-posv3-build-deps.sh)"
+disk_check "$CI_ROOT"
 [[ -r "$PHPUNIT_PHAR" ]] || die "no PHPUnit at $PHPUNIT_PHAR (deploy/ribs02/install-posv3-build-deps.sh)"
 
-# --- the work folder: fresh each run, gone at the end, success or failure ------------------------------------------
-# two runs of one sha and mode (a push and its pull request) must not share a folder: the second waits for the first
-exec 8> "$WORK_ROOT/.$sha7-$mode.lock"
-flock -w 2400 8 || die "another $mode run of $sha7 holds $WORK_ROOT/.$sha7-$mode.lock"
-work="$WORK_ROOT/$sha7-$mode"
-cleanup() {
-    cd / || true
-    # a worktree's files are plain files here; nothing outside $work is touched
-    [[ -n "$work_out" && -f "$work_out" ]] && { echo "dry run output:"; sed 's/^/  /' "$work_out"; } || true
-    case "$work" in "$WORK_ROOT"/?*) rm -rf -- "$work" ;; esac
-    case "$php_tmp" in /var/tmp/flow-posv3.?*) rm -rf -- "$php_tmp" ;; esac
-    find "$WORK_ROOT" -maxdepth 1 -name '.*.lock' ! -name '.release.lock' -mtime +7 -delete 2> /dev/null || true
-}
-trap cleanup EXIT
-trap 'exit 143' TERM INT   # a timeout or a cancel still cleans the folder
+# the work folder: fresh each run, gone at the end, success or failure; two runs of one sha and mode must not share it
+exec 7> "$CI_ROOT/.$sha7-$mode.lock"
+flock -w 2400 7 || die "another $mode run of $sha7 holds $CI_ROOT/.$sha7-$mode.lock"
+work="$CI_ROOT/$sha7-$mode"
 rm -rf -- "$work"
 mkdir -p "$work/tmp"
 export TMPDIR="$work/tmp"
 [[ -n "${FLOW_OUTPUT:-}" ]] || work_out="$work/flow-output"
 
-# --- git: the token only through GIT_ASKPASS reading the file; no user config of this host ---------------------------
-export GIT_TERMINAL_PROMPT=0 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
-export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=credential.helper GIT_CONFIG_VALUE_0=
-if [[ "$REPO_URL" == https://* ]]; then
-    [[ -r "$TOKEN_FILE" ]] || die "no GitHub token at $TOKEN_FILE"
-    cat > "$work/askpass" << 'EOF'
-#!/bin/sh
-case "$1" in
-    Username*) echo x-access-token ;;
-    *) tr -d '[:space:]' < "$FLOW_POSV3_TOKEN_FILE" ;;
-esac
-EOF
-    chmod 700 "$work/askpass"
-    export GIT_ASKPASS="$work/askpass" FLOW_POSV3_TOKEN_FILE="$TOKEN_FILE"
-fi
-export GIT_AUTHOR_NAME="Radiance Flow" GIT_AUTHOR_EMAIL="flow@radianceph.com"
-export GIT_COMMITTER_NAME="Radiance Flow" GIT_COMMITTER_EMAIL="flow@radianceph.com"
+# git reads the mirror (owned by posv3git) over file://; safe.directory comes in through the protected command scope
+export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="$MIRROR"
+export GIT_AUTHOR_NAME="$BOT_NAME" GIT_AUTHOR_EMAIL="$BOT_EMAIL" GIT_COMMITTER_NAME="$BOT_NAME" GIT_COMMITTER_EMAIL="$BOT_EMAIL"
 
 src="$work/src"
 git init -q "$src"
 cd "$src"
-git remote add origin "$REPO_URL"
+git remote add origin "file://$MIRROR"
 
-if [[ "$mode" == release ]]; then
-    # only one release at a time: they commit to one branch, and the deploy workflow's concurrency group did the same
-    mkdir -p "$WORK_ROOT"
-    exec 9> "$WORK_ROOT/.release.lock"
-    say "waiting for the release lock"
-    flock -w 2400 9 || die "another release holds $WORK_ROOT/.release.lock"
-    say "fetching the full history of main (fetch-depth: 0) for ${sha7}"
-    git fetch -q --no-tags origin "+refs/heads/main:refs/remotes/origin/main"
-    git cat-file -e "$sha^{commit}" 2> /dev/null || die "$sha is not on main of $REPO_URL"
-    git merge-base --is-ancestor "$sha" origin/main || die "$sha is not an ancestor of origin/main: only main is released"
-    git checkout -q --detach "$sha"
-else
-    say "fetching ${sha7}"
-    git fetch -q --no-tags --depth 1 origin "$sha"
-    git checkout -q --detach FETCH_HEAD
-fi
-[[ "$(git rev-parse HEAD)" == "$sha" ]] || die "checked out $(git rev-parse HEAD), wanted $sha"
-subject="$(git log -1 --format=%s "$sha")"
-echo "› $mode: ${sha7} $subject"
-
-# --- the report engine: static musl (release only) -----------------------------------------------------------------
+# --- the report engine: static musl (build only) ---------------------------------------------------------------------
 build_report() {
     # Hostinger runs glibc 2.34: the release binary is fully static (musl; the bundled SQLite needs musl-gcc)
     export CARGO_TARGET_DIR="$work/target"
@@ -140,7 +315,7 @@ build_report() {
     cargo test --release --manifest-path reports/Cargo.toml -- --test-threads=2
     mkdir -p bin
     if [[ -n "$SKIP_MUSL" ]]; then
-        echo "› DRY RUN without musl-gcc: a glibc rpos-report stands in for the static one"
+        echo "› TEST without musl-gcc: a glibc rpos-report stands in for the static one"
         say "report engine: cargo build --release (glibc stand-in)"
         cargo build --release --manifest-path reports/Cargo.toml
         cp "$CARGO_TARGET_DIR/release/rpos-report" bin/rpos-report
@@ -169,8 +344,8 @@ checks() {
         grep -v '^No syntax errors detected' "$work/lint.log" >&2 || true
         die "php -l found a syntax error"
     fi
-    say "npm ci"
-    npm ci --no-audit --no-fund --loglevel=error
+    say "npm ci (no install scripts)"
+    npm ci --ignore-scripts --no-audit --no-fund --loglevel=error
     say "the browser code (tsc strict, then built into public/js for the tests)"
     tools/build-js.sh --check
     say "PHPUnit"
@@ -195,31 +370,50 @@ checks() {
     echo "› PHPUnit: $tests tests, no failures"
 }
 
+fetch_sha() {
+    say "fetching ${sha7} from the mirror"
+    git fetch -q --no-tags --depth 1 origin "refs/flow/sha/$sha"
+    git checkout -q --detach FETCH_HEAD
+    [[ "$(git rev-parse HEAD)" == "$sha" ]] || die "checked out $(git rev-parse HEAD), wanted $sha"
+    subject="$(git log -1 --format=%s "$sha")"
+    echo "› $mode: ${sha7} $subject"
+}
+
 if [[ "$mode" == ci ]]; then
+    fetch_sha
     checks
     echo "› CI passed for ${sha7}"
     exit 0
 fi
 
-# --- release -------------------------------------------------------------------------------------------------------
-# a build of an older commit than the one already released must not put the deploy branch back
+# --- build ---------------------------------------------------------------------------------------------------------
+# one build at a time (they all commit on top of the one deploy tip)
+exec 9> "$CI_ROOT/.release.lock"
+say "waiting for the build lock"
+flock -w 2400 9 || die "another build holds $CI_ROOT/.release.lock"
+umask 027   # the bundle is read by group posv3git
+mkdir -p "$OUT_DIR"
+rm -f -- "$OUT_DIR/$sha.bundle" "$OUT_DIR/$sha.status"
+find "$OUT_DIR" -maxdepth 1 -type f \( -name '*.bundle' -o -name '*.status' -o -name '.*.new' \) -mtime +2 -delete 2> /dev/null || true
+write_status() { printf 'changed=%s\n' "$1" > "$OUT_DIR/.$sha.status.new"; mv -f "$OUT_DIR/.$sha.status.new" "$OUT_DIR/$sha.status"; }
+
+# a release a newer commit already made: nothing to build (fetch-release saw it in the mirror)
+skip="$(git ls-remote origin "refs/flow/skip/$sha")"
+if [[ -n "$skip" ]]; then
+    echo "› a release newer than ${sha7} is already on deploy: nothing to do"
+    write_status false
+    out_line "changed=false"
+    out_line "rel_sha7=$sha7"
+    exit 0
+fi
+fetch_sha
 rc=0
 git ls-remote -q --exit-code --heads origin deploy > /dev/null || rc=$?
-[[ "$rc" -eq 0 || "$rc" -eq 2 ]] || die "cannot read $REPO_URL (git ls-remote exit $rc)"
+[[ "$rc" -eq 0 || "$rc" -eq 2 ]] || die "cannot read the mirror (git ls-remote exit $rc)"
+tip=""
 if [[ "$rc" -eq 0 ]]; then
     git fetch -q --no-tags --depth 1 origin "+refs/heads/deploy:refs/remotes/origin/deploy"
-    has_deploy=1
-    last="$(git log -1 --format=%s origin/deploy | sed -nE 's/^Release ([0-9a-f]{7,40}):.*/\1/p')"
-    if [[ -n "$last" && "$last" != "$sha7" ]] && last_full="$(git rev-parse -q --verify "$last^{commit}" 2> /dev/null)" \
-        && git merge-base --is-ancestor "$sha" "$last_full"; then
-        echo "› $last, a newer commit than ${sha7}, is already released on deploy: nothing to do"
-        out_line "release_commit=$(git rev-parse origin/deploy)"
-        out_line "rel_sha7=$sha7"
-        out_line "changed=false"
-        exit 0
-    fi
-else
-    has_deploy=""
+    tip="$(git rev-parse origin/deploy)"
 fi
 
 build_report
@@ -253,8 +447,8 @@ for f in public/boot.php public/index.php engine/ignition.php modules/guard/Guar
     [[ -e "$out/$f" ]] || die "the release tree has no $f"
 done
 
-say "commit it to the deploy branch"
-if [[ -n "$has_deploy" ]]; then
+say "commit it on the deploy tip"
+if [[ -n "$tip" ]]; then
     git worktree add -q -B deploy "$work/deploy" origin/deploy
 else
     git worktree add -q --orphan -b deploy "$work/deploy"
@@ -265,31 +459,24 @@ cd "$work/deploy"
 git add -A -f .
 if git diff --cached --quiet; then
     echo "› Nothing changed: the deploy branch already has this tree"
-    out_line "release_commit=$(git rev-parse HEAD 2> /dev/null || echo none)"
-    out_line "rel_sha7=$sha7"
+    write_status false
     out_line "changed=false"
+    out_line "rel_sha7=$sha7"
     exit 0
 fi
 git commit -q -m "Release ${sha7}: ${subject}"
 release_commit="$(git rev-parse HEAD)"
 echo "› committed $release_commit: Release ${sha7}: ${subject}"
 
-if [[ -n "$DRY_RUN" ]]; then
-    echo "› DRY RUN: not pushing $release_commit"
-    if [[ -n "$EXPORT_DIR" ]]; then
-        mkdir -p "$EXPORT_DIR"
-        git ls-tree -r HEAD > "$EXPORT_DIR/ls-tree.txt"
-        git ls-tree -r --name-only HEAD > "$EXPORT_DIR/files.txt"
-        echo "› exported the file list to $EXPORT_DIR"
-    fi
+say "the bundle (posv3git checks it and pushes; this user never pushes)"
+if [[ -n "$tip" ]]; then
+    git bundle create -q "$OUT_DIR/.$sha.bundle.new" refs/heads/deploy "^$tip"
 else
-    say "push to the deploy branch"
-    # main may have moved while this ran, but only a commit that is still on main may go out; deploy moves by fast-forward only
-    git fetch -q --no-tags origin "+refs/heads/main:refs/remotes/origin/main"
-    git merge-base --is-ancestor "$sha" origin/main || die "$sha is no longer on main: not pushing"
-    git push -q origin "HEAD:refs/heads/deploy" || die "git push to deploy was refused (did deploy move? run it again)"
-    echo "› pushed deploy ${release_commit:0:7}"
+    git bundle create -q "$OUT_DIR/.$sha.bundle.new" refs/heads/deploy
 fi
-out_line "release_commit=$release_commit"
-out_line "rel_sha7=$sha7"
+mv -f "$OUT_DIR/.$sha.bundle.new" "$OUT_DIR/$sha.bundle"
+write_status true
+echo "› bundle $OUT_DIR/$sha.bundle"
 out_line "changed=true"
+out_line "rel_sha7=$sha7"
+out_line "candidate=$release_commit"

@@ -8,6 +8,7 @@ command = ["/opt/radiance-flow/flow-site", "build"]
 user = "ghrunner"
 workdir = "/srv/build/runners/home"
 timeout = 1800
+github_token = "read"   # the job's own GitHub App token (FLOW_GITHUB_TOKEN_FILE), contents: read
 
 [job.params.site]
 type = "choice"
@@ -25,6 +26,7 @@ command = ["/opt/radiance-flow/flow-site", "deploy"]
 user = "ghrunner"
 workdir = "/srv/build/runners/home"
 timeout = 900
+github_token = "write"   # releases are written: contents: write
 
 [job.params.site]
 type = "choice"
