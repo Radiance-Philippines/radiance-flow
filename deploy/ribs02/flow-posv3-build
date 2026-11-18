@@ -1,0 +1,295 @@
+#!/usr/bin/env bash
+# Radiance Flow CI and release build for POS v3 on ribs02 (radiance-flow#26, docs/POSV3-CI.md). It replaces the two
+# GitHub Actions workflows of Radiance-Philippines/radiance-pos (.github/workflows/ci.yml and deploy.yml) and builds
+# the same thing. The ribs02 runner runs it as ghrunner, with the mode fixed in worker.posv3-build.toml and only typed
+# parameters from the job (FLOW_PARAM_*):
+#   flow-posv3-build ci       sha=<40 hex>   fetch exactly that commit, php -l, npm ci + tsc/esbuild, PHPUnit 11;
+#                                            writes ok, tests, failures to $FLOW_OUTPUT
+#   flow-posv3-build release  sha=<40 hex>   (a commit on main) the report engine (static musl), the same checks, the
+#                                            release tree, and one commit "Release <sha7>: <subject>" on the deploy branch;
+#                                            writes release_commit, rel_sha7, changed to $FLOW_OUTPUT
+# The GitHub token (the org's, in ghrunner's home) reaches git only through GIT_ASKPASS reading the file: it is never
+# on a command line, in a URL or in the environment.
+#
+# Test-only switches, never set by worker.posv3-build.toml (the worker passes only the job's own env and params):
+#   FLOW_POSV3_REPO_URL     the repo to fetch from and push to (default the org's radiance-pos on GitHub; file://… to test)
+#   FLOW_POSV3_DRY_RUN=1    build everything, commit on the deploy branch locally, but never push
+#   FLOW_POSV3_SKIP_MUSL=1  (dry run only) a glibc rpos-report stands in for the musl one, for a host without musl-gcc
+#   FLOW_POSV3_EXPORT=<dir> (dry run only) leaves the deploy commit's `ls-tree -r` and file list in <dir>
+#   FLOW_POSV3_HOME, FLOW_POSV3_WORK_ROOT, FLOW_POSV3_TOKEN_FILE   other homes and folders for the same
+set -Eeuo pipefail
+
+HOME_DIR="${FLOW_POSV3_HOME:-/srv/build/runners/home}"
+WORK_ROOT="${FLOW_POSV3_WORK_ROOT:-/srv/build/flow-posv3}"
+REPO_URL="${FLOW_POSV3_REPO_URL:-https://github.com/Radiance-Philippines/radiance-pos.git}"
+TOKEN_FILE="${FLOW_POSV3_TOKEN_FILE:-$HOME_DIR/.config/radiance-flow/github-token}"
+DRY_RUN="${FLOW_POSV3_DRY_RUN:-}"
+SKIP_MUSL="${FLOW_POSV3_SKIP_MUSL:-}"
+PHPUNIT_PHAR="${POSV3_PHPUNIT_PHAR:-/opt/flow-tools/phpunit/phpunit-11.phar}"   # worker.posv3-build.toml sets it
+EXPORT_DIR="${FLOW_POSV3_EXPORT:-}"
+DISK_STOP=90
+
+STEP="start"
+say() { STEP="$*"; echo "› $*"; }
+die() { echo "✗ $*" >&2; exit 2; }
+on_err() { local rc=$1 line=$2; trap - ERR; echo "✗ $STEP failed (exit $rc, line $line)" >&2; exit "$rc"; }
+trap 'on_err $? $LINENO' ERR
+
+mode="${1:-}"
+case "$mode" in ci|release) ;; *) die "mode must be ci or release" ;; esac
+sha="${FLOW_PARAM_SHA:-}"
+[[ "$sha" =~ ^[0-9a-f]{40}$ ]] || die "sha must be 40 hex characters"
+sha7="${sha:0:7}"
+[[ -z "$SKIP_MUSL$EXPORT_DIR" || -n "$DRY_RUN" ]] || die "FLOW_POSV3_SKIP_MUSL and FLOW_POSV3_EXPORT are for a dry run only"
+
+# lowest priority, once (the worker may already have done it)
+if [[ -z "${FLOW_POSV3_NICED:-}" ]]; then FLOW_POSV3_NICED=1 exec nice -n 19 "$0" "$@"; fi
+
+export HOME="$HOME_DIR"
+# the same locale and clock as GitHub's runner: tests must not depend on this host's settings
+export TZ=UTC LANG=C.UTF-8 LC_ALL=C.UTF-8
+export PATH="$HOME_DIR/.cargo/bin:$PATH"
+export CARGO_HOME="$HOME_DIR/.cargo" RUSTUP_HOME="$HOME_DIR/.rustup"
+export npm_config_cache="$HOME_DIR/.cache/flow-posv3-npm"
+jobs=$(nproc); [[ "$jobs" -le 6 ]] || jobs=6
+export CARGO_BUILD_JOBS="$jobs" CARGO_TERM_COLOR=never
+export CI=true
+
+work_out=""
+php_tmp=""
+if [[ -z "${FLOW_OUTPUT:-}" ]]; then
+    [[ -n "$DRY_RUN" ]] || die "FLOW_OUTPUT is not set (run this through the Flow worker)"
+fi
+out_line() { if [[ -n "$work_out" ]]; then echo "$1" >> "$work_out"; else echo "$1" >> "$FLOW_OUTPUT"; fi; }
+
+for c in git php node npm flock jq find xargs nice; do command -v "$c" > /dev/null || die "$c is not installed"; done
+[[ -n "$DRY_RUN" ]] && install -d -m 750 "$WORK_ROOT"
+[[ -d "$WORK_ROOT" && -w "$WORK_ROOT" ]] || die "$WORK_ROOT is missing or not writable (deploy/ribs02/install-posv3-build-deps.sh)"
+pct="$(df --output=pcent "$WORK_ROOT" | tail -1 | tr -dc 0-9)"
+[[ "${pct:-0}" -lt "$DISK_STOP" ]] || die "$(dirname "$WORK_ROOT") is ${pct}% full (stops at ${DISK_STOP}%): clean it first"
+[[ -r "$PHPUNIT_PHAR" ]] || die "no PHPUnit at $PHPUNIT_PHAR (deploy/ribs02/install-posv3-build-deps.sh)"
+
+# --- the work folder: fresh each run, gone at the end, success or failure ------------------------------------------
+# two runs of one sha and mode (a push and its pull request) must not share a folder: the second waits for the first
+exec 8> "$WORK_ROOT/.$sha7-$mode.lock"
+flock -w 2400 8 || die "another $mode run of $sha7 holds $WORK_ROOT/.$sha7-$mode.lock"
+work="$WORK_ROOT/$sha7-$mode"
+cleanup() {
+    cd / || true
+    # a worktree's files are plain files here; nothing outside $work is touched
+    [[ -n "$work_out" && -f "$work_out" ]] && { echo "dry run output:"; sed 's/^/  /' "$work_out"; } || true
+    case "$work" in "$WORK_ROOT"/?*) rm -rf -- "$work" ;; esac
+    case "$php_tmp" in /var/tmp/flow-posv3.?*) rm -rf -- "$php_tmp" ;; esac
+    find "$WORK_ROOT" -maxdepth 1 -name '.*.lock' ! -name '.release.lock' -mtime +7 -delete 2> /dev/null || true
+}
+trap cleanup EXIT
+trap 'exit 143' TERM INT   # a timeout or a cancel still cleans the folder
+rm -rf -- "$work"
+mkdir -p "$work/tmp"
+export TMPDIR="$work/tmp"
+[[ -n "${FLOW_OUTPUT:-}" ]] || work_out="$work/flow-output"
+
+# --- git: the token only through GIT_ASKPASS reading the file; no user config of this host ---------------------------
+export GIT_TERMINAL_PROMPT=0 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
+export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=credential.helper GIT_CONFIG_VALUE_0=
+if [[ "$REPO_URL" == https://* ]]; then
+    [[ -r "$TOKEN_FILE" ]] || die "no GitHub token at $TOKEN_FILE"
+    cat > "$work/askpass" << 'EOF'
+#!/bin/sh
+case "$1" in
+    Username*) echo x-access-token ;;
+    *) tr -d '[:space:]' < "$FLOW_POSV3_TOKEN_FILE" ;;
+esac
+EOF
+    chmod 700 "$work/askpass"
+    export GIT_ASKPASS="$work/askpass" FLOW_POSV3_TOKEN_FILE="$TOKEN_FILE"
+fi
+export GIT_AUTHOR_NAME="Radiance Flow" GIT_AUTHOR_EMAIL="flow@radianceph.com"
+export GIT_COMMITTER_NAME="Radiance Flow" GIT_COMMITTER_EMAIL="flow@radianceph.com"
+
+src="$work/src"
+git init -q "$src"
+cd "$src"
+git remote add origin "$REPO_URL"
+
+if [[ "$mode" == release ]]; then
+    # only one release at a time: they commit to one branch, and the deploy workflow's concurrency group did the same
+    mkdir -p "$WORK_ROOT"
+    exec 9> "$WORK_ROOT/.release.lock"
+    say "waiting for the release lock"
+    flock -w 2400 9 || die "another release holds $WORK_ROOT/.release.lock"
+    say "fetching the full history of main (fetch-depth: 0) for ${sha7}"
+    git fetch -q --no-tags origin "+refs/heads/main:refs/remotes/origin/main"
+    git cat-file -e "$sha^{commit}" 2> /dev/null || die "$sha is not on main of $REPO_URL"
+    git merge-base --is-ancestor "$sha" origin/main || die "$sha is not an ancestor of origin/main: only main is released"
+    git checkout -q --detach "$sha"
+else
+    say "fetching ${sha7}"
+    git fetch -q --no-tags --depth 1 origin "$sha"
+    git checkout -q --detach FETCH_HEAD
+fi
+[[ "$(git rev-parse HEAD)" == "$sha" ]] || die "checked out $(git rev-parse HEAD), wanted $sha"
+subject="$(git log -1 --format=%s "$sha")"
+echo "› $mode: ${sha7} $subject"
+
+# --- the report engine: static musl (release only) -----------------------------------------------------------------
+build_report() {
+    # Hostinger runs glibc 2.34: the release binary is fully static (musl; the bundled SQLite needs musl-gcc)
+    export CARGO_TARGET_DIR="$work/target"
+    say "report engine: cargo test --release"
+    cargo test --release --manifest-path reports/Cargo.toml -- --test-threads=2
+    mkdir -p bin
+    if [[ -n "$SKIP_MUSL" ]]; then
+        echo "› DRY RUN without musl-gcc: a glibc rpos-report stands in for the static one"
+        say "report engine: cargo build --release (glibc stand-in)"
+        cargo build --release --manifest-path reports/Cargo.toml
+        cp "$CARGO_TARGET_DIR/release/rpos-report" bin/rpos-report
+        strip bin/rpos-report
+    else
+        command -v musl-gcc > /dev/null || die "musl-gcc is not installed (deploy/ribs02/install-posv3-build-deps.sh)"
+        rustup target list --installed | grep -qx x86_64-unknown-linux-musl || die "the musl rust target is missing (deploy/ribs02/install-posv3-build-deps.sh)"
+        say "report engine: cargo build --release --target x86_64-unknown-linux-musl"
+        CC_x86_64_unknown_linux_musl=musl-gcc cargo build --release --target x86_64-unknown-linux-musl --manifest-path reports/Cargo.toml
+        cp "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/rpos-report" bin/rpos-report
+        strip bin/rpos-report
+        say "report engine: it must be static"
+        fout="$(file bin/rpos-report)"
+        echo "$fout" >&2
+        grep -Eq 'statically linked|static-pie linked' <<< "$fout" || die "bin/rpos-report is not a static binary"
+    fi
+    say "report engine: --version"
+    bin/rpos-report --version
+}
+
+# --- the checks (ci.yml's steps; deploy.yml's "Check") ---------------------------------------------------------------
+checks() {
+    say "PHP syntax of every file (php -l)"
+    if ! find . -name '*.php' -not -path './.git/*' -not -path './node_modules/*' -not -path './reports/target/*' -print0 \
+        | xargs -0 -n1 -P4 php -l > "$work/lint.log" 2>&1; then
+        grep -v '^No syntax errors detected' "$work/lint.log" >&2 || true
+        die "php -l found a syntax error"
+    fi
+    say "npm ci"
+    npm ci --no-audit --no-fund --loglevel=error
+    say "the browser code (tsc strict, then built into public/js for the tests)"
+    tools/build-js.sh --check
+    say "PHPUnit"
+    local log="$work/phpunit.log" rc=0 tests=0 failures=0 line
+    # PHPUnit's temp files go outside /srv/build: tools/seed-demo.php treats anything under /srv/build as "a copy, never a
+    # live shop", so SeedDemoTest's "a shop file is refused" case fails when TMPDIR is inside /srv/build (GitHub's is /tmp)
+    php_tmp="$(mktemp -d /var/tmp/flow-posv3.XXXXXX)"
+    TMPDIR="$php_tmp" php "$PHPUNIT_PHAR" --no-progress 2>&1 | tee "$log" || rc=$?
+    if line="$(grep -E '^OK \(' "$log" | tail -1)"; then
+        tests="$(sed -E 's/^OK \(([0-9]+) tests?.*/\1/' <<< "$line")"
+    elif line="$(grep -E '^Tests: [0-9]+' "$log" | tail -1)"; then
+        tests="$(sed -E 's/^Tests: ([0-9]+).*/\1/' <<< "$line")"
+        failures="$(grep -oE '(Failures|Errors|Warnings|Risky): [0-9]+' <<< "$line" | grep -oE '[0-9]+' | awk '{s+=$1} END{print s+0}' || true)"   # "OK, but there were issues" lists only deprecations: 0 here
+    fi
+    out_line "tests=$tests"
+    out_line "failures=${failures:-0}"
+    if [[ "$rc" -ne 0 ]]; then
+        out_line "ok=false"
+        die "PHPUnit failed (exit $rc, ${failures:-?} failing of $tests tests)"
+    fi
+    out_line "ok=true"
+    echo "› PHPUnit: $tests tests, no failures"
+}
+
+if [[ "$mode" == ci ]]; then
+    checks
+    echo "› CI passed for ${sha7}"
+    exit 0
+fi
+
+# --- release -------------------------------------------------------------------------------------------------------
+# a build of an older commit than the one already released must not put the deploy branch back
+rc=0
+git ls-remote -q --exit-code --heads origin deploy > /dev/null || rc=$?
+[[ "$rc" -eq 0 || "$rc" -eq 2 ]] || die "cannot read $REPO_URL (git ls-remote exit $rc)"
+if [[ "$rc" -eq 0 ]]; then
+    git fetch -q --no-tags --depth 1 origin "+refs/heads/deploy:refs/remotes/origin/deploy"
+    has_deploy=1
+    last="$(git log -1 --format=%s origin/deploy | sed -nE 's/^Release ([0-9a-f]{7,40}):.*/\1/p')"
+    if [[ -n "$last" && "$last" != "$sha7" ]] && last_full="$(git rev-parse -q --verify "$last^{commit}" 2> /dev/null)" \
+        && git merge-base --is-ancestor "$sha" "$last_full"; then
+        echo "› $last, a newer commit than ${sha7}, is already released on deploy: nothing to do"
+        out_line "release_commit=$(git rev-parse origin/deploy)"
+        out_line "rel_sha7=$sha7"
+        out_line "changed=false"
+        exit 0
+    fi
+else
+    has_deploy=""
+fi
+
+build_report
+checks
+
+say "the release tree"
+out="$work/release"
+mkdir -p "$out"
+# tools/ + migrations/: the MySQL copy (import-mysql.php), the nightly snapshot and the SQLite schema run on the host
+cp -a bin config core deploy engine language migrations modules public tools LICENSE-trongate.txt VENDOR.md DECISIONS.md "$out/"
+# the app's own CSS and JS go out minified; the repository keeps them readable. tailwind.css, radiance-base.css and lib/
+# are minified already. The JS is ts/ (TypeScript), compiled and minified in one step by tools/build-js.sh (node --checks it)
+rm -f "$out"/public/js/rpos*.js
+OUT="$out/public/js" MINIFY=1 tools/build-js.sh
+shopt -s nullglob
+ts_files=(ts/rpos*.ts)
+js_files=("$out"/public/js/rpos*.js)
+shopt -u nullglob
+[[ "${#ts_files[@]}" -gt 0 && "${#ts_files[@]}" -eq "${#js_files[@]}" ]] || die "the built JS files are not one for each ts/rpos*.ts"
+node_modules/.bin/esbuild "$out"/public/css/rpos*.css --minify --target=chrome99 --log-level=warning --outdir="$work/min/css"
+cp "$work"/min/css/*.css "$out/public/css/"
+printf '%s %s\n' "${sha:0:7}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$out/public/build.txt"
+# the built-in VAT-exempt list made searchable once, here, instead of in every Items request (#330)
+php "$out/tools/vat-exempt-index.php"
+# every static file versioned by its content (rpos_asset reads public/asset-hashes.php; the CSS's url()s too) and
+# kept a year by browsers and the CDN (deploy/assets.htaccess in css, js, images, fonts), after the minifying (#330)
+php "$out/tools/asset-hashes.php" "$out/public"
+for f in public/boot.php public/index.php engine/ignition.php modules/guard/Guard.php deploy/activate.sh bin/rpos-report \
+    modules/items/data/vat_exempt_index.php public/asset-hashes.php public/css/.htaccess public/js/.htaccess \
+    public/images/.htaccess public/fonts/.htaccess; do
+    [[ -e "$out/$f" ]] || die "the release tree has no $f"
+done
+
+say "commit it to the deploy branch"
+if [[ -n "$has_deploy" ]]; then
+    git worktree add -q -B deploy "$work/deploy" origin/deploy
+else
+    git worktree add -q --orphan -b deploy "$work/deploy"
+fi
+find "$work/deploy" -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
+cp -a "$out/." "$work/deploy/"
+cd "$work/deploy"
+git add -A -f .
+if git diff --cached --quiet; then
+    echo "› Nothing changed: the deploy branch already has this tree"
+    out_line "release_commit=$(git rev-parse HEAD 2> /dev/null || echo none)"
+    out_line "rel_sha7=$sha7"
+    out_line "changed=false"
+    exit 0
+fi
+git commit -q -m "Release ${sha7}: ${subject}"
+release_commit="$(git rev-parse HEAD)"
+echo "› committed $release_commit: Release ${sha7}: ${subject}"
+
+if [[ -n "$DRY_RUN" ]]; then
+    echo "› DRY RUN: not pushing $release_commit"
+    if [[ -n "$EXPORT_DIR" ]]; then
+        mkdir -p "$EXPORT_DIR"
+        git ls-tree -r HEAD > "$EXPORT_DIR/ls-tree.txt"
+        git ls-tree -r --name-only HEAD > "$EXPORT_DIR/files.txt"
+        echo "› exported the file list to $EXPORT_DIR"
+    fi
+else
+    say "push to the deploy branch"
+    # main may have moved while this ran, but only a commit that is still on main may go out; deploy moves by fast-forward only
+    git fetch -q --no-tags origin "+refs/heads/main:refs/remotes/origin/main"
+    git merge-base --is-ancestor "$sha" origin/main || die "$sha is no longer on main: not pushing"
+    git push -q origin "HEAD:refs/heads/deploy" || die "git push to deploy was refused (did deploy move? run it again)"
+    echo "› pushed deploy ${release_commit:0:7}"
+fi
+out_line "release_commit=$release_commit"
+out_line "rel_sha7=$sha7"
+out_line "changed=true"

@@ -1,0 +1,27 @@
+# POS v3 CI on Radiance Flow (radiance-flow#26): replaces .github/workflows/ci.yml. PHP syntax of every file, the browser
+# code's types (tsc strict), then PHPUnit 11, built on ribs02 (deploy/ribs02/flow-posv3-build ci, docs/POSV3-CI.md).
+# ci.yml ran on every push and every pull request; "*" is every branch (Flow's globs have no "not main", and CI on
+# main is what ci.yml did too).
+#
+# NO pull_request trigger, on purpose: Flow refuses `job:` steps on pull requests ("job steps don't run on pull
+# requests", docs/STEPS.md section 5), so on.pull_request here would put a red status on every PR. The code of a PR
+# branch is tested by this pipeline when its branch is pushed (the run is at flow.radianceph.com, named after the sha).
+# A PR status needs the GitHub App checks (radiance-flow#19) or a `uses` step; then add:
+#   pull_request:
+#     branches: [main]
+name: posv3-ci
+description: POS v3 CI - php -l, tsc, PHPUnit 11 on ribs02
+on:
+  push:
+    branches: ["*"]
+steps:
+  ci:
+    job: posv3.ci
+    queue: ribs
+    runs_on: [ribs02]
+    # source.sha = the commit this file was loaded from (trusted; a webhook body never reaches ribs02)
+    with: { sha: "${{ source.sha }}" }
+    # the same commit pushed twice (or re-delivered) is one run
+    unique: "posv3-ci-${{ source.sha }}"
+    timeout: 1200
+    retries: 0

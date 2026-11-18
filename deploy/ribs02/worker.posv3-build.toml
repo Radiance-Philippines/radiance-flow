@@ -1,0 +1,30 @@
+# Appended to /etc/radiance-flow/worker.toml on ribs02 (radiance-flow#26): POS v3's CI and release build, replacing the
+# GitHub Actions workflows ci.yml and deploy.yml of radiance-pos. Run as ghrunner (it holds the org's token, which the
+# build needs to fetch the repo and push the deploy branch) through /opt/radiance-flow/flow-posv3-build. The mode is
+# fixed here; a job only brings the typed parameter. docs/POSV3-CI.md.
+
+[[job]]
+name = "posv3.ci"
+command = ["/opt/radiance-flow/flow-posv3-build", "ci"]
+user = "ghrunner"
+workdir = "/srv/build/runners/home"
+timeout = 1200
+env = { POSV3_PHPUNIT_PHAR = "/opt/flow-tools/phpunit/phpunit-11.phar" }
+
+[job.params.sha]
+type = "string"
+pattern = '^[0-9a-f]{40}$'
+required = true
+
+[[job]]
+name = "posv3.release"
+command = ["/opt/radiance-flow/flow-posv3-build", "release"]
+user = "ghrunner"
+workdir = "/srv/build/runners/home"
+timeout = 2700
+env = { POSV3_PHPUNIT_PHAR = "/opt/flow-tools/phpunit/phpunit-11.phar" }
+
+[job.params.sha]
+type = "string"
+pattern = '^[0-9a-f]{40}$'
+required = true

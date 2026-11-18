@@ -1,0 +1,26 @@
+# POS v3's release build on Radiance Flow (radiance-flow#26): replaces .github/workflows/deploy.yml. Every push to main:
+# the static rpos-report, the checks, the release tree, and one commit "Release <sha7>: <subject>" on the deploy branch,
+# built on ribs02 (deploy/ribs02/flow-posv3-build release, docs/POSV3-CI.md). The deploy-branch commit then starts
+# the staging pipeline (posv3-staging, on every push to deploy) as it did.
+#
+# Pushes queue and never run twice at once: the job takes a lock on ribs02 (/srv/build/flow-posv3/.release.lock), so a
+# second push waits for the first and is built after it (a step's `unique` would drop it instead). `unique` here only
+# makes the SAME commit (a re-delivered push) one run. The job refuses a commit that is not on main and skips one older
+# than the release already on deploy.
+name: posv3-release
+description: POS v3 release - static report engine, checks, release tree, Release commit on the deploy branch (ribs02)
+on:
+  push:
+    branches: [main]
+steps:
+  release:
+    job: posv3.release
+    queue: ribs
+    runs_on: [ribs02]
+    with: { sha: "${{ source.sha }}" }
+    unique: "posv3-release-${{ source.sha }}"
+    timeout: 2700
+    retries: 0
+outputs:
+  release_commit: ${{ steps.release.outputs.release_commit }}
+  rel_sha7: ${{ steps.release.outputs.rel_sha7 }}

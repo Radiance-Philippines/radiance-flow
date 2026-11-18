@@ -468,6 +468,23 @@ mod tests {
         assert_eq!(users, ["ghrunner", "posv3stg", "posv3stg"], "the GitHub token's user downloads; posv3stg only starts units");
     }
 
+    /// deploy/ribs02/worker.posv3-build.toml (POS v3 CI and release build, radiance-flow#26) is appended as is.
+    #[test]
+    fn the_ribs02_posv3_build_jobs_parse() {
+        let text = format!("url = \"http://100.115.18.3:50052\"\ntoken_file = \"/etc/radiance-flow/worker.token\"\n{}", include_str!("../../../deploy/ribs02/worker.posv3-build.toml"));
+        let c = Config::parse(&text).unwrap();
+        let names: Vec<&str> = c.jobs.iter().map(|j| j.name.as_str()).collect();
+        assert_eq!(names, ["posv3.ci", "posv3.release"]);
+        assert!(c.jobs.iter().all(|j| j.user == "ghrunner" && j.command[0] == "/opt/radiance-flow/flow-posv3-build"));
+        assert_eq!(c.jobs[0].command[1], "ci");
+        assert_eq!(c.jobs[1].command[1], "release");
+        assert_eq!((c.jobs[0].timeout, c.jobs[1].timeout), (1200, 2700));
+        assert!(c.jobs.iter().all(|j| j.env["POSV3_PHPUNIT_PHAR"] == "/opt/flow-tools/phpunit/phpunit-11.phar"));
+        // appended to the other ribs02 job files, as the real worker.toml is: the names stay unique
+        let all = format!("{text}{}{}", include_str!("../../../deploy/ribs02/worker.posv3.toml"), include_str!("../../../deploy/ribs02/worker.site.toml"));
+        assert_eq!(Config::parse(&all).unwrap().jobs.len(), 7);
+    }
+
     /// deploy/ribs02/worker.site.toml is appended to ribs02's worker.toml as is: it must stay valid.
     #[test]
     fn the_ribs02_site_jobs_parse() {
