@@ -4,7 +4,7 @@ import { useRef, useState } from 'react';
 import { describe, expect, it, vi } from 'vitest';
 import { CanvasEditor } from '@/components/flow/canvas/canvas-editor';
 import { Palette } from '@/components/flow/canvas/palette';
-import { RunCanvas } from '@/components/flow/canvas/run-canvas';
+import { RunCanvas, RunHistory } from '@/components/flow/canvas/run-canvas';
 import type { StepRun } from '@/components/flow/types';
 import type { XY } from '@/lib/canvas/layout';
 import { parseSteps } from '@/lib/canvas/yaml-graph';
@@ -231,14 +231,19 @@ describe('the run view graph', () => {
     it('draws a node per step with its state, collapses a matrix into a count and opens on click', async () => {
         const user = userEvent.setup();
         const pick = vi.fn();
-        render(<RunCanvas steps={run} picked="list" onPick={pick} />);
+        render(
+            <>
+                <RunCanvas steps={run} picked="list" onPick={pick} />
+                <RunHistory steps={run} picked="list" onPick={pick} />
+            </>,
+        );
 
         expect(screen.getByTestId('node-list')).toHaveAttribute('data-state', 'succeeded');
         expect(screen.getByTestId('node-snap')).toHaveAttribute('data-state', 'failed');
         expect(screen.getByTestId('node-snap')).toHaveTextContent('1 of 2 done · 1 failed');
         expect(screen.getByTestId('node-deploy')).toHaveAttribute('data-state', 'waiting_approval');
         expect(screen.getByTestId('node-list')).toHaveTextContent('took 3.0 s');
-        // the step list under it, for a phone
+        // the step history beside it (under it on a phone)
         expect(screen.getByTestId('step-list')).toBeInTheDocument();
 
         await user.click(screen.getByTestId('list-snap'));
@@ -276,7 +281,7 @@ describe('long lists are paged', () => {
 
     it('shows 20 steps in the list, then 20 more on a press', async () => {
         const user = userEvent.setup();
-        render(<RunCanvas steps={many} picked="s0" onPick={() => undefined} />);
+        render(<RunHistory steps={many} picked="s0" onPick={() => undefined} />);
 
         const list = () => within(screen.getByTestId('step-list')).getAllByRole('listitem');
         expect(list()).toHaveLength(20);

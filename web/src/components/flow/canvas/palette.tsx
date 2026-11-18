@@ -1,6 +1,8 @@
-import { GripVertical, Hand } from 'lucide-react';
+import { GripVertical, Hand, RotateCcw, Cog } from 'lucide-react';
 import { useState } from 'react';
 import { ICONS } from '@/components/flow/canvas/step-node';
+import type { RunnerJobs } from '@/lib/runner-jobs';
+import { Skeleton } from '@/components/ui/skeleton';
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
 import {
     COMMON_STEPS,
@@ -35,7 +37,12 @@ function Item({
     onAdd,
     touch,
     children,
+    label,
+    hint,
 }: {
+    /** the item's own words and tooltip (a runner job), instead of the kind's */
+    label?: string;
+    hint?: string;
     kind: string;
     title: string;
     disabled: boolean;
@@ -52,8 +59,8 @@ function Item({
                 type="button"
                 draggable={!disabled && !touch}
                 disabled={disabled}
-                data-test={`palette-${kind}`}
-                title={HINT[kind]}
+                data-test={`palette-${label ?? kind}`}
+                title={hint ?? HINT[kind]}
                 onDragStart={(e) => {
                     e.dataTransfer.setData(DRAG_TYPE, JSON.stringify(dropped));
                     e.dataTransfer.effectAllowed = 'copy';
@@ -90,7 +97,10 @@ export function Palette({
     disabled,
     onAdd,
     touch = false,
+    jobs,
 }: {
+    /** the job names the runners take, as ready-made steps (the Jobs group); left out: no group */
+    jobs?: RunnerJobs & { retry: () => void };
     disabled: boolean;
     onAdd: (what: Dropped) => void;
     /** in a sheet or on a touch screen: no drag handles and no "drop it" words, an item is pressed */
@@ -155,6 +165,59 @@ export function Palette({
                     />
                 ))}
             </ul>
+            {jobs && (
+                <>
+                    <p className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+                        <Cog className="size-3.5" aria-hidden /> Jobs
+                    </p>
+                    <ul
+                        className="flex flex-col gap-1.5"
+                        aria-label="Jobs the runners take"
+                        data-test="palette-jobs"
+                    >
+                        {jobs.status === 'loading' && (
+                            <li aria-busy>
+                                <Skeleton className="h-9 w-full rounded-lg" />
+                            </li>
+                        )}
+                        {jobs.status === 'error' && (
+                            <li className="flex flex-col items-start gap-1.5 text-xs text-muted-foreground">
+                                The runners can’t be listed.
+                                <button
+                                    type="button"
+                                    onClick={jobs.retry}
+                                    className="inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 hover:bg-accent"
+                                >
+                                    <RotateCcw className="size-3.5" /> Try again
+                                </button>
+                            </li>
+                        )}
+                        {jobs.status === 'ready' && jobs.jobs.length === 0 && (
+                            <li className="text-xs text-muted-foreground">
+                                No runner lists a job yet.
+                            </li>
+                        )}
+                        {jobs.jobs.map((j) => (
+                            <Item
+                                key={j.name}
+                                kind="job"
+                                label={j.name}
+                                title={j.name}
+                                hint={`${j.name} on ${j.runners.join(', ')}${j.labels.length ? ` (${j.labels.join(', ')})` : ''}`}
+                                disabled={disabled}
+                                dropped={{
+                                    type: 'job',
+                                    job: j.name,
+                                    queue: j.queues[0],
+                                    runsOn: j.labels,
+                                }}
+                                onAdd={onAdd}
+                                touch={touch}
+                            />
+                        ))}
+                    </ul>
+                </>
+            )}
             <p className="text-xs font-medium text-muted-foreground">Gate</p>
             <ul className="flex flex-col gap-1.5" aria-label="Gate">
                 <Item

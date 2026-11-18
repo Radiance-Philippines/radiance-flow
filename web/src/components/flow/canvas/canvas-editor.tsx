@@ -58,6 +58,7 @@ import {
 import { useMedia } from '@/hooks/use-media';
 import { fitReadable } from '@/lib/canvas/fit';
 import { arrange, NODE_H, NODE_W, type XY } from '@/lib/canvas/layout';
+import { useRunnerJobs } from '@/lib/runner-jobs';
 import { mapErrors } from '@/lib/canvas/validation';
 import {
     addEdge,
@@ -140,6 +141,8 @@ function Editor({
     const height = useStore((st) => st.height);
     const ready = useNodesInitialized();
     const step = steps.find((s) => s.id === selected) ?? null;
+    // the job names the runners take: the Job field and the palette's Jobs group (an editor that can't edit asks nothing)
+    const jobs = useRunnerJobs(!readOnly);
 
     // the YAML is the truth: the nodes and edges are read from it again after every edit
     useEffect(() => {
@@ -474,6 +477,7 @@ function Editor({
                     )
                 }
                 onDelete={() => onDelete({ nodes: [{ id: step.id }], edges: [] })}
+                jobs={jobs}
             />
         </div>
     ) : null;
@@ -482,6 +486,7 @@ function Editor({
         <Palette
             disabled={readOnly}
             touch={touch}
+            jobs={jobs}
             onAdd={(w) => {
                 add(w);
                 setSheet(false);
@@ -493,6 +498,7 @@ function Editor({
         <Palette
             disabled={readOnly}
             touch
+            jobs={jobs}
             onAdd={(w) => {
                 add(w);
                 setSheet(false);
@@ -617,9 +623,9 @@ function Editor({
                                 nodeBorderRadius={6}
                                 nodeStrokeWidth={0}
                                 nodeColor={(n) =>
-                                    n.selected ? '#f6b17a' : '#e4e4e7'
+                                    n.selected ? '#f6b17a' : '#a1a1aa'
                                 }
-                                maskColor="rgb(0 0 0 / 0.04)"
+                                maskColor="color-mix(in oklab, var(--background) 65%, transparent)"
                                 className="!opacity-80"
                             />
                         )}

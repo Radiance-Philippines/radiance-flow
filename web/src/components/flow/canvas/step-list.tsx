@@ -24,7 +24,10 @@ export function StepList({
     selected,
     onPick,
     label = 'Steps',
+    always = false,
 }: {
+    /** shown at every width (the run page's history); by default only on a phone, under the canvas */
+    always?: boolean;
     items: StepListItem[];
     selected: string | null;
     onPick: (id: string) => void;
@@ -42,7 +45,7 @@ export function StepList({
     const hidden = items.length - count;
 
     return (
-        <div className="flex flex-col gap-1.5 md:hidden" data-test="step-list-wrap">
+        <div className={cn('flex flex-col gap-1.5', !always && 'md:hidden')} data-test="step-list-wrap">
         <ul
             className="flex flex-col gap-1.5"
             aria-label={label}

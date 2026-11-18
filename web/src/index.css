@@ -195,14 +195,78 @@
     stroke-width: 2;
 }
 
-.react-flow__controls {
+/*
+ * React Flow's own colours are white-on-white in the dark theme: its Controls, MiniMap and attribution take Flow's
+ * theme tokens (so they follow light and dark). `html` in front out-ranks the library's stylesheet, which loads later.
+ */
+html .react-flow {
+    --xy-controls-button-background-color: var(--card);
+    --xy-controls-button-background-color-hover: var(--accent);
+    --xy-controls-button-color: var(--foreground);
+    --xy-controls-button-color-hover: var(--accent-foreground);
+    --xy-controls-button-border-color: var(--border);
+    --xy-minimap-background-color: var(--card);
+    --xy-minimap-mask-background-color: color-mix(in oklab, var(--background) 70%, transparent);
+    --xy-attribution-background-color: color-mix(in oklab, var(--card) 80%, transparent);
+    --xy-edge-stroke: var(--muted-foreground);
+}
+
+html .react-flow__controls {
+    border: 1px solid var(--border);
     border-radius: 0.75rem;
+    background: var(--card);
+    overflow: hidden;
+    box-shadow: 0 1px 3px color-mix(in oklab, var(--foreground) 12%, transparent);
+}
+
+html .react-flow__controls-button {
+    background: var(--card);
+    color: var(--foreground);
+    border-bottom: 1px solid var(--border);
+    transition: background-color 120ms;
+}
+
+html .react-flow__controls-button:last-child {
+    border-bottom: 0;
+}
+
+html .react-flow__controls-button:hover {
+    background: var(--accent);
+    color: var(--accent-foreground);
+}
+
+html .react-flow__controls-button:focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: -2px;
+}
+
+html .react-flow__controls-button svg {
+    fill: currentColor;
+    max-width: 14px;
+    max-height: 14px;
+}
+
+html .react-flow__minimap {
+    border: 1px solid var(--border);
+    border-radius: 0.75rem;
+    background: var(--card);
     overflow: hidden;
 }
 
-.react-flow__minimap {
-    border-radius: 0.75rem;
-    overflow: hidden;
+html .react-flow__attribution {
+    border-radius: 0.5rem 0 0 0;
+    background: var(--xy-attribution-background-color);
+    color: var(--muted-foreground);
+}
+
+html .react-flow__attribution a {
+    color: var(--muted-foreground);
+}
+
+@media (prefers-reduced-motion: reduce) {
+    html .react-flow__controls-button {
+        transition: none;
+    }
 }
 
 .react-flow__node {
