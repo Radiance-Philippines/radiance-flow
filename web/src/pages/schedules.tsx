@@ -30,7 +30,7 @@ import {
 } from '@/components/flow/flow-ui';
 import type { Answer, Fire, Paged, Schedule } from '@/components/flow/types';
 import { isError } from '@/components/flow/types';
-import { DEFAULT_WINDOW, ScheduleTimeline, WINDOWS, span } from '@/components/flow/schedule-timeline';
+import { DEFAULT_WINDOW, PAGE_ROWS, PHONE_WINDOW, ScheduleTimeline, WINDOWS, span } from '@/components/flow/schedule-timeline';
 import { Field, FieldError, StepRail } from '@/components/network-ui';
 import { Button } from '@/components/ui/button';
 import {
@@ -51,6 +51,7 @@ import {
 import { Switch } from '@/components/ui/switch';
 import { Textarea } from '@/components/ui/textarea';
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
+import { useMedia } from '@/hooks/use-media';
 import { OWNER_ONLY_REASON } from '@/hooks/use-is-owner';
 import { Link } from '@/components/link';
 import { fireOutcome } from '@/lib/words';
@@ -472,7 +473,13 @@ export default function FlowSchedules({
     const [search, setSearch] = useSearchParams();
     // Timeline first (owner, 2026-11-18); a link to one schedule's history (?history=) lands on the list that holds it
     const view = (search.get('view') ?? (selected ? 'list' : 'timeline')) === 'list' ? 'list' : 'timeline';
-    const windowS = WINDOWS.includes(Number(search.get('window'))) ? Number(search.get('window')) : DEFAULT_WINDOW;
+    const phone = useMedia('(max-width: 639px)');
+    const windowS = WINDOWS.includes(Number(search.get('window')))
+        ? Number(search.get('window'))
+        : phone
+          ? PHONE_WINDOW
+          : DEFAULT_WINDOW;
+    const rows = Math.max(PAGE_ROWS, Number(search.get('rows')) || PAGE_ROWS);
     const notch = WINDOWS.indexOf(windowS);
     const setParam = (key: string, value: string) =>
         setSearch(
@@ -731,7 +738,13 @@ export default function FlowSchedules({
             </div>
 
             {view === 'timeline' ? (
-                <ScheduleTimeline windowS={windowS} canChange={owner} onNew={() => setEdit('new')} />
+                <ScheduleTimeline
+                    windowS={windowS}
+                    limit={rows}
+                    onMore={() => setParam('rows', String(rows + PAGE_ROWS))}
+                    canChange={owner}
+                    onNew={() => setEdit('new')}
+                />
             ) : isError(schedules) ? (
                 <Unavailable answer={schedules} />
             ) : (
@@ -742,7 +755,6 @@ export default function FlowSchedules({
                     getRowId={(s) => s.name}
                     search={false}
                     noun={['schedule', 'schedules']}
-                    cardsBelow={900}
                     onRowClick={(s) =>
                         router.get(
                             flow.schedules.index.url({

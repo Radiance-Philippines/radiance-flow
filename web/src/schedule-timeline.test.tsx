@@ -149,6 +149,24 @@ describe('the Schedules page', () => {
         expect(screen.queryByTestId('timeline-canvas')).not.toBeInTheDocument();
     });
 
+    it('draws 25 schedules first and adds more behind Show more, kept in the address', async () => {
+        const many = Array.from({ length: 40 }, (_, i) => ({ name: `s${String(i).padStart(2, '0')}`, cron: '0 * * * *', enabled: true, job: { name: 'j' } }));
+
+        vi.spyOn(globalThis, 'fetch').mockImplementation((input) => {
+            const url = String(input).replace(/^.*radiance\.flow\.v1\./, '');
+
+            return Promise.resolve(json(url === 'Schedules/List' ? { schedules: many, page: { next: '', total: '40' } } : { fires: [], page: { next: '', total: '0' } }));
+        });
+        open();
+
+        expect(await screen.findByText('Showing 25 of 40 schedules')).toBeInTheDocument();
+        expect(screen.getByTestId('timeline-canvas')).toHaveAttribute('data-rows', '25');
+
+        await userEvent.click(screen.getByRole('button', { name: /Show 15 more/ }));
+        await waitFor(() => expect(screen.getByTestId('timeline-canvas')).toHaveAttribute('data-rows', '40'));
+        expect(screen.queryByTestId('timeline-more')).not.toBeInTheDocument();
+    });
+
     it('says so when there are no schedules', async () => {
         vi.spyOn(globalThis, 'fetch').mockImplementation(() => Promise.resolve(json({ schedules: [], page: { next: '', total: '0' } })));
         open();

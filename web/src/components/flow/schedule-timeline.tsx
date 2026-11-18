@@ -7,7 +7,7 @@
  * Flow says something changed (the page's live line, or its poll while the socket is down: both end in router.reload)
  * and once a minute regardless; the axis itself moves every second, which is only a redraw.
  */
-import { CalendarClock, Plus } from 'lucide-react';
+import { CalendarClock, ChevronDown, Plus } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Timeline, toneClass } from '@/components/flow/timeline';
 import type { TimelineItem, TimelineRow, TimelineTone } from '@/components/flow/timeline';
@@ -38,6 +38,10 @@ export const STATUS: Record<RunStatus, { label: string; tone: TimelineTone; text
 /** The window ladder, in SECONDS: each notch is a span someone would ask for */
 export const WINDOWS = [15, 30, 60, 300, 900, 1800, 3600, 21600, 43200, 86400];
 export const DEFAULT_WINDOW = 900;
+/** On a phone the default keeps a minute's dots a finger apart */
+export const PHONE_WINDOW = 300;
+/** Rows drawn first, and added by each Show more */
+export const PAGE_ROWS = 25;
 
 /** Seconds → "15 s", "15 min", "6 h", "24 h" */
 export function span(seconds: number): string {
@@ -122,11 +126,17 @@ export function upcomingOf(data: Data, windowS: number): Record<string, number[]
 }
 
 /** The rows for the chart at `now`: records in the window, then what the cron says is next */
-export function buildRows(data: Data, upcoming: Record<string, number[]>, now: number, windowS: number): TimelineRow[] {
+export function buildRows(
+    data: Data,
+    upcoming: Record<string, number[]>,
+    now: number,
+    windowS: number,
+    limit = Infinity,
+): TimelineRow[] {
     const start = now - windowS * 1000;
     const end = now + windowS * 1000;
 
-    return data.schedules.map((s) => {
+    return data.schedules.slice(0, limit).map((s) => {
         const items: TimelineItem[] = [];
         const dues: number[] = [];
         const make = (id: string, at: number, status: RunStatus, f?: Fire) => {
@@ -144,6 +154,10 @@ export function buildRows(data: Data, upcoming: Record<string, number[]>, now: n
                 detail: (
                     <>
                         <span className="font-medium [overflow-wrap:anywhere]">{s.name}</span>
+                        <span className="text-muted-foreground [overflow-wrap:anywhere]">
+                            {s.enabled !== true ? 'Off · ' : ''}
+                            {s.human || `${s.cron} · ${s.timezone || 'Asia/Manila'}`}
+                        </span>
                         <span className={cn('flex items-center gap-1.5', meta.text)}>
                             <span className={cn('size-2 shrink-0 rounded-full', toneClass(meta.tone))} />
                             {meta.label}
@@ -196,9 +210,14 @@ export function buildRows(data: Data, upcoming: Record<string, number[]>, now: n
             sublabel: (
                 <>
                     {s.enabled !== true && (
-                        <span className="me-1 inline-block rounded-full bg-muted px-1.5 font-medium">off</span>
+                        <span className="mb-0.5 block w-fit rounded-full bg-muted px-1.5 font-medium sm:me-1 sm:mb-0 sm:inline-block">
+                            off
+                        </span>
                     )}
-                    {s.human || `${s.cron} · ${s.timezone || 'Asia/Manila'}`}
+                    {/* on a phone an off row says "off" and nothing else: the words are in the readout */}
+                    <span className={s.enabled !== true ? 'hidden sm:inline' : undefined}>
+                        {s.human || `${s.cron} · ${s.timezone || 'Asia/Manila'}`}
+                    </span>
                 </>
             ),
             items,
@@ -208,7 +227,7 @@ export function buildRows(data: Data, upcoming: Record<string, number[]>, now: n
 }
 
 /** The schedules and their history, read again on a reload, on a change of window, and once a minute */
-export function useScheduleData(windowS: number): { data: Data | null; error: FlowError | null; loading: boolean } {
+export function useScheduleData(windowS: number, limit: number): { data: Data | null; error: FlowError | null; loading: boolean } {
     const [data, setData] = useState<Data | null>(null);
     const [error, setError] = useState<FlowError | null>(null);
     const [loading, setLoading] = useState(true);
@@ -245,7 +264,7 @@ export function useScheduleData(windowS: number): { data: Data | null; error: Fl
                 const fires: Record<string, Fire[]> = {};
 
                 await Promise.all(
-                    schedules.map(async (s) => {
+                    schedules.slice(0, limit).map(async (s) => {
                         const all: Fire[] = [];
                         let cursor = '';
 
@@ -281,7 +300,7 @@ export function useScheduleData(windowS: number): { data: Data | null; error: Fl
                 }
             }
         })();
-    }, [windowS, tick]);
+    }, [windowS, limit, tick]);
 
     return { data, error, loading };
 }
@@ -324,12 +343,25 @@ export function Legend() {
     );
 }
 
-export function ScheduleTimeline({ windowS, onNew, canChange }: { windowS: number; onNew: () => void; canChange: boolean }) {
-    const { data, error, loading } = useScheduleData(windowS);
+export function ScheduleTimeline({
+    windowS,
+    limit,
+    onMore,
+    onNew,
+    canChange,
+}: {
+    windowS: number;
+    /** how many schedules (rows) are drawn; the rest wait behind "Show more" */
+    limit: number;
+    onMore: () => void;
+    onNew: () => void;
+    canChange: boolean;
+}) {
+    const { data, error, loading } = useScheduleData(windowS, limit);
     const still = useMedia('(prefers-reduced-motion: reduce)');
     const now = useNow(still, data?.at);
     const upcoming = useMemo(() => (data ? upcomingOf(data, windowS) : {}), [data, windowS]);
-    const rows = useMemo(() => (data ? buildRows(data, upcoming, now, windowS) : []), [data, upcoming, now, windowS]);
+    const rows = useMemo(() => (data ? buildRows(data, upcoming, now, windowS, limit) : []), [data, upcoming, now, windowS, limit]);
 
     if (error && !data) {
         return <Unavailable answer={error} />;
@@ -373,6 +405,16 @@ export function ScheduleTimeline({ windowS, onNew, canChange }: { windowS: numbe
                 </p>
             )}
             <Legend />
+            {data.schedules.length > limit && (
+                <div className="flex flex-wrap items-center justify-between gap-2 text-sm text-muted-foreground" data-testid="timeline-more">
+                    <span>
+                        Showing {Math.min(limit, data.schedules.length)} of {data.schedules.length} schedules
+                    </span>
+                    <Button variant="outline" size="sm" onClick={onMore}>
+                        <ChevronDown className="size-4" /> Show {Math.min(PAGE_ROWS, data.schedules.length - limit)} more
+                    </Button>
+                </div>
+            )}
         </div>
     );
 }
