@@ -114,6 +114,10 @@ pub struct RunState {
     /// upper-case name. Not secret.
     #[serde(default)]
     pub vars: BTreeMap<String, String>,
+    /// The source repository's default branch (empty when Flow does not know it). A `github_token: write` step runs
+    /// only on `refs/heads/<default_branch>`.
+    #[serde(default)]
+    pub default_branch: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,6 +136,41 @@ pub struct RenderedJob {
     pub tainted: bool,
     /// The VALUES of the secrets that were rendered into this job, sorted. Mask them in logs. Do not log this struct.
     pub secrets_used: Vec<String>,
+    /// The step asked for a GitHub token: the repository and the level. Only the request; the token is made when the
+    /// job is leased.
+    pub github_token: Option<GithubTokenRequest>,
+}
+
+/// A `github_token: read | write` step field, resolved against the run's source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GithubTokenRequest {
+    /// `owner/name`.
+    pub repo: String,
+    /// `read` or `write`.
+    pub level: String,
+}
+
+/// What a `github_token` step may have on this run, or why it may not.
+fn github_token_request(st: &RunState, level: &str) -> Result<GithubTokenRequest, String> {
+    if !matches!(level, "read" | "write") {
+        return Err(format!("github_token: `{level}` must be read or write"));
+    }
+    if st.untrusted_source {
+        return Err("github_token: not available on pull request runs".to_owned());
+    }
+    if st.source.repo.is_empty() {
+        return Err("github_token needs a run from a repository".to_owned());
+    }
+    if level == "write" {
+        let default = st.default_branch.as_str();
+        if default.is_empty() {
+            return Err("github_token: write needs the repository's default branch, which Flow does not know yet (refresh Repositories)".to_owned());
+        }
+        if st.source.git_ref != format!("refs/heads/{default}") {
+            return Err(format!("github_token: write only on {default} runs"));
+        }
+    }
+    Ok(GithubTokenRequest { repo: st.source.repo.clone(), level: level.to_owned() })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -347,6 +386,11 @@ fn build_job(
     sd: &StepDef,
     r: &StepRun,
 ) -> Result<RenderedJob, String> {
+    let github_token = match sd.github_token.as_deref() {
+        None => None,
+        Some(_) if sd.run.is_some() || sd.uses.is_some() => return Err("github_token only goes with a job step".to_owned()),
+        Some(level) => Some(github_token_request(st, level)?),
+    };
     if st.untrusted_source && sd.run.is_none() && sd.uses.is_none() {
         return Err("job steps don't run on pull requests".to_owned());
     }
@@ -405,6 +449,7 @@ fn build_job(
         priority: sd.priority.map_or(0, |p| i32::try_from(p).unwrap_or(0)),
         tainted: acc.tainted,
         secrets_used: acc.secrets.into_iter().collect(),
+        github_token,
     })
 }
 
@@ -1192,6 +1237,69 @@ mod tests {
         assert_eq!(failed_with(&plan(&d, &pr_state(), &no_secrets())), "job steps don't run on pull requests");
         // the same pipeline on a trusted run dispatches
         assert!(plan(&d, &st(vec![]), &no_secrets()).iter().any(|a| matches!(a, Action::Dispatch { .. })));
+    }
+
+    fn main_state(git_ref: &str) -> RunState {
+        let mut s = st(vec![]);
+        s.run_id = "01RUN".into();
+        s.source = Source { repo: "o/r".into(), git_ref: git_ref.into(), sha: "a".repeat(40) };
+        s.default_branch = "main".into();
+        s
+    }
+
+    const TOKEN_JOB: &str = "name: p\nsteps:\n  d: { job: site.deploy, runs_on: [ribs02], github_token: LEVEL }\n";
+
+    fn token_def(level: &str) -> PipelineDef {
+        def_of(&TOKEN_JOB.replace("LEVEL", level))
+    }
+
+    #[test]
+    fn github_token_is_refused_on_a_pull_request_run() {
+        for level in ["read", "write"] {
+            let acts = plan(&token_def(level), &pr_state(), &no_secrets());
+            assert_eq!(failed_with(&acts), "github_token: not available on pull request runs", "{level}");
+            assert!(!acts.iter().any(|a| matches!(a, Action::Dispatch { .. })));
+        }
+    }
+
+    #[test]
+    fn github_token_write_only_on_the_default_branch() {
+        let d = token_def("write");
+        let acts = plan(&d, &main_state("refs/heads/main"), &no_secrets());
+        let Action::Dispatch { job, .. } = &acts[1] else { panic!("{acts:?}") };
+        assert_eq!(job.github_token, Some(GithubTokenRequest { repo: "o/r".into(), level: "write".into() }));
+        let acts = plan(&d, &main_state("refs/heads/feature/x"), &no_secrets());
+        assert_eq!(failed_with(&acts), "github_token: write only on main runs");
+        // another default branch name
+        let mut s = main_state("refs/heads/trunk");
+        s.default_branch = "trunk".into();
+        assert!(plan(&d, &s, &no_secrets()).iter().any(|a| matches!(a, Action::Dispatch { .. })));
+        let mut s = main_state("refs/heads/main");
+        s.default_branch = "trunk".into();
+        assert_eq!(failed_with(&plan(&d, &s, &no_secrets())), "github_token: write only on trunk runs");
+        // an unknown default branch never lets write through
+        let mut s = main_state("refs/heads/main");
+        s.default_branch.clear();
+        assert!(failed_with(&plan(&d, &s, &no_secrets())).contains("default branch"));
+    }
+
+    #[test]
+    fn github_token_read_works_off_the_default_branch_and_none_asks_for_nothing() {
+        let acts = plan(&token_def("read"), &main_state("refs/heads/feature/x"), &no_secrets());
+        let Action::Dispatch { job, .. } = &acts[1] else { panic!("{acts:?}") };
+        assert_eq!(job.github_token, Some(GithubTokenRequest { repo: "o/r".into(), level: "read".into() }));
+        let d = def_of("name: p\nsteps:\n  d: { job: site.deploy }\n");
+        let acts = plan(&d, &main_state("refs/heads/main"), &no_secrets());
+        let Action::Dispatch { job, .. } = &acts[1] else { panic!("{acts:?}") };
+        assert_eq!(job.github_token, None);
+    }
+
+    #[test]
+    fn github_token_needs_a_run_from_a_repository() {
+        for level in ["read", "write"] {
+            let acts = plan(&token_def(level), &st(vec![]), &no_secrets());
+            assert_eq!(failed_with(&acts), "github_token needs a run from a repository");
+        }
     }
 
     #[test]

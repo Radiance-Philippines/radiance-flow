@@ -181,6 +181,36 @@ pub struct JobConfig {
     pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub params: BTreeMap<String, ParamConfig>,
+    /// The most this job may get from a pipeline step's `github_token`: `"read"` or `"write"`. Absent: the job never
+    /// receives a GitHub token, and the worker refuses it if Flow sends one (docs/STEPS.md §8).
+    #[serde(default)]
+    pub github_token: Option<TokenLevel>,
+}
+
+/// A GitHub token's permission on repository contents. `Read` is less than `Write`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TokenLevel {
+    Read,
+    Write,
+}
+
+impl TokenLevel {
+    /// `read` or `write`; anything else (including an empty text) is `None`.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "read" => Some(Self::Read),
+            "write" => Some(Self::Write),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Write => "write",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -446,6 +476,25 @@ mod tests {
         let names: Vec<&str> = c.jobs.iter().map(|j| j.name.as_str()).collect();
         assert_eq!(names, ["site.build", "site.deploy"]);
         assert!(c.jobs.iter().all(|j| j.user == "ghrunner" && j.command[0] == "/opt/radiance-flow/flow-site"));
+    }
+
+    #[test]
+    fn github_token_level_is_read_or_write_and_absent_means_none() {
+        let with = |extra: &str| {
+            format!(
+                "url = \"http://h:1\"\ntoken_file = \"/etc/t\"\n[[job]]\nname = \"a.b\"\ncommand = [\"/bin/x\"]\nuser = \"u\"\n{extra}\n"
+            )
+        };
+        assert_eq!(Config::parse(&with("")).unwrap().jobs[0].github_token, None);
+        assert_eq!(Config::parse(&with("github_token = \"read\"")).unwrap().jobs[0].github_token, Some(TokenLevel::Read));
+        assert_eq!(Config::parse(&with("github_token = \"write\"")).unwrap().jobs[0].github_token, Some(TokenLevel::Write));
+        for bad in ["\"admin\"", "\"\"", "\"Read\"", "true", "1"] {
+            let e = Config::parse(&with(&format!("github_token = {bad}"))).unwrap_err().to_string();
+            assert!(e.contains("github_token") || e.contains("variant") || e.contains("invalid"), "{bad}: {e}");
+        }
+        assert!(TokenLevel::Read < TokenLevel::Write);
+        assert_eq!(TokenLevel::parse("write"), Some(TokenLevel::Write));
+        assert_eq!(TokenLevel::parse(""), None);
     }
 
     const BASE: &str = r#"

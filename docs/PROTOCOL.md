@@ -170,6 +170,19 @@ Flow version: 0.4.0
 ::endgroup::
 ```
 
+### The Assignment
+
+`Assignment` carries `job` (with its `spec`), `fence`, `lease`, `attempt` and `deadline` (unix ms), plus two fields that
+are empty unless the job's pipeline step asked for `github_token` (docs/STEPS.md section 8):
+
+| Field | Meaning |
+| --- | --- |
+| `string github_token = 6` | a GitHub App installation token for the run's repository, cut down to one permission (about an hour). Only to a machine runner, made at lease time, never stored or logged, masked in the job's output. The worker writes it to a private file and never to argv or the environment. |
+| `string github_token_level = 7` | `read` or `write`: the token's permission on contents. The worker refuses a job whose `github_token` entry in `worker.toml` is missing or lower. |
+
+`JobSpec.github_token` (`read` or `write`) and `JobSpec.github_token_repo` hold the request that is stored; only a
+pipeline step may set them.
+
 Runners report their OS in the optional `Hello.os` field (the worker sends `PRETTY_NAME` from `/etc/os-release`). The web
 app shows this section as the first, collapsed step of a job, and every pipeline run step shows its runner
 (`StepRun.runner`).

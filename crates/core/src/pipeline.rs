@@ -556,7 +556,7 @@ impl Engine {
     /// The secrets a run's steps may render: Flow's own, plus `github_app`, the GitHub App's installation token for the
     /// run's repo (or the personal `github` secret when the App does not cover it). `github` itself becomes the
     /// installation token only when no personal one is configured, so a pipeline that creates releases with the
-    /// personal token (the App only reads contents) keeps working until it is moved over on purpose.
+    /// personal token (the App's contents write is for jobs' own tokens, see `github_token`) keeps working until it is moved over on purpose.
     async fn run_secrets(self: &Arc<Self>, pipeline: &str, repo: &str) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
         let (mut secrets, vars) = self.resolve_scoped(pipeline, repo).await;
         let personal = secrets.get("github").cloned();
@@ -715,6 +715,12 @@ impl Engine {
             tracing::warn!("pipeline run {run}: {b}");
         }
         let (secrets, vars) = self.run_secrets(&row.pipeline, &row.src_repo).await;
+        // the default branch decides whether a `github_token: write` step may run; looked up only when one exists
+        let default_branch = if !row.src_repo.is_empty() && def.steps.values().any(|s| s.github_token.as_deref() == Some("write")) {
+            self.gh_get_repo(&row.src_repo).await.ok().flatten().map(|r| r.default_branch).unwrap_or_default()
+        } else {
+            String::new()
+        };
         let mut state = RunState {
             run_id: run.to_string(),
             number: row.number,
@@ -725,6 +731,7 @@ impl Engine {
             cancelled: row.cancelled,
             untrusted_source: row.trigger == PR_TRIGGER,
             vars,
+            default_branch,
         };
         // the planner renders placeholders, not secret values: a job spec is stored in the database, a secret never is
         // (the value is put in when the job goes to a runner, see `Engine::arm_picks`)
@@ -777,6 +784,9 @@ impl Engine {
                         runs_on: job.runs_on.clone(),
                         heavy: job.heavy,
                         params: job.params.clone().into_iter().collect(),
+                        // only the request (repository and level) is stored; the token is made when the job is leased
+                        github_token: job.github_token.as_ref().map(|t| t.level.clone()).unwrap_or_default(),
+                        github_token_repo: job.github_token.as_ref().map(|t| t.repo.clone()).unwrap_or_default(),
                         ..Default::default()
                     };
                     dispatch.push((
@@ -1017,6 +1027,7 @@ impl Engine {
             cancelled: row.cancelled,
             untrusted_source: row.trigger == PR_TRIGGER,
             vars: BTreeMap::new(),
+            default_branch: String::new(),
         };
         let next = pl::rerun_failed(&state);
         let resets: Vec<(String, i64)> = next

@@ -356,6 +356,133 @@ async fn refusals_never_start_anything() {
     h.finish().await;
 }
 
+const TOKEN: &str = "ghs_TokenValueForTests0123456789";
+
+/// An assignment for `name` that carries a GitHub token (and the spec's request for one).
+fn token_assign(h: &Harness, id: &str, name: &str, fence: u64, token: &str, level: &str, asked: bool) {
+    let mut a = assignment(id, name, &format!("lease-{id}"), fence);
+    a.github_token = token.into();
+    a.github_token_level = level.into();
+    if asked {
+        let spec = a.job.as_mut().unwrap().spec.as_mut().unwrap();
+        spec.github_token = level.into();
+        spec.github_token_repo = "Acme/app".into();
+    }
+    h.state.assign(a);
+}
+
+#[tokio::test]
+async fn a_github_token_is_a_private_file_and_gone_after_the_job() {
+    let _g = SERIAL.lock().await;
+    let Some(h) = start(|dir, user| {
+        let body = r#"
+f="$FLOW_GITHUB_TOKEN_FILE"
+{ echo "filemode=$(stat -c %a "$f")"; echo "fileowner=$(stat -c %U "$f")"
+  echo "dirmode=$(stat -c %a "$(dirname "$f")")"; echo "dirowner=$(stat -c %U "$(dirname "$f")")"
+  echo "path=$f"
+  echo "content=$(cat "$f")"
+  echo "argc=$#"
+  echo "cmdline_has=$(tr '\0' ' ' < /proc/$$/cmdline | grep -c ghs_ || true)"
+  echo "env_has=$(env | grep -c ghs_TokenValue || true)"
+  echo "envfile=$(env | grep -c '^FLOW_GITHUB_TOKEN_FILE=' || true)"
+} >> "$FLOW_OUTPUT"
+echo "never printed"
+"#;
+        let p = script(dir, "tok.sh", body);
+        job_toml(user, "t.tok", &p, "github_token = \"read\"")
+    })
+    .await
+    else {
+        return;
+    };
+    token_assign(&h, "01TK", "t.tok", 5, TOKEN, "read", true);
+    h.state.wait("the result", |s| !s.results().is_empty()).await;
+    let r = result_of(&h, "01TK");
+    assert!(r.ok, "{r:?}");
+    let o = &r.outputs;
+    assert_eq!(o["filemode"], "600");
+    assert_eq!(o["fileowner"], h.user, "the job user owns the file");
+    assert_eq!(o["dirmode"], "700");
+    assert_eq!(o["dirowner"], h.user);
+    assert_eq!(o["content"], TOKEN);
+    assert!(o["path"].starts_with(&h.state_dir().join("tok").display().to_string()) && o["path"].ends_with("01TK-5/github-token"), "{}", o["path"]);
+    assert_eq!(o["argc"], "0");
+    assert_eq!(o["cmdline_has"], "0", "the token is not in argv");
+    assert_eq!(o["env_has"], "0", "the token is not in the environment");
+    assert_eq!(o["envfile"], "1", "only the path is");
+    // it is gone: the file, its directory, and nothing is left under the state directory
+    assert!(!Path::new(&o["path"]).exists());
+    let left: Vec<_> = std::fs::read_dir(h.state_dir().join("tok")).unwrap().collect();
+    assert!(left.is_empty(), "{left:?}");
+    assert_eq!(std::fs::read_dir(h.state_dir()).unwrap().count(), 1, "only the empty tok directory");
+    // the worker never sent the value anywhere
+    assert!(!String::from_utf8_lossy(&h.state.logs()).contains(TOKEN));
+    assert!(!r.error.contains(TOKEN) && !String::from_utf8_lossy(&r.output_tail).contains(TOKEN));
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn a_job_without_a_token_allowance_never_gets_one_and_the_level_is_capped() {
+    let _g = SERIAL.lock().await;
+    let Some(h) = start(|dir, user| {
+        let marker = dir.join("ran");
+        let p = script(dir, "marker.sh", &format!("touch \"{}\"\ntest -z \"$FLOW_GITHUB_TOKEN_FILE\"", marker.display()));
+        job_toml(user, "t.none", &p, "") + &job_toml(user, "t.read", &p, "github_token = \"read\"")
+    })
+    .await
+    else {
+        return;
+    };
+    // a token for a job with no allowance, a write token for a read-only job, an unknown level, and a token the job
+    // asked for that never came
+    token_assign(&h, "01N1", "t.none", 1, TOKEN, "read", true);
+    token_assign(&h, "01N2", "t.read", 2, TOKEN, "write", true);
+    token_assign(&h, "01N3", "t.read", 3, TOKEN, "admin", true);
+    {
+        let mut a = assignment("01N4", "t.read", "lease-01N4", 4);
+        a.job.as_mut().unwrap().spec.as_mut().unwrap().github_token = "read".into();
+        h.state.assign(a);
+    }
+    h.state.wait("the refusals", |s| s.results().len() == 4).await;
+    for r in h.state.results() {
+        assert!(!r.ok && r.no_retry && r.error.starts_with("refused: "), "{r:?}");
+        assert!(!r.error.contains(TOKEN));
+    }
+    assert!(result_of(&h, "01N1").error.contains("no github_token"));
+    assert!(result_of(&h, "01N2").error.contains("allows at most read"));
+    assert!(!h.path("ran").exists(), "a refused job ran");
+    assert!(!h.state_dir().join("tok").exists() || std::fs::read_dir(h.state_dir().join("tok")).unwrap().count() == 0);
+    // a job that asked for nothing and got nothing still runs, with no token variable
+    h.state.assign_now(assignment("01N5", "t.none", "lease-01N5", 9)).await;
+    h.state.wait("the plain job", |s| s.results().iter().any(|r| r.job_id == "01N5")).await;
+    assert!(result_of(&h, "01N5").ok);
+    assert!(h.path("ran").exists());
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn the_token_directory_is_removed_when_the_job_is_cancelled() {
+    let _g = SERIAL.lock().await;
+    let Some(h) = start(|dir, user| {
+        let p = script(dir, "wait.sh", "echo started\nwhile true; do sleep 1; done");
+        job_toml(user, "t.wait", &p, "github_token = \"write\"\ntimeout = 600")
+    })
+    .await
+    else {
+        return;
+    };
+    token_assign(&h, "01WA", "t.wait", 1, TOKEN, "write", true);
+    h.state.wait("the first log", |s| String::from_utf8_lossy(&s.logs()).contains("started")).await;
+    let during: Vec<_> = std::fs::read_dir(h.state_dir().join("tok")).unwrap().collect();
+    assert_eq!(during.len(), 1, "the token directory exists while the job runs");
+    h.state
+        .push(server_message::Msg::Cancel(CancelJob { job_id: "01WA".into(), lease: "lease-01WA".into(), reason: "test".into() }))
+        .await;
+    h.state.wait("the result", |s| !s.results().is_empty()).await;
+    assert_eq!(std::fs::read_dir(h.state_dir().join("tok")).unwrap().count(), 0);
+    h.finish().await;
+}
+
 #[tokio::test]
 async fn stopping_lets_the_running_job_finish_first() {
     let _g = SERIAL.lock().await;

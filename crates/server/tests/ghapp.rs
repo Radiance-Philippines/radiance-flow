@@ -260,7 +260,7 @@ async fn the_manifest_names_what_the_app_may_do() {
     assert_eq!(m["hook_attributes"]["url"], "https://flow.example.org/hooks/github-app");
     assert_eq!(m["redirect_url"], "https://flow.example.org/github/app/created");
     assert_eq!(m["public"], false);
-    assert_eq!(m["default_permissions"], json!({"contents": "read", "metadata": "read", "pull_requests": "read", "checks": "write", "statuses": "write"}));
+    assert_eq!(m["default_permissions"], json!({"contents": "write", "metadata": "read", "pull_requests": "read", "checks": "write", "statuses": "write"}));
     assert_eq!(m["default_events"], json!(["push", "pull_request", "installation", "installation_repositories", "check_run", "check_suite"]));
     // the page posts it to the organisation's "new app" address with the one-time state, and carries no script
     let page = e.app.connect_page("STATE").unwrap();
@@ -378,6 +378,64 @@ async fn installation_tokens_are_cached_until_five_minutes_before_expiry() {
     ok.app.token_for_repo("Acme/app").await.unwrap();
     ok.app.token_for_repo("Acme/app").await.unwrap();
     assert_eq!(ok.gh.mints.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_job_token_is_cut_down_to_one_repo_and_one_permission_and_cached_apart() {
+    let e = Env::connected(None).await;
+    let write = e.app.scoped_token_for_repo("Acme/app", "write").await.unwrap().unwrap();
+    // the body asks for the repository's name alone, contents at the level, and metadata read: nothing else
+    let asked = e.gh.calls("POST", "/app/installations/77/access_tokens");
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].body, json!({"repositories": ["app"], "permissions": {"contents": "write", "metadata": "read"}}));
+    assert!(asked[0].auth.starts_with("eyJ"), "asked with the App JWT");
+    // the same (installation, repo, level) is cached
+    assert_eq!(e.app.scoped_token_for_repo("Acme/app", "write").await.unwrap().unwrap(), write);
+    assert_eq!(e.gh.mints.load(Ordering::SeqCst), 1);
+    // another level is another token, with its own body
+    let read = e.app.scoped_token_for_repo("Acme/app", "read").await.unwrap().unwrap();
+    assert_ne!(read, write);
+    let asked = e.gh.calls("POST", "/app/installations/77/access_tokens");
+    assert_eq!(asked[1].body, json!({"repositories": ["app"], "permissions": {"contents": "read", "metadata": "read"}}));
+    // the full-scope cache is not shared in either direction: Flow's own token has no body and is not a job's token
+    let full = e.app.token_for_repo("Acme/app").await.unwrap().unwrap();
+    assert!(full != write && full != read, "a job request never gets the full-scope token");
+    let asked = e.gh.calls("POST", "/app/installations/77/access_tokens");
+    assert_eq!(asked.len(), 3);
+    assert_eq!(asked[2].body, Value::Null);
+    assert_eq!(e.app.scoped_token_for_repo("Acme/app", "read").await.unwrap().unwrap(), read, "and a full-scope mint did not displace it");
+    assert_eq!(e.gh.mints.load(Ordering::SeqCst), 3);
+    // the same rules as the full cache: inside the 5-minute margin every request mints a new one
+    let short = Env::connected(None).await;
+    short.gh.life.store(240, Ordering::SeqCst);
+    let a = short.app.scoped_token_for_repo("Acme/app", "read").await.unwrap().unwrap();
+    let b = short.app.scoped_token_for_repo("Acme/app", "read").await.unwrap().unwrap();
+    assert_ne!(a, b);
+    // bad requests never reach GitHub
+    assert!(e.app.scoped_token_for_repo("Acme/app", "admin").await.is_err());
+    assert!(e.app.scoped_token_for_repo("Acme", "read").await.is_err());
+    assert!(e.app.scoped_token_for_repo("Acme/app/x", "read").await.is_err());
+    assert_eq!(e.gh.mints.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn a_job_token_is_refused_in_words_when_no_app_covers_the_repo_and_never_falls_back_to_the_personal_token() {
+    use radiance_flow_core::RepoTokens as _;
+    let e = Env::connected(Some("pat-token")).await;
+    // an uncovered repo: None from the App, and the engine's door says so by name (the personal token is not offered)
+    assert!(e.app.scoped_token_for_repo("Other/repo", "read").await.unwrap().is_none());
+    let err = e.github.scoped("Other/repo", "read").await.unwrap_err();
+    assert!(err.contains("no GitHub App installation covers Other/repo"), "{err}");
+    assert!(!err.contains("pat-token"));
+    // a covered one is a scoped token, not the personal one
+    let ok = e.github.scoped("Acme/app", "write").await.unwrap();
+    assert_ne!(ok, "pat-token");
+    assert!(ok.starts_with("ghs_"));
+    // no App connected at all
+    let bare = Env::bare(Some("pat-token")).await;
+    let err = bare.github.scoped("Acme/app", "read").await.unwrap_err();
+    assert!(err.contains("no GitHub App installation covers Acme/app"), "{err}");
+    assert!(bare.gh.calls("POST", "/access_tokens").is_empty());
 }
 
 #[tokio::test]

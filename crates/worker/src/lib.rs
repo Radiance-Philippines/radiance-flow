@@ -19,7 +19,7 @@ pub mod scripts;
 mod setup;
 pub mod stats;
 
-pub use config::{Config, JobConfig, ParamConfig, ParamType, ScriptsConfig, ShellsConfig};
+pub use config::{Config, JobConfig, ParamConfig, ParamType, ScriptsConfig, ShellsConfig, TokenLevel};
 pub use exec::Worker;
 pub use passwd::{Passwd, User};
 pub use run::{run, run_config, run_worker};

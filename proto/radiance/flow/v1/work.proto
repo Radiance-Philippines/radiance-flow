@@ -95,6 +95,11 @@ message Assignment {
   string lease = 3;
   int32 attempt = 4;
   int64 deadline = 5;   // unix ms: the job's timeout
+  // Only for a job whose pipeline step asked for `github_token` and only to a machine runner: a GitHub App installation
+  // token cut down to one repository and one permission (about an hour). Filled in at lease time, never stored, never
+  // logged, and masked in the job's output. The worker writes it to a private file; it is never in argv or the environment.
+  string github_token = 6;
+  string github_token_level = 7;  // "read" or "write": the permission the token has on contents
 }
 
 message CancelJob {

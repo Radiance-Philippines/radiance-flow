@@ -319,3 +319,53 @@ steps:
 ```
 Diff coverage needs the GitHub token in `env` and `network: true` on the `coverage` step; without them (or off a pull
 request) it is left out and the totals still come.
+
+## 8. A GitHub token for a job (radiance-flow#28)
+Owner, 2026-11-18 (the PM's dialog): use the GitHub App instead of a personal token left in the shared home of the
+`ghrunner` user on ribs02. A `job:` step may ask for a short-lived token cut down to the run's repository and one
+permission. The App's private key stays on the Flow server; ribs02 holds no long-lived GitHub credential.
+
+```yaml
+steps:
+  release:
+    job: posv3.release
+    queue: ribs
+    runs_on: [ribs02]
+    github_token: write        # read | write; absent = no token
+```
+- **Validation:** only on `job:` steps (a `run` or `uses` step with it is an error); the value is exactly `read` or
+  `write`.
+- **Planning** (the step fails with these words, nothing is leased):
+  - pull request run: `github_token: not available on pull request runs`;
+  - a run with no source repository (manual, schedule, API): `github_token needs a run from a repository`;
+  - `write` when the run's ref is not `refs/heads/<default branch>`: `github_token: write only on <default> runs`
+    (the default branch is the one Flow learned from the App's repository list; unknown means `write` is refused);
+  - `read` works on any branch of the repository.
+- **What is stored:** only the request, `JobSpec.github_token` (`read` or `write`) and `JobSpec.github_token_repo`
+  (`owner/name`). Flow ignores both unless the job belongs to a pipeline run, and refuses a client dispatch (API,
+  schedule, hook) that sets them.
+- **At lease time** (where #24 fills secret placeholders) Flow asks the App for
+  `POST /app/installations/{id}/access_tokens` with
+  `{"repositories":["<name>"],"permissions":{"contents":"<level>","metadata":"read"}}`. Tokens are cached per
+  (installation, repository, level) until 5 minutes before they expire (an hour after they are made), apart from the
+  cache Flow uses for its own calls. The token goes into `Assignment.github_token` (and
+  `Assignment.github_token_level`) only: never the job row, the payload, the spec or a log. Its value joins the job's
+  mask set (#24), so logs, outputs and error texts show `***`. The "Set up job" log says `GitHub token: write (repo)`,
+  never the value.
+- **Failure:** no App connected, or the App does not cover the repository: the attempt fails at once, without a retry,
+  with `no GitHub App installation covers <owner/repo>`. Flow never falls back to the personal token. GitHub refusing
+  to make the token fails the attempt the same way with its status.
+- **Who gets it:** machine runners only (the `radiance-flow worker`). A job that asks for a token is never leased to
+  a stream runner or an HTTPS (Hostinger) runner; it waits until a machine that may run it is free.
+- **The worker's allow-list:** a `[[job]]` in `worker.toml` takes `github_token = "read"` or `"write"`: the most that
+  job may get. Absent, the job never gets a token. The worker refuses the job (it fails at once, nothing runs) when the
+  assignment brings a token for a job with no `github_token`, a higher level than the job's, a level it does not know,
+  or none although the job asked for one. Script steps (`flow.run`, `flow.uses`) never get a token.
+- **Delivery:** before the command starts the worker makes `<state_dir>/tok/<job id>-<fence>/` (mode 0700, the job
+  user's) with a file `github-token` (mode 0600, the job user's) holding the token, and sets
+  `FLOW_GITHUB_TOKEN_FILE=<path>` in the job's environment. The token is never in argv or in any variable. The
+  directory is removed when the job ends however it ends (result, timeout, cancel, a dropped task), and a worker
+  that starts clears any `tok` directory a killed worker left behind.
+- **Limits:** a job that is running when Flow restarts keeps its token, but Flow cannot mask a token it never stored,
+  so that one attempt's later log lines are not masked (the token still lives only an hour and one repository).
+  `write` needs the App's Contents permission set to write (see docs/GITHUB.md).

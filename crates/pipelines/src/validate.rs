@@ -443,6 +443,13 @@ fn validate_kind(v: &mut V<'_>, id: &str, sd: &StepDef, line: Option<u32>) {
     if sd.run.is_some() && !sd.with.is_empty() {
         v.err(line, format!("step `{id}`: `with` doesn't go with `run`; pass values through `env`"));
     }
+    if let Some(level) = &sd.github_token {
+        if scripted {
+            v.err(line, format!("step `{id}`: `github_token` only goes with `job`"));
+        } else if !matches!(level.as_str(), "read" | "write") {
+            v.err(line, format!("step `{id}`: `github_token` must be `read` or `write`, not `{level}`"));
+        }
+    }
     if scripted && sd.payload.is_some() {
         v.err(line, format!("step `{id}`: `payload` only goes with `job`"));
     }
@@ -774,6 +781,17 @@ mod tests {
             assert!(has(&step(&format!("uses: '{bad}'")), "`uses` name"), "{bad}");
         }
         assert!(step(&format!("uses: a{}", "b".repeat(40))).is_empty());
+    }
+
+    #[test]
+    fn github_token_is_job_only_read_or_write() {
+        assert!(step("job: j\ngithub_token: read").is_empty());
+        assert!(step("job: j\ngithub_token: write").is_empty());
+        assert!(has(&step("job: j\ngithub_token: admin"), "must be `read` or `write`"));
+        assert!(has(&step("job: j\ngithub_token: ''"), "must be `read` or `write`"));
+        assert!(has(&step("job: j\ngithub_token: Write"), "must be `read` or `write`"));
+        assert!(has(&step("run: x\ngithub_token: read"), "`github_token` only goes with `job`"));
+        assert!(has(&step("uses: tar\ngithub_token: write"), "`github_token` only goes with `job`"));
     }
 
     #[test]

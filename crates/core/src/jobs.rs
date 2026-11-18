@@ -66,6 +66,11 @@ impl Engine {
         if spec.tags.len() > 32 || spec.tags.iter().any(|t| t.is_empty() || t.len() > 64 || t.contains(' ')) {
             return Err(Error::Invalid("tags: at most 32, 1-64 characters, no spaces".into()));
         }
+        if !spec.github_token.is_empty()
+            && (!matches!(spec.github_token.as_str(), "read" | "write") || spec.github_token_repo.split_once('/').is_none_or(|(o, n)| o.is_empty() || n.is_empty()))
+        {
+            return Err(Error::Invalid("github_token: read or write, and an owner/name repository".into()));
+        }
         if spec.max_attempts <= 0 {
             spec.max_attempts = self.cfg.default_max_attempts;
         }
@@ -103,6 +108,10 @@ impl Engine {
         let now = self.now();
         let mut specs = Vec::with_capacity(jobs.len());
         for j in jobs {
+            // a GitHub token request is a pipeline step's alone: nobody else may ask Flow to mint one
+            if j.run.is_none() && (!j.spec.github_token.is_empty() || !j.spec.github_token_repo.is_empty()) {
+                return Err(Error::Invalid("github_token is set by pipeline steps only".into()));
+            }
             let spec = self.normalize(j.spec.clone())?;
             specs.push(NewJob { spec, ..j });
         }

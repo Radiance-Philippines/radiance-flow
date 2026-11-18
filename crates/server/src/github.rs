@@ -12,7 +12,7 @@
 use std::sync::Arc;
 
 use base64::Engine as _;
-use radiance_flow_core::{CheckFuture, CheckPoster, CheckRun, CommitStatus, Error, PostFuture, RepoTokens, Result, StatusPoster, TokenFuture};
+use radiance_flow_core::{CheckFuture, CheckPoster, CheckRun, CommitStatus, Error, PostFuture, RepoTokens, Result, ScopedFuture, StatusPoster, TokenFuture};
 use radiance_flow_ghclient::{Cred, GhClient, Pacing, RateLimit, Req, Resp};
 use serde::Deserialize;
 
@@ -466,6 +466,18 @@ impl CheckPoster for GitHub {
 impl RepoTokens for GitHub {
     fn token<'a>(&'a self, repo: &'a str) -> TokenFuture<'a> {
         Box::pin(async move { self.app_token(repo).await })
+    }
+
+    fn scoped<'a>(&'a self, repo: &'a str, level: &'a str) -> ScopedFuture<'a> {
+        Box::pin(async move {
+            let none = || format!("no GitHub App installation covers {repo}");
+            let Some(app) = self.app.as_ref() else { return Err(none()) };
+            match app.scoped_token_for_repo(repo, level).await {
+                Ok(Some(t)) => Ok(t),
+                Ok(None) => Err(none()),
+                Err(e) => Err(format!("could not make a GitHub {level} token for {repo}: {e}")),
+            }
+        })
     }
 }
 

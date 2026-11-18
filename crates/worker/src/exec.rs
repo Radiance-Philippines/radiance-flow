@@ -16,7 +16,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
 use tokio::time::{Instant, MissedTickBehavior};
 
-use crate::config::{Config, JobConfig};
+use crate::config::{Config, JobConfig, TokenLevel};
 use crate::outputs::{OUTPUTS_MAX, outputs_size, parse_outputs};
 use crate::params::{Param, validate_params};
 use crate::passwd::{User, current_ids};
@@ -75,6 +75,8 @@ pub struct JobFiles {
     pub payload: PathBuf,
     pub output: PathBuf,
     pub checkpoint: PathBuf,
+    /// The private file that holds the job's GitHub token (`FLOW_GITHUB_TOKEN_FILE`), when it has one.
+    pub github_token: Option<PathBuf>,
 }
 
 impl JobFiles {
@@ -84,6 +86,7 @@ impl JobFiles {
             payload: dir.join("payload"),
             output: dir.join("output"),
             checkpoint: dir.join("checkpoint"),
+            github_token: None,
         }
     }
 }
@@ -141,6 +144,10 @@ pub fn build_plan(
     env.push(("FLOW_PAYLOAD_FILE".into(), files.payload.display().to_string()));
     env.push(("FLOW_OUTPUT".into(), files.output.display().to_string()));
     env.push(("FLOW_CHECKPOINT".into(), files.checkpoint.display().to_string()));
+    // the token itself is never in the environment or argv: only the path of the private file that holds it
+    if let Some(f) = &files.github_token {
+        env.push(("FLOW_GITHUB_TOKEN_FILE".into(), f.display().to_string()));
+    }
     let cwd = job.workdir.clone().unwrap_or_else(|| files.dir.clone());
     Prepared { program, args, env, cwd }
 }
@@ -151,6 +158,47 @@ fn first_existing(paths: &[&str]) -> Option<PathBuf> {
 
 fn refused(why: impl std::fmt::Display) -> JobResult {
     JobResult::Fail(format!("refused: {why}"), true)
+}
+
+/// The GitHub token a job may be given. `token` and `level` are what the assignment brought, `asked` is whether the
+/// job's spec asked for one, and `allowed` is the job's `github_token` in worker.toml (the most it may get; `None`:
+/// never any). The messages never contain the token.
+fn token_for_job(token: &str, level: &str, asked: bool, allowed: Option<TokenLevel>) -> std::result::Result<Option<(String, TokenLevel)>, String> {
+    if token.is_empty() {
+        return if asked { Err("the job asked for a GitHub token but Flow sent none".into()) } else { Ok(None) };
+    }
+    let Some(allowed) = allowed else {
+        return Err("this job may not have a GitHub token: its worker.toml entry has no github_token".into());
+    };
+    let Some(got) = TokenLevel::parse(level) else {
+        return Err("the GitHub token Flow sent has no known level".into());
+    };
+    if got > allowed {
+        return Err(format!("the GitHub token Flow sent is {} but worker.toml allows at most {}", got.as_str(), allowed.as_str()));
+    }
+    Ok(Some((token.to_owned(), got)))
+}
+
+/// A job's private token directory: removed when this is dropped, whatever way the job ended (result, timeout, cancel,
+/// a dropped future).
+struct TokenDir {
+    dir: PathBuf,
+}
+
+impl TokenDir {
+    fn file(&self) -> PathBuf {
+        self.dir.join("github-token")
+    }
+}
+
+impl Drop for TokenDir {
+    fn drop(&mut self) {
+        if let Err(e) = std::fs::remove_dir_all(&self.dir)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!("cannot remove {}: {e}", self.dir.display());
+        }
+    }
 }
 
 /// Reads a file the job user controls: no symlinks, no FIFOs, at most `max` bytes (`None` when larger).
@@ -200,6 +248,8 @@ impl Worker {
             }
         });
         let lang = std::env::var("LANG").ok().filter(|l| !l.is_empty()).unwrap_or_else(|| "C.UTF-8".into());
+        // a worker that was killed may have left token directories behind: nothing is running yet, so none is wanted
+        let _ = std::fs::remove_dir_all(state_dir.join("tok"));
         let scripts = match cfg.scripts.as_ref().filter(|s| s.enabled) {
             Some(sc) => {
                 let launcher = match launcher {
@@ -252,10 +302,18 @@ impl Worker {
             return refused("the job has no spec");
         };
         if spec.name == crate::scripts::RUN_JOB || spec.name == crate::scripts::USES_JOB {
+            // script steps are never given a GitHub token
+            if let Err(e) = token_for_job(ctx.github_token(), ctx.github_token_level(), !spec.github_token.is_empty(), None) {
+                return refused(e);
+            }
             return self.run_script(ctx, &spec.name, &spec.payload).await;
         }
         let Some(job) = self.cfg.job(&spec.name) else {
             return refused(format!("job {:?} is not in this worker's worker.toml", spec.name));
+        };
+        let token = match token_for_job(ctx.github_token(), ctx.github_token_level(), !spec.github_token.is_empty(), job.github_token) {
+            Ok(t) => t,
+            Err(e) => return refused(e),
         };
         let params = match validate_params(job, &spec.params) {
             Ok(p) => p,
@@ -285,8 +343,25 @@ impl Worker {
             let _ = std::fs::remove_dir_all(&dir);
             return JobResult::Retry(format!("cannot prepare the job directory: {e}"));
         }
+        let mut files = files;
+        // the token's own private directory; removed when `token_dir` goes, on every path out of here
+        let token_dir = match &token {
+            Some((t, _)) => match self.write_token(user, &format!("{job_id}-{}", ctx.fence()), t).await {
+                Ok(d) => {
+                    files.github_token = Some(d.file());
+                    Some(d)
+                }
+                Err(e) => {
+                    tracing::error!(job = %job_id, "cannot write the GitHub token file: {e}");
+                    let _ = std::fs::remove_dir_all(&dir);
+                    return JobResult::Retry(format!("cannot write the GitHub token file: {e}"));
+                }
+            },
+            None => None,
+        };
         let plan = build_plan(job, user, &params, &files, &meta, self.setpriv.as_deref(), &self.lang);
         let result = self.supervise(ctx, job.timeout, plan, Some(&files.checkpoint), &files.output, Aux::default()).await;
+        drop(token_dir);
         if let Err(e) = std::fs::remove_dir_all(&dir) {
             tracing::warn!(job = %job_id, "cannot remove {}: {e}", dir.display());
         }
@@ -357,6 +432,41 @@ impl Worker {
             }
         }
         Ok(())
+    }
+
+    /// Writes a job's GitHub token to `<state_dir>/tok/<name>/github-token`: the directory 0700 and the file 0600, both
+    /// the job user's. Nothing but the job user (and root) can read it, and it is not under the job's own directory.
+    async fn write_token(&self, user: &User, name: &str, token: &str) -> Result<TokenDir> {
+        let as_root = self.setpriv.is_some();
+        let parent_mode = if as_root { 0o711 } else { 0o700 };
+        std::fs::DirBuilder::new().recursive(true).mode(parent_mode).create(&self.state_dir)?;
+        let parent = self.state_dir.join("tok");
+        std::fs::DirBuilder::new().recursive(true).mode(parent_mode).create(&parent)?;
+        // the umask may have narrowed it: the job user must be able to walk through to its own directory
+        std::fs::set_permissions(&parent, std::os::unix::fs::PermissionsExt::from_mode(parent_mode))?;
+        let dir = parent.join(name);
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir)?;
+        }
+        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let guard = TokenDir { dir };
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(guard.file())?;
+        std::io::Write::write_all(&mut f, token.as_bytes())?;
+        drop(f);
+        if as_root {
+            let chown = self.chown.as_ref().ok_or_else(|| err("chown not found"))?;
+            let status = Command::new(chown)
+                .arg("-R")
+                .arg(format!("{}:{}", user.uid, user.gid))
+                .arg(&guard.dir)
+                .stdin(Stdio::null())
+                .status()
+                .await?;
+            if !status.success() {
+                return Err(err("chown of the token directory failed"));
+            }
+        }
+        Ok(guard)
     }
 
     /// `kill -<sig> -- -<pgid>`: no libc, no unsafe.
@@ -812,6 +922,65 @@ type = "int"
         assert_eq!(p.cwd, Path::new("/srv/build"));
         let names: Vec<&str> = p.env.iter().map(|(k, _)| k.as_str()).collect();
         assert!(names.iter().all(|n| matches!(*n, "PATH" | "HOME" | "LANG" | "NICE") || n.starts_with("FLOW_")), "{names:?}");
+    }
+
+    #[test]
+    fn the_token_allow_list_and_level_cap() {
+        use TokenLevel::{Read, Write};
+        let ok = |t: &str, l: &str, asked, allowed| token_for_job(t, l, asked, allowed);
+        // no token and none asked: nothing happens
+        assert_eq!(ok("", "", false, None), Ok(None));
+        assert_eq!(ok("", "", false, Some(Read)), Ok(None));
+        // asked but not sent
+        assert!(ok("", "", true, Some(Write)).unwrap_err().contains("sent none"));
+        // a token for a job whose worker.toml entry has no github_token: refused
+        assert!(ok("ghs_x", "read", true, None).unwrap_err().contains("no github_token"));
+        assert!(ok("ghs_x", "read", false, None).is_err());
+        // the cap
+        assert_eq!(ok("ghs_x", "read", true, Some(Read)), Ok(Some(("ghs_x".into(), Read))));
+        assert_eq!(ok("ghs_x", "read", true, Some(Write)), Ok(Some(("ghs_x".into(), Read))));
+        assert_eq!(ok("ghs_x", "write", true, Some(Write)), Ok(Some(("ghs_x".into(), Write))));
+        assert!(ok("ghs_x", "write", true, Some(Read)).unwrap_err().contains("allows at most read"));
+        assert!(ok("ghs_x", "admin", true, Some(Write)).is_err());
+        assert!(ok("ghs_x", "", true, Some(Write)).is_err());
+        // no message carries the token
+        for allowed in [None, Some(Read), Some(Write)] {
+            for level in ["read", "write", "admin", ""] {
+                if let Err(e) = ok("ghs_SECRETVALUE", level, true, allowed) {
+                    assert!(!e.contains("SECRETVALUE"), "{e}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_token_is_only_a_file_path_in_the_environment() {
+        let (job, user) = cfg();
+        let mut files = JobFiles::in_dir(Path::new("/run/x/job"));
+        let none = build_plan(&job, &user, &params(), &files, &meta(), None, "C.UTF-8");
+        assert!(none.env.iter().all(|(k, _)| k != "FLOW_GITHUB_TOKEN_FILE"), "no token, no variable");
+        files.github_token = Some(PathBuf::from("/run/x/tok/01JOB-99/github-token"));
+        for setpriv in [None, Some(Path::new("/usr/bin/setpriv"))] {
+            let p = build_plan(&job, &user, &params(), &files, &meta(), setpriv, "C.UTF-8");
+            let get = |k: &str| p.env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+            assert_eq!(get("FLOW_GITHUB_TOKEN_FILE"), Some("/run/x/tok/01JOB-99/github-token"));
+            assert!(p.args.iter().all(|a| !a.contains("github-token") && !a.contains("tok/")));
+            assert!(p.env.iter().filter(|(k, _)| k.contains("TOKEN")).count() == 1, "only the file variable has TOKEN in its name");
+        }
+    }
+
+    #[test]
+    fn a_token_dir_removes_itself_when_dropped() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("tok-1");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("github-token"), "x").unwrap();
+        let t = TokenDir { dir: dir.clone() };
+        assert_eq!(t.file(), dir.join("github-token"));
+        drop(t);
+        assert!(!dir.exists());
+        // already gone is fine
+        drop(TokenDir { dir });
     }
 
     #[test]

@@ -154,6 +154,7 @@ pub fn assignment(job_id: &str, name: &str, lease: &str, fence: u64) -> Assignme
         lease: lease.into(),
         attempt: 1,
         deadline: 0,
+        ..Default::default()
     }
 }
 

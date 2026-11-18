@@ -49,6 +49,11 @@ message JobSpec {
   // holds the key creates the follow-up; a Dispatch while a follow-up exists returns it (deduplicated). The follow-up
   // starts only after the running job ends, so a wake-up that arrives mid-run is never lost.
   bool coalesce = 15;
+  // A pipeline step's request for a short-lived GitHub token (docs/STEPS.md §8): the level ("read" or "write") and the
+  // repository ("owner/name"). Only the pipeline engine sets these, and Flow acts on them only for a job that belongs
+  // to a pipeline run: a client's dispatch, schedule or hook that sets them gets nothing. Never a token.
+  string github_token = 16;
+  string github_token_repo = 17;
 }
 
 message Attempt {

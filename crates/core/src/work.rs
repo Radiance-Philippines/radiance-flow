@@ -59,6 +59,10 @@ struct Pick {
     target: Target,
     /// The job spec with its secrets filled in, for a pipeline step's job (the stored spec holds placeholders).
     spec: Option<pb::JobSpec>,
+    /// The GitHub token made for this attempt (it goes into the `Assignment` only) and its level.
+    token: Option<(String, String)>,
+    /// Why the attempt cannot start (no token could be made): it is ended as failed instead of being sent.
+    failed: Option<String>,
 }
 
 /// What the "Set up job" section says about a runner.
@@ -113,6 +117,11 @@ fn matches(r: &RunnerMem, allow: &[String], job: &crate::engine::JobMem) -> bool
     let name = &job.spec.name;
     let kind_machine = r.kind == pb::RunnerKind::Machine as i32;
     if kind_machine && allow.is_empty() {
+        return false;
+    }
+    // a job that asks for a GitHub token goes to a machine runner only: a stream or HTTPS runner (a Hostinger site)
+    // never gets one, so the job waits for a machine that may run it
+    if !job.spec.github_token.is_empty() && !kind_machine {
         return false;
     }
     (r.job_names.is_empty() || r.job_names.iter().any(|n| n == name))
@@ -239,7 +248,23 @@ impl Engine {
                 Ok(cps) => {
                     let mut picks = picks;
                     self.arm_picks(&mut picks).await;
-                    self.send_picks(picks, cps);
+                    let (mut keep, mut keep_cps, mut failed) = (Vec::new(), Vec::new(), Vec::new());
+                    for (p, cp) in picks.into_iter().zip(cps) {
+                        if p.failed.is_some() {
+                            failed.push(p);
+                        } else {
+                            keep.push(p);
+                            keep_cps.push(cp);
+                        }
+                    }
+                    self.send_picks(keep, keep_cps);
+                    // an attempt that could not be given its GitHub token ends here, plainly, and nothing runs
+                    for p in failed {
+                        let error = p.failed.unwrap_or_default();
+                        if let Err(e) = self.end_attempt(p.job, Some(p.fence), End::Failed { error, no_retry: true }, None).await {
+                            tracing::warn!("job {}: could not end the attempt that had no GitHub token: {e}", p.job);
+                        }
+                    }
                 }
                 Err(e) => {
                     tracing::error!("lease write failed, jobs go back to ready: {e}");
@@ -438,6 +463,8 @@ impl Engine {
             setup,
             target,
             spec: None,
+            token: None,
+            failed: None,
         })
     }
 
@@ -457,7 +484,16 @@ impl Engine {
                 logs.push((p.job, p.setup.clone()));
                 events.push(serde_json::json!({"id": p.job.to_string(), "name": job.spec.name, "queue": job.spec.queue,
                     "state": "running", "attempt": p.number, "runner": p.runner}));
-                let a = pb::Assignment { job: Some(j), fence: p.fence, lease: p.lease, attempt: p.number, deadline: p.deadline };
+                let (github_token, github_token_level) = p.token.take().unwrap_or_default();
+                let a = pb::Assignment {
+                    job: Some(j),
+                    fence: p.fence,
+                    lease: p.lease,
+                    attempt: p.number,
+                    deadline: p.deadline,
+                    github_token,
+                    github_token_level,
+                };
                 match p.target {
                     Target::Conn(tx) => {
                         // a full or closed line: the lease runs out and the job retries
@@ -977,6 +1013,19 @@ pub(crate) fn spec_has_secrets(spec: &pb::JobSpec) -> bool {
     mask::has_sentinel(&String::from_utf8_lossy(&spec.payload)) || spec.params.values().any(|v| mask::has_sentinel(v))
 }
 
+/// True when a job spec asks for a GitHub token (a `github_token` pipeline step).
+fn wants_token(spec: &pb::JobSpec) -> bool {
+    !spec.github_token.is_empty()
+}
+
+/// The "Set up job" section with one more `Key: value` line before its end.
+fn with_setup_line(setup: &str, line: &str) -> String {
+    match setup.rfind("::endgroup::") {
+        Some(at) => format!("{}{line}\n{}", &setup[..at], &setup[at..]),
+        None => format!("{setup}{line}\n"),
+    }
+}
+
 /// The secret names a spec holds placeholders for.
 fn spec_secret_names(spec: &pb::JobSpec) -> Vec<String> {
     let mut names = mask::sentinel_names(&String::from_utf8_lossy(&spec.payload));
@@ -1020,33 +1069,71 @@ impl Engine {
     }
 
     /// Before jobs go out: a pipeline step's job gets its real secret values here (they are never stored), and its lease
-    /// gets the mask that hides those values in everything the attempt writes.
+    /// gets the mask that hides those values in everything the attempt writes. A job that asks for a GitHub token
+    /// (`github_token` on its spec) gets one made for this attempt: it rides in the `Assignment` only, joins the mask,
+    /// and when none can be made the pick is marked `failed` with the reason.
     async fn arm_picks(self: &Arc<Self>, picks: &mut [Pick]) {
-        let mut todo: Vec<(usize, Id, Arc<pb::JobSpec>)> = Vec::new();
+        let mut todo: Vec<(usize, Option<Id>, Arc<pb::JobSpec>)> = Vec::new();
         {
             let st = self.st.lock();
             for (i, p) in picks.iter().enumerate() {
                 if let Some(j) = st.jobs.get(&p.job)
-                    && let Some(run) = j.run
-                    && spec_has_secrets(&j.spec)
+                    && (spec_has_secrets(&j.spec) || wants_token(&j.spec))
                 {
-                    todo.push((i, run, Arc::clone(&j.spec)));
+                    todo.push((i, j.run, Arc::clone(&j.spec)));
                 }
             }
         }
         for (i, run, spec) in todo {
-            let secrets = self.run_secret_values(run).await;
-            let masker = Self::masker_for(&spec, &secrets);
-            let filled = fill_spec(&spec, &secrets);
+            let secrets = match run {
+                Some(run) if spec_has_secrets(&spec) => self.run_secret_values(run).await,
+                _ => BTreeMap::new(),
+            };
+            let mut values: Vec<String> = spec_secret_names(&spec).iter().filter_map(|n| secrets.get(n).cloned()).collect();
+            let mut token_line = None;
+            if wants_token(&spec) {
+                match self.job_token(run, &spec).await {
+                    Ok(t) => {
+                        values.push(t.clone());
+                        let name = spec.github_token_repo.rsplit('/').next().unwrap_or_default();
+                        token_line = Some(format!("GitHub token: {} ({name})", spec.github_token));
+                        picks[i].token = Some((t, spec.github_token.clone()));
+                    }
+                    Err(e) => {
+                        picks[i].failed = Some(e);
+                        continue;
+                    }
+                }
+            }
+            let masker = Arc::new(Masker::new(values.iter()));
+            let filled = spec_has_secrets(&spec).then(|| fill_spec(&spec, &secrets));
             let (job, fence) = (picks[i].job, picks[i].fence);
+            if let Some(line) = &token_line {
+                picks[i].setup = with_setup_line(&picks[i].setup, line);
+            }
             {
                 let mut st = self.st.lock();
                 if let Some(l) = st.jobs.get_mut(&job).and_then(|j| j.lease.as_mut()).filter(|l| l.fence == fence) {
                     l.mask = MaskSlot::Ready(StreamMask::new(masker));
+                    if token_line.is_some() {
+                        l.setup = picks[i].setup.clone().into_bytes();
+                    }
                 }
             }
-            picks[i].spec = Some(filled);
+            picks[i].spec = filled;
         }
+    }
+
+    /// The GitHub token for a job's request. Only a pipeline step's job (one that belongs to a run) is ever given one.
+    async fn job_token(&self, run: Option<Id>, spec: &pb::JobSpec) -> std::result::Result<String, String> {
+        let repo = spec.github_token_repo.as_str();
+        if run.is_none() {
+            return Err("github_token: only a pipeline step can ask for a GitHub token".into());
+        }
+        let Some(tokens) = self.repo_tokens() else { return Err(format!("no GitHub App installation covers {repo}")) };
+        let token = tokens.scoped(repo, &spec.github_token).await?;
+        self.audit("flow", "", "github.token", repo, &spec.github_token);
+        Ok(token)
     }
 
     /// Looks up the secrets of one recovered lease whose mask is still pending (a restart), then lets through what

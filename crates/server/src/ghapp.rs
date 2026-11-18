@@ -71,6 +71,9 @@ pub struct GhApp {
     client: GhClient,
     creds: RwLock<Option<Arc<Creds>>>,
     tokens: Mutex<HashMap<i64, (String, i64)>>,
+    /// Tokens cut down to one repository and one permission, for jobs: (installation, repository, level). Apart from
+    /// `tokens`: a full-scope token is never handed out for a job request, nor a cut-down one for Flow's own calls.
+    scoped: Mutex<HashMap<(i64, String, String), (String, i64)>>,
     missing: Mutex<HashMap<String, i64>>,
 }
 
@@ -139,6 +142,7 @@ impl GhApp {
             client: GhClient::default(),
             creds: RwLock::new(None),
             tokens: Mutex::new(HashMap::new()),
+            scoped: Mutex::new(HashMap::new()),
             missing: Mutex::new(HashMap::new()),
         };
         match app.load() {
@@ -222,6 +226,7 @@ impl GhApp {
         put("app.json", serde_json::to_string_pretty(&info).map_err(|e| e.to_string())?.as_bytes())?;
         *self.creds.write() = Some(Arc::new(Creds { info, key, webhook_secret: c.webhook_secret.clone() }));
         self.tokens.lock().clear();
+        self.scoped.lock().clear();
         self.missing.lock().clear();
         Ok(())
     }
@@ -238,7 +243,7 @@ impl GhApp {
             "setup_url": format!("{}/repositories", self.base_url),
             "public": false,
             "default_permissions": {
-                "contents": "read",
+                "contents": "write",
                 "metadata": "read",
                 "pull_requests": "read",
                 "checks": "write",
@@ -272,7 +277,7 @@ impl GhApp {
              h1{{font-size:1.25rem;margin:0 0 .5rem}}button,a.b{{display:inline-flex;gap:.5rem;align-items:center;margin-top:1rem;padding:.6rem 1rem;border-radius:.75rem;border:1px solid #d6d6d0;background:#f38a35;color:#1b1d21;font:inherit;font-weight:600;cursor:pointer;text-decoration:none}}\
              a.b{{background:#fff;margin-left:.5rem}}</style></head><body><main>\
              <h1>Create the Radiance Flow GitHub App</h1>\
-             <p>GitHub will ask you to confirm creating the app <b>Radiance Flow</b> in <b>{org}</b>. It can read code and pull requests and write checks and statuses. Nothing is installed yet.</p>\
+             <p>GitHub will ask you to confirm creating the app <b>Radiance Flow</b> in <b>{org}</b>. It can read and write code, read pull requests and write checks and statuses. Nothing is installed yet.</p>\
              <form method=\"post\" action=\"{web}/organizations/{org}/settings/apps/new?state={state}\">\
              <input type=\"hidden\" name=\"manifest\" value=\"{manifest}\">\
              <button type=\"submit\">&#8594; Continue to GitHub</button><a class=\"b\" href=\"/repositories\">Cancel</a></form></main></body></html>",
@@ -379,6 +384,46 @@ impl GhApp {
         let exp = chrono::DateTime::parse_from_rfc3339(&m.expires_at).map_or_else(|_| now_s() + 3300, |d| d.timestamp());
         self.tokens.lock().insert(installation, (m.token.clone(), exp));
         Ok(m.token)
+    }
+
+    /// A token for a job: cut down to `repo` alone and to one permission (`contents` at `level`, `read` or `write`, plus
+    /// the read-only `metadata` GitHub always adds). Cached per (installation, repo, level) until 5 minutes before it
+    /// expires. `Ok(None)` when no App is connected or it does not cover the repo. The value is a secret: the caller
+    /// hands it to one job's runner, masks it and never stores or logs it.
+    pub async fn scoped_token_for_repo(&self, repo: &str, level: &str) -> Result<Option<String>> {
+        if !matches!(level, "read" | "write") {
+            return Err(Error::Invalid("github_token level".into()));
+        }
+        let Some((_, name)) = repo.split_once('/').filter(|(o, n)| !o.is_empty() && !n.is_empty() && !n.contains('/')) else {
+            return Err(Error::Invalid("github_token repository".into()));
+        };
+        let Some(creds) = self.creds() else { return Ok(None) };
+        let Some(inst) = self.installation_for(&creds, repo).await? else { return Ok(None) };
+        let key = (inst, repo.to_ascii_lowercase(), level.to_owned());
+        if let Some((t, exp)) = self.scoped.lock().get(&key)
+            && *exp - now_s() > RENEW_BEFORE_S
+        {
+            return Ok(Some(t.clone()));
+        }
+        let body = json!({"repositories": [name], "permissions": {"contents": level, "metadata": "read"}});
+        let res = self
+            .client
+            .send(&self.app_cred(&creds)?, Req::post(format!("{}/app/installations/{inst}/access_tokens", self.api)).json(body))
+            .await
+            .map_err(gh)?;
+        if !res.ok() {
+            return Err(Error::Unavailable(format!("GitHub {}: making a {level} token for {repo}", res.status)));
+        }
+        #[derive(Deserialize)]
+        struct Minted {
+            token: String,
+            #[serde(default)]
+            expires_at: String,
+        }
+        let m: Minted = res.json().map_err(gh)?;
+        let exp = chrono::DateTime::parse_from_rfc3339(&m.expires_at).map_or_else(|_| now_s() + 3300, |d| d.timestamp());
+        self.scoped.lock().insert(key, (m.token.clone(), exp));
+        Ok(Some(m.token))
     }
 
     /// The installation token for `repo`: `Ok(None)` when no App is connected or it does not cover the repo.

@@ -25,7 +25,7 @@ pub use clock::{Clock, ManualClock, SystemClock};
 pub use engine::{Config, Engine, WatchEvent};
 pub use error::{Error, Result};
 pub use id::{Id, IdGen};
-pub use github::{CheckAnnotation, CheckFuture, CheckPoster, CheckRun, CheckStatus, Installation, Repo, RepoIn, RepoTokens, TokenFuture};
+pub use github::{CheckAnnotation, CheckFuture, CheckPoster, CheckRun, CheckStatus, Installation, Repo, RepoIn, RepoTokens, ScopedFuture, TokenFuture};
 pub use jobs::NewJob;
 pub use pipeline::{CommitStatus, PostFuture, PullRequest, StatusPoster, StatusState, SyncOutcome};
 pub use notices::DELIVER_JOB;

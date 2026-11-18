@@ -218,6 +218,8 @@ impl Shared {
                 fence: a.fence,
                 attempt: a.attempt,
                 deadline: a.deadline,
+                github_token: a.github_token,
+                github_token_level: a.github_token_level,
                 cancel: cancel_rx,
                 outputs: Mutex::new(BTreeMap::new()),
                 tail: Mutex::new(Vec::new()),
@@ -276,6 +278,9 @@ struct CtxInner {
     fence: u64,
     attempt: i32,
     deadline: i64,
+    /// The job's GitHub token and its level, when Flow sent one (a secret: never printed, see `github_token`).
+    github_token: String,
+    github_token_level: String,
     cancel: watch::Receiver<bool>,
     outputs: Mutex<BTreeMap<String, String>>,
     tail: Mutex<Vec<u8>>,
@@ -314,6 +319,15 @@ impl JobCtx {
     /// The attempt's deadline, unix milliseconds (0 = none).
     pub fn deadline_ms(&self) -> i64 {
         self.inner.deadline
+    }
+    /// The GitHub token Flow made for this attempt (empty when the job has none). A secret: write it to a private file,
+    /// never to argv, the environment or a log.
+    pub fn github_token(&self) -> &str {
+        &self.inner.github_token
+    }
+    /// The permission of that token: `read` or `write` (empty when there is no token).
+    pub fn github_token_level(&self) -> &str {
+        &self.inner.github_token_level
     }
     /// How often Flow wants a heartbeat: handlers that poll something can use the same beat.
     pub fn heartbeat_interval(&self) -> Duration {

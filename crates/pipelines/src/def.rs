@@ -267,6 +267,10 @@ pub struct StepDef {
     pub continue_on_error: bool,
     #[serde(default)]
     pub approval: bool,
+    /// `read` or `write`: a short-lived GitHub token for the run's repository, cut down to one permission, delivered to
+    /// the job as a private file. Only on `job:` steps (docs/STEPS.md §8); absent means none.
+    #[serde(default)]
+    pub github_token: Option<String>,
 }
 
 fn yes() -> bool {

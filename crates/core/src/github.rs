@@ -58,6 +58,8 @@ const DELIVERY_KEEP_MS: i64 = 14 * 86_400_000;
 
 pub type CheckFuture<'a> = Pin<Box<dyn Future<Output = std::result::Result<Option<i64>, String>> + Send + 'a>>;
 pub type TokenFuture<'a> = Pin<Box<dyn Future<Output = Option<String>> + Send + 'a>>;
+/// A job token, or the plain-words reason there is none (it names the repository).
+pub type ScopedFuture<'a> = Pin<Box<dyn Future<Output = std::result::Result<String, String>> + Send + 'a>>;
 
 /// Where a Check Run goes (the server's GitHub client).
 pub trait CheckPoster: Send + Sync {
@@ -70,6 +72,13 @@ pub trait CheckPoster: Send + Sync {
 /// cover the repo.
 pub trait RepoTokens: Send + Sync {
     fn token<'a>(&'a self, repo: &'a str) -> TokenFuture<'a>;
+
+    /// A short-lived token for one job, cut down to `repo` and to `contents` at `level` (`read` or `write`): what a
+    /// `github_token` step gets (docs/STEPS.md §8). `Err` is the reason there is none, ready to show.
+    fn scoped<'a>(&'a self, repo: &'a str, level: &'a str) -> ScopedFuture<'a> {
+        let _ = level;
+        Box::pin(async move { Err(format!("no GitHub App installation covers {repo}")) })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

@@ -24,5 +24,5 @@ pub use def::{
 };
 pub use error::Error;
 pub use params::{params_hash, resolve_params};
-pub use plan::{Action, RenderedJob, RunState, Source, StepRun, StepState, apply_action, plan, rerun_failed};
+pub use plan::{Action, GithubTokenRequest, RenderedJob, RunState, Source, StepRun, StepState, apply_action, plan, rerun_failed};
 pub use validate::{ValidateOptions, validate};

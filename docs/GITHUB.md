@@ -7,7 +7,7 @@ then **GitHub App** (one click in Flow, install on the org, pick the repos). It 
 
 | Permission | Why |
 | --- | --- |
-| contents: read | read `.flow/*.yml` at a sha, and `uses: checkout` |
+| contents: write | read `.flow/*.yml` at a sha, `uses: checkout`, online edits of a repo pipeline, and (cut down to read or write on one repo) the tokens for jobs |
 | metadata: read | required by GitHub |
 | pull_requests: read | the changed files of a PR (path filters), the open PR list on the repo page |
 | checks: write | one Check Run per pipeline run |
@@ -16,9 +16,12 @@ then **GitHub App** (one click in Flow, install on the org, pick the repos). It 
 Events: `push`, `pull_request`, `installation`, `installation_repositories`, `check_run`, `check_suite` to
 `https://flow.radianceph.com/hooks/github-app` (one webhook for every installed repo, no per-repo setup).
 
-Not granted: contents write. Flow's **online edit** of a repo pipeline commits with the App first; GitHub refuses
-(read only), so the personal token commits until the owner raises the App's contents permission to write (GitHub then
-asks the org owner to accept it on the App's page). Same for `uses: release` (see "Tokens in steps").
+Not granted: Workflows, Actions, Administration, Secrets or anything else. Contents is **write** since #28 (the
+manifest asks for it; an App created earlier has read, so the org owner must accept the raised permission on the
+App's page, which GitHub asks for). Flow's own calls (reads, checks, statuses) never use more than they need: the
+token Flow uses for a pipeline's `uses: checkout` is the full installation token, and a job's token is always cut down
+(see "Tokens for jobs"). Flow's **online edit** of a repo pipeline commits with the App first and the personal token
+only if the App is refused.
 
 ## Create and install it (owner only)
 
@@ -62,6 +65,17 @@ installation token for the run's repo, or the personal `github` secret when the 
 becomes the installation token only when no personal `github` secret is configured, so pipelines that create releases
 with the personal token keep working.
 
+## Tokens for jobs (radiance-flow#28)
+
+A pipeline `job:` step with `github_token: read | write` gets a token made for that one attempt: the App's installation
+token asked for with `{"repositories":["<repo name>"],"permissions":{"contents":"<level>","metadata":"read"}}`, so it
+is good for one repository and one permission for about an hour. It replaces a personal token in a shared home
+directory. The App's key stays on the Flow server; the token goes to the machine runner in the lease, is written to a
+private file for the job (`FLOW_GITHUB_TOKEN_FILE`), and is deleted with the job. Never on pull request runs; `write`
+only on runs of the repository's default branch; the worker's `worker.toml` says per job the most it may get. The
+rules, the failure messages and the worker side are in docs/STEPS.md section 8. Jobs' tokens are cached apart from the
+full-scope token above (per installation, repository and level, renewed 5 minutes before expiry).
+
 ## GitHub's REST best practices (issue #25)
 
 Every call Flow makes to GitHub (App, installation and personal token; the `release` step too) goes through one
@@ -88,7 +102,7 @@ The last `x-ratelimit-*` values of each credential are on the Repositories page 
 
 1. Every repo with `.flow` shows on Repositories (installed on the App, "Webhook OK").
 2. Change `secrets.github` to `secrets.github_app` in checkout steps (works for both until the end).
-3. Raise the App's contents permission to write if you still want online edits and releases, then accept it on GitHub.
+3. The App's contents permission is write (#28); accept the raised permission on GitHub if the App is older. Jobs that push or release use `github_token: write` instead of a personal token.
 4. Delete the per-repo hooks on GitHub and in Flow (Webhooks page); remove `github_token_file` from flow.toml and
    the secret `github`; restart Flow. Repositories then drops its "personal token still set" note.
 
