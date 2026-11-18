@@ -1150,6 +1150,41 @@ export function DataTable<T>(props: DataTableProps<T>) {
     }, [cardsBelow, loaded]);
     const cardsMode =
         renderCard !== undefined && (layout === 'cards' || mobile || narrow);
+    // a table wider than its card scrolls sideways inside it; a soft fade on the side that has more says so
+    const scroller = useRef<HTMLDivElement | null>(null);
+    const [more, setMore] = useState({ left: false, right: false });
+    useEffect(() => {
+        const el = scroller.current;
+
+        if (!el) {
+            return;
+        }
+
+        const measure = () =>
+            setMore((old) => {
+                const next = {
+                    left: el.scrollLeft > 2,
+                    right: el.scrollLeft + el.clientWidth < el.scrollWidth - 2,
+                };
+
+                return old.left === next.left && old.right === next.right ? old : next;
+            });
+        const watch = new ResizeObserver(measure);
+
+        watch.observe(el);
+
+        if (el.firstElementChild) {
+            watch.observe(el.firstElementChild);
+        }
+
+        el.addEventListener('scroll', measure, { passive: true });
+        measure();
+
+        return () => {
+            watch.disconnect();
+            el.removeEventListener('scroll', measure);
+        };
+    }, [loaded, cardsMode]);
     const picked = new Set(selection?.selected ?? []);
     const pick = (ids: string[], on: boolean) => {
         if (!selection) {
@@ -1457,8 +1492,25 @@ export function DataTable<T>(props: DataTableProps<T>) {
                         ))}
                     </ul>
                 ) : (
-                    <div className="overflow-clip rounded-xl border bg-card">
+                    <div className="relative overflow-clip rounded-xl border bg-card" data-test="table-frame">
+                        <div
+                            aria-hidden
+                            data-test="fade-left"
+                            className={cn(
+                                'pointer-events-none absolute inset-y-0 left-0 z-20 w-8 bg-gradient-to-r from-card to-transparent transition-opacity',
+                                more.left ? 'opacity-100' : 'opacity-0',
+                            )}
+                        />
+                        <div
+                            aria-hidden
+                            data-test="fade-right"
+                            className={cn(
+                                'pointer-events-none absolute inset-y-0 right-0 z-20 w-10 bg-gradient-to-l from-card to-transparent transition-opacity',
+                                more.right ? 'opacity-100' : 'opacity-0',
+                            )}
+                        />
                         <Table
+                            containerRef={scroller}
                             containerClassName={cn(
                                 pinned &&
                                     'max-h-[calc(100svh-14rem)] min-h-64 overflow-auto overscroll-x-contain',
