@@ -413,11 +413,20 @@ write_status() { printf 'changed=%s\n' "$1" > "$OUT_DIR/.$sha.status.new"; mv -f
 
 # a release a newer commit already made: nothing to build (fetch-release saw it in the mirror)
 skip="$(git ls-remote origin "refs/flow/skip/$sha")"
+# newest main wins (GitHub's cancel-in-progress): merges in a burst queue here one after another, ~25 min each. When
+# main has moved past this commit while it waited, the newer commit's own run builds main with this one in it
+# (radiance-flow#26; the PM's three merges at 18:58 PHT took 75 min to reach the last one).
+main_tip="$(git ls-remote origin refs/heads/main | cut -f1)"
+if [[ -z "$skip" && -n "$main_tip" && "$main_tip" != "$sha" ]]; then
+    echo "› main has moved on to ${main_tip:0:7} while ${sha7} waited: that commit's own run builds it (with ${sha7} in it)"
+    skip=superseded
+fi
 if [[ -n "$skip" ]]; then
-    echo "› a release newer than ${sha7} is already on deploy: nothing to do"
+    [[ "$skip" == superseded ]] || echo "› a release newer than ${sha7} is already on deploy: nothing to do"
     write_status false
     out_line "changed=false"
     out_line "rel_sha7=$sha7"
+    out_line "superseded=$([[ "$skip" == superseded ]] && echo true || echo false)"
     exit 0
 fi
 fetch_sha
