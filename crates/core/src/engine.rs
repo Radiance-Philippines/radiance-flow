@@ -53,6 +53,8 @@ pub struct Config {
     pub version: String,
     /// The base URL hooks are reached at (for Hook.url), e.g. <https://flow.radianceph.com>
     pub public_url: String,
+    /// Flow's web app (`https://<first [web] host>`): where GitHub's check and status links point. Empty: `public_url`.
+    pub web_url: String,
 }
 
 impl Default for Config {
@@ -85,6 +87,7 @@ impl Default for Config {
             secret_key: None,
             version: env!("CARGO_PKG_VERSION").into(),
             public_url: String::new(),
+            web_url: String::new(),
         }
     }
 }

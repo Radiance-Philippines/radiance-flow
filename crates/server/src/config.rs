@@ -305,7 +305,8 @@ impl FlowToml {
 
     /// The engine's settings from this file.
     pub fn engine_config(&self) -> Result<radiance_flow_core::Config, String> {
-        let mut c = radiance_flow_core::Config { db: self.db.clone(), public_url: self.public_url.clone(), ..Default::default() };
+        let web_url = self.web.as_ref().and_then(|w| w.hosts.first()).map(|h| format!("https://{h}")).unwrap_or_default();
+        let mut c = radiance_flow_core::Config { db: self.db.clone(), public_url: self.public_url.clone(), web_url, ..Default::default() };
         let e = &self.engine;
         if let Some(v) = e.lease_ttl_ms {
             c.lease_ttl_ms = v.max(5_000);

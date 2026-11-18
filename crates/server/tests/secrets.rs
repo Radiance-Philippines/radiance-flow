@@ -108,3 +108,18 @@ async fn grpc_is_admin_only_for_changes() {
     let e = c.put_secret(with(ADMIN, req())).await.unwrap().into_inner();
     assert_eq!((e.scope.as_str(), e.name.as_str()), ("repo:acme/app", "T"));
 }
+
+/// GitHub's check and status links open the run page in the web app (the first `[web]` host), not the API's
+/// public address (found 2026-11-18: links went to live.radianceph.com:8443/runs/…, which answers 404).
+#[test]
+fn status_links_point_at_the_web_app() {
+    let with_web: FlowToml = toml::from_str(
+        "db = \"/x/flow.sqlite\"\npublic_url = \"https://live.example:8443\"\n[web]\ndir = \"/x/web\"\nhosts = [\"flow.example\"]\nhandoff_secret_file = \"/x/handoff\"\n",
+    )
+    .unwrap();
+    let c = with_web.engine_config().unwrap();
+    assert_eq!(c.web_url, "https://flow.example");
+    assert_eq!(c.public_url, "https://live.example:8443");
+    let without: FlowToml = toml::from_str("db = \"/x/flow.sqlite\"\npublic_url = \"https://live.example:8443\"\n").unwrap();
+    assert_eq!(without.engine_config().unwrap().web_url, "");
+}

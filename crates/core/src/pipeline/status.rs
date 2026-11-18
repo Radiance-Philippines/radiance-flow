@@ -182,7 +182,12 @@ impl Engine {
         }
         // nothing posted to GitHub may carry a secret value of the run (a step's error text can quote one)
         let masker = crate::mask::Masker::new(self.run_secret_values(run).await.values());
-        let base = if self.cfg.public_url.is_empty() { DEFAULT_URL } else { self.cfg.public_url.trim_end_matches('/') }.to_owned();
+        // the run page lives in the web app (flow.radianceph.com), not on the API's public address
+        let base = [&self.cfg.web_url, &self.cfg.public_url]
+            .into_iter()
+            .find(|u| !u.is_empty())
+            .map_or(DEFAULT_URL, |u| u.trim_end_matches('/'))
+            .to_owned();
         // the GitHub App's Check Run, when it covers the repo
         if let Some(checks) = self.check_poster()
             && let Some(done) = self.report_check(&*checks, run, &row, &base, &masker).await
