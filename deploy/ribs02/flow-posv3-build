@@ -239,40 +239,40 @@ EOF
             fi
             grep -qx 'changed=true' "$status" || die "the build result for ${sha7} is neither changed=true nor changed=false"
             m merge-base --is-ancestor "$sha" refs/heads/main || die "$sha is no longer on main: not pushing"
-            say "Check the build's commit (one commit on the deploy tip, message, author, still on main)"
+            say "Check the build's release (one parentless commit, message, author, still on main)"
             [[ -r "$OUT_DIR/$sha.bundle" ]] || die "no bundle for ${sha7} in $OUT_DIR"
             cp -- "$OUT_DIR/$sha.bundle" "$work/candidate.bundle"   # our own copy: what is verified is what is fetched
             m bundle verify -q "$work/candidate.bundle" > /dev/null 2>&1 || die "the bundle does not verify (git bundle verify)"
             heads="$(m bundle list-heads "$work/candidate.bundle" | awk '{print $2}')"
-            [[ "$heads" == "refs/heads/deploy" ]] || die "the bundle must carry exactly refs/heads/deploy"
-            m fetch -q --no-tags "$work/candidate.bundle" "+refs/heads/deploy:refs/flow/candidate"
-            cand="$(m rev-parse "refs/flow/candidate^{commit}")"
-            parents="$(m rev-list --parents -n 1 "$cand" | awk '{$1=""; sub(/^ /, ""); print}')"
-            [[ "$parents" != *" "* ]] || die "the candidate is a merge: it must have one parent"
-            if [[ -n "$parents" ]]; then
-                if [[ "$parents" != "${tip:-none}" ]]; then
-                    if [[ -n "$tip" ]] && m merge-base --is-ancestor "$tip" "$parents"; then
-                        die "the bundle must hold exactly one new commit (it has more on top of ${tip:0:7})"
-                    fi
-                    if newer_release_on_deploy; then
-                        echo "› deploy moved and already has a release newer than ${sha7}: nothing to push"
-                        out_line "release_commit=$tip"
-                        out_line "rel_sha7=$sha7"
-                        out_line "changed=false"
-                        exit 0
-                    fi
-                    die "deploy moved (the bundle is on ${parents:0:7}, deploy is ${tip:0:7}): run again"
-                fi
-                [[ "$(m rev-list --count "$cand" "^$tip")" -eq 1 ]] || die "the bundle must hold exactly one new commit"
-                [[ "$(m rev-parse "$cand^{tree}")" != "$(m rev-parse "$tip^{tree}")" ]] || die "the candidate changes nothing"
-            else
-                [[ -z "$tip" ]] || die "the candidate is a root commit but deploy has history (deploy moved): run again"
-                [[ "$(m rev-list --count "$cand")" -eq 1 ]] || die "the bundle must hold exactly one commit"
-            fi
+            [[ "$heads" == "refs/flow/release" ]] || die "the bundle must carry exactly refs/flow/release"
+            m fetch -q --no-tags "$work/candidate.bundle" "+refs/flow/release:refs/flow/candidate"
+            orphan="$(m rev-parse "refs/flow/candidate^{commit}")"
+            [[ -z "$(m rev-list --parents -n 1 "$orphan" | cut -s -d' ' -f2-)" ]] || die "the build's release must be one commit with no parent"
             want_msg="Release ${sha7}: $(m log -1 --format=%s "$sha")"
-            [[ "$(m log -1 --format=%B "$cand")" == "$want_msg" ]] || die "the candidate's message is not \"$want_msg\""
-            ident="$(m log -1 --format='%an <%ae>|%cn <%ce>' "$cand")"
+            [[ "$(m log -1 --format=%B "$orphan")" == "$want_msg" ]] || die "the candidate's message is not \"$want_msg\""
+            ident="$(m log -1 --format='%an <%ae>|%cn <%ce>' "$orphan")"
             [[ "$ident" == "$BOT_NAME <$BOT_EMAIL>|$BOT_NAME <$BOT_EMAIL>" ]] || die "the candidate's author or committer is not $BOT_NAME <$BOT_EMAIL> ($ident)"
+            tree="$(m rev-parse "$orphan^{tree}")"
+            if [[ -n "$tip" && "$tree" == "$(m rev-parse "$tip^{tree}")" ]]; then
+                echo "› deploy already has this exact tree: nothing to push"
+                out_line "release_commit=$tip"
+                out_line "rel_sha7=$sha7"
+                out_line "changed=false"
+                exit 0
+            fi
+            if newer_release_on_deploy; then
+                echo "› deploy already has a release newer than ${sha7}: nothing to push"
+                out_line "release_commit=$tip"
+                out_line "rel_sha7=$sha7"
+                out_line "changed=false"
+                exit 0
+            fi
+            # the release commit on the CURRENT tip, made here from the checked tree (no file of it is ever checked out)
+            parent=()
+            [[ -z "$tip" ]] || parent=(-p "$tip")
+            cand="$(export GIT_AUTHOR_NAME="$BOT_NAME" GIT_AUTHOR_EMAIL="$BOT_EMAIL" GIT_COMMITTER_NAME="$BOT_NAME" \
+                GIT_COMMITTER_EMAIL="$BOT_EMAIL" GIT_AUTHOR_DATE="$(m log -1 --format=%aI "$orphan")"
+                m commit-tree "$tree" "${parent[@]}" -m "$want_msg")"
             say "Push ${cand:0:7} to the deploy branch"
             dest=refs/heads/deploy   # a constant; only a test against a file:// remote may name another, to see it refused
             [[ -z "$test_mode" || -z "${FLOW_POSV3_TEST_PUSH_DEST:-}" ]] || dest="$FLOW_POSV3_TEST_PUSH_DEST"
@@ -491,12 +491,13 @@ git commit -q -m "Release ${sha7}: ${subject}"
 release_commit="$(git rev-parse HEAD)"
 echo "› committed $release_commit: Release ${sha7}: ${subject}"
 
-say "Hand the commit to the push step (git bundle; this user never pushes)"
-if [[ -n "$tip" ]]; then
-    git bundle create -q "$OUT_DIR/.$sha.bundle.new" refs/heads/deploy "^$tip"
-else
-    git bundle create -q "$OUT_DIR/.$sha.bundle.new" refs/heads/deploy
-fi
+say "Hand the release tree to the push step (git bundle; this user never pushes)"
+# a PARENTLESS commit of the release tree: the bundle needs nothing the mirror may lack, and the push step puts it on
+# whatever the deploy tip is by then (git commit-tree only, no repo code), so a deploy that moved while this build
+# waited no longer fails the push (31d7ecb, 2026-11-18)
+orphan="$(git commit-tree "$(git rev-parse "HEAD^{tree}")" -m "Release ${sha7}: ${subject}")"
+git update-ref refs/flow/release "$orphan"
+git bundle create -q "$OUT_DIR/.$sha.bundle.new" refs/flow/release
 mv -f "$OUT_DIR/.$sha.bundle.new" "$OUT_DIR/$sha.bundle"
 write_status true
 echo "› bundle $OUT_DIR/$sha.bundle"

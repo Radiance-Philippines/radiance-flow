@@ -9,9 +9,9 @@
 #   ci       fetch-ci -> ci of the commit that origin/main points to (the whole check run)
 #   release  fetch-release -> build -> push to the local bare origin, then the same tree compared with GitHub's last
 #            deploy commit; "skip" runs for a commit older than the release on deploy
-#   guards   (needs the release scenario's bundle) the bundle checks of `push`: a wrong parent, two commits, a wrong
-#            message, a wrong author, and a destination other than refs/heads/deploy are all refused with nothing pushed;
-#            then the good bundle is pushed
+#   guards   (needs the release scenario's bundle) the checks of `push`: a release with a parent, a wrong message, a
+#            wrong author, a bundle with another ref, and a destination other than refs/heads/deploy are all refused with
+#            nothing pushed; then deploy moves under it and the good bundle still goes on top of the moved tip
 # FLOW_POSV3_SKIP_MUSL=1 is set when musl-gcc is missing (a glibc rpos-report stands in).
 set -Eeuo pipefail
 : "${POS_SRC:?}" "${D:?}" "${PHPUNIT:?}"
@@ -86,15 +86,14 @@ release)
     ok "older commit ${older:0:7}: skipped, deploy unchanged"
     ;;
 guards)
-    # the release scenario left origin with a moved deploy: reset it to the tip the good bundle was built on
+    # the release scenario pushed the good bundle; put deploy back one commit, then move it with an unrelated commit
+    # (another release landing while this one waited): the good bundle must still go on top of the moved tip
     sha="$(main_sha)"
-    base="$(git --git-dir="$ORIGIN" bundle verify "$D/good.bundle" 2>&1 | awk '/requires this ref/{getline; print $1}')"
-    [[ "$base" =~ ^[0-9a-f]{40}$ ]] || fail "cannot read the good bundle's prerequisite"
-    git --git-dir="$ORIGIN" update-ref refs/heads/deploy "$base"
-    tip="$base"
+    git --git-dir="$ORIGIN" update-ref refs/heads/deploy "$(git --git-dir="$ORIGIN" rev-parse refs/heads/deploy^)"
     run fetch-release "$sha"
     scratch="$D/scratch"; rm -rf "$scratch"; git init -q "$scratch"; cd "$scratch"
     git fetch -q --depth 1 "file://$ORIGIN" refs/heads/deploy:refs/heads/deploy
+    tip="$(git rev-parse refs/heads/deploy)"
     mkdir -p "$D/out"
     want="Release ${sha:0:7}: $(git --git-dir="$ORIGIN" log -1 --format=%s "$sha")"
     bot=(-c user.name="Radiance Flow" -c user.email=flow@radianceph.com)
@@ -108,60 +107,53 @@ guards)
         ok "$1: refused ($(grep '✗' "$D/guard.log" | head -1 | cut -c1-110)), nothing pushed"
     }
     install_bundle() { cp "$1" "$D/out/$sha.bundle"; echo 'changed=true' > "$D/out/$sha.status"; }
-
-    # a bundle needs refs/heads/deploy: point that branch at the commit for a moment, then back at the tip
     mkbundle() {   # <commit> <out> [more bundle args]
         local commit="$1" out="$2"; shift 2
-        git update-ref refs/heads/deploy "$commit"; git bundle create -q "$out" refs/heads/deploy "$@"; git update-ref refs/heads/deploy "$tip"
+        git update-ref refs/flow/release "$commit"; git bundle create -q "$out" refs/flow/release "$@"
     }
-    git checkout -q --detach "$tip"
+    tree1="$(printf 'one\n' | git hash-object -w --stdin)"
+    mktree() { printf '100644 blob %s\tf\n' "$tree1" | git mktree; }
 
-    # 1. a wrong parent: one commit on an unrelated root
-    git checkout -q --orphan other && git rm -rq -f . 2> /dev/null || true
-    echo x > f && git add f && git "${bot[@]}" commit -q -m "root"
-    echo y > f && git "${bot[@]}" commit -qam "$want"
-    mkbundle "$(git rev-parse HEAD)" "$D/wrongparent.bundle"
-    install_bundle "$D/wrongparent.bundle"; expect_refused "a wrong parent" "deploy moved"
-
-    # 2. two commits on the tip
+    # 1. a release WITH a parent (on the tip): the build only ever hands over a parentless commit
     git checkout -q --detach "$tip"
-    echo 1 > extra1 && git add extra1 && git "${bot[@]}" commit -q -m "one"
-    echo 2 > extra2 && git add extra2 && git "${bot[@]}" commit -q -m "$want"
-    mkbundle "$(git rev-parse HEAD)" "$D/two.bundle" "^$tip"
-    install_bundle "$D/two.bundle"; expect_refused "two commits" "exactly one new commit"
+    echo 1 > extra1 && git add extra1 && git "${bot[@]}" commit -q -m "$want"
+    mkbundle "$(git rev-parse HEAD)" "$D/parent.bundle" "^$tip"
+    install_bundle "$D/parent.bundle"; expect_refused "a release with a parent" "no parent"
 
-    # 3. one commit, a wrong message
-    git checkout -q --detach "$tip"
-    echo 3 > extra3 && git add extra3 && git "${bot[@]}" commit -q -m "Release deadbee: not the one"
-    mkbundle "$(git rev-parse HEAD)" "$D/badmsg.bundle" "^$tip"
+    # 2. parentless, a wrong message
+    mkbundle "$(git "${bot[@]}" commit-tree "$(mktree)" -m "Release deadbee: not the one")" "$D/badmsg.bundle"
     install_bundle "$D/badmsg.bundle"; expect_refused "a wrong message" "message is not"
 
-    # 4. one commit, the right message, someone else as author
-    git checkout -q --detach "$tip"
-    echo 4 > extra4 && git add extra4 && git -c user.name="github-actions[bot]" -c user.email=x@y commit -q -m "$want"
-    mkbundle "$(git rev-parse HEAD)" "$D/badauthor.bundle" "^$tip"
+    # 3. parentless, the right message, someone else as author
+    mkbundle "$(git -c user.name="github-actions[bot]" -c user.email=x@y commit-tree "$(mktree)" -m "$want")" "$D/badauthor.bundle"
     install_bundle "$D/badauthor.bundle"; expect_refused "a wrong author" "author or committer"
 
-    # 5. a bundle that carries another ref
-    git checkout -q --detach "$tip"
-    echo 5 > extra5 && git add extra5 && git "${bot[@]}" commit -q -m "$want"
-    git branch -f extraref HEAD
-    mkbundle "$(git rev-parse HEAD)" "$D/extraref.bundle" extraref "^$tip"
-    install_bundle "$D/extraref.bundle"; expect_refused "a bundle with another ref" "exactly refs/heads/deploy"
+    # 4. a bundle that carries another ref
+    c="$(git "${bot[@]}" commit-tree "$(mktree)" -m "$want")"
+    git branch -f extraref "$c"
+    mkbundle "$c" "$D/extraref.bundle" extraref
+    install_bundle "$D/extraref.bundle"; expect_refused "a bundle with another ref" "exactly refs/flow/release"
 
-    # 6. the good bundle, but the destination is not refs/heads/deploy (a branch, a tag, a forced refspec)
+    # 5. the good bundle, but the destination is not refs/heads/deploy (a branch, a tag, a forced refspec)
     install_bundle "$D/good.bundle"
     for dest in refs/heads/main refs/tags/v1 +refs/heads/deploy refs/heads/deploy:refs/heads/main; do
         export FLOW_POSV3_TEST_PUSH_DEST="$dest"
         expect_refused "destination '$dest'" "refusing to push"
     done
     unset FLOW_POSV3_TEST_PUSH_DEST
-    # 7. finally the good bundle goes through
+
+    # 6. deploy MOVES before the push (another release landed): the good release still goes on top of the new tip
+    git --git-dir="$ORIGIN" update-ref refs/heads/deploy "$(git --git-dir="$ORIGIN" -c user.name=x -c user.email=x@y commit-tree "$(git --git-dir="$ORIGIN" rev-parse "$tip^{tree}")" -p "$tip" -m "Release 0000000: landed meanwhile")"
+    moved="$(git --git-dir="$ORIGIN" rev-parse refs/heads/deploy)"
     run push "$sha"
-    [[ "$(git --git-dir="$ORIGIN" rev-parse "refs/heads/deploy^")" == "$tip" ]] || fail "the good bundle was not pushed"
+    [[ "$(git --git-dir="$ORIGIN" rev-parse "refs/heads/deploy^")" == "$moved" ]] || fail "the release is not on the moved tip"
+    git -C "$scratch" fetch -q "$D/good.bundle" "+refs/flow/release:refs/flow/good"
+    good_tree="$(git -C "$scratch" rev-parse "refs/flow/good^{tree}")"
+    [[ "$(git --git-dir="$ORIGIN" rev-parse "refs/heads/deploy^{tree}")" == "$good_tree" ]] || fail "the pushed tree is not the build's"
+    [[ "$(git --git-dir="$ORIGIN" log -1 --format=%B refs/heads/deploy)" == "$want" ]] || fail "wrong message on deploy"
     [[ "$(git --git-dir="$ORIGIN" rev-parse refs/heads/main)" == "$sha" ]] || fail "main moved"
     [[ -z "$(git --git-dir="$ORIGIN" tag)" ]] || fail "a tag appeared"
-    ok "the good bundle: pushed, only refs/heads/deploy moved"
+    ok "deploy moved under it: the release went on top of the new tip, only refs/heads/deploy moved"
     ;;
 *) fail "ci, release or guards" ;;
 esac
