@@ -19,6 +19,12 @@ const Run = lazy(() =>
     })),
 );
 
+const History = lazy(() =>
+    import('@/components/flow/canvas/run-canvas').then((m) => ({
+        default: m.RunHistory,
+    })),
+);
+
 const Placeholder = () => (
     <Loading>
         <Skeleton className="h-[24rem] w-full rounded-xl" />
@@ -41,6 +47,18 @@ export function RunCanvas(props: {
     return (
         <Suspense fallback={<Placeholder />}>
             <Run {...props} />
+        </Suspense>
+    );
+}
+
+export function RunHistory(props: {
+    steps: StepRun[];
+    picked: string | null;
+    onPick: (key: string) => void;
+}) {
+    return (
+        <Suspense fallback={<Skeleton className="h-24 w-full rounded-xl" />}>
+            <History {...props} />
         </Suspense>
     );
 }

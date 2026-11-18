@@ -7,12 +7,12 @@ import {
     MarkerType,
     ReactFlow,
     useNodesInitialized,
+    useNodesState,
     useReactFlow,
     useStore,
 } from '@xyflow/react';
-import { useEffect, useMemo, useRef } from 'react';
+import { useEffect, useMemo } from 'react';
 import { useMedia } from '@/hooks/use-media';
-import { fitReadable } from '@/lib/canvas/fit';
 import { StepList } from '@/components/flow/canvas/step-list';
 import {
     nodeTypes,
@@ -23,20 +23,28 @@ import type { StepRun } from '@/components/flow/types';
 import { arrange } from '@/lib/canvas/layout';
 import { countLine, runNodes } from '@/lib/canvas/run-graph';
 
-/** Fits the graph once its nodes are measured, never below 75% (a long run is panned, not shrunk) */
-function FirstFit() {
+/**
+ * Fits the graph to its nodes (with padding) once they are measured, and again whenever the panel is resized (a
+ * window, a rotated tablet, the page's columns), so the nodes are never tiny in a corner.
+ */
+function FitToNodes() {
     const rf = useReactFlow();
     const ready = useNodesInitialized();
     const width = useStore((st) => st.width);
     const height = useStore((st) => st.height);
-    const done = useRef(false);
+    const count = useStore((st) => st.nodeLookup.size);
 
     useEffect(() => {
-        if (ready && !done.current && width > 0 && height > 0) {
-            done.current = true;
-            fitReadable(rf, { width, height });
+        if (!ready || width <= 0 || height <= 0) {
+            return;
         }
-    }, [ready, width, height, rf]);
+
+        const frame = requestAnimationFrame(() =>
+            void rf.fitView({ padding: 0.18, minZoom: 0.3, maxZoom: 1, duration: 0 }),
+        );
+
+        return () => cancelAnimationFrame(frame);
+    }, [ready, width, height, count, rf]);
 
     return null;
 }
@@ -96,6 +104,18 @@ export function RunCanvas({
             })),
         [groups, at, open],
     );
+    // React Flow measures the nodes through onNodesChange: without it they are never "initialized" and nothing fits
+    const [shown, setShown, onNodesChange] = useNodesState<StepFlowNode>(nodes);
+
+    useEffect(() => {
+        setShown((prev) =>
+            nodes.map((n) => ({
+                ...n,
+                measured: prev.find((p) => p.id === n.id)?.measured,
+            })),
+        );
+    }, [nodes, setShown]);
+
     const ids = new Set(groups.map((g) => g.id));
     const edges = useMemo<Edge[]>(
         () =>
@@ -116,57 +136,76 @@ export function RunCanvas({
     );
 
     return (
-        <div className="flex flex-col gap-3">
-            <div
-                className="h-[22rem] overflow-hidden rounded-xl border bg-muted/30 sm:h-[28rem]"
-                data-test="step-graph"
-            >
-                <ReactFlow<StepFlowNode, Edge>
-                    nodes={nodes}
-                    edges={edges}
-                    nodeTypes={nodeTypes}
-                    nodesDraggable={false}
-                    nodesConnectable={false}
-                    edgesFocusable={false}
-                    deleteKeyCode={null}
-                    elementsSelectable
-                    onNodeClick={(_, n) => {
-                        const g = groups.find((x) => x.id === n.id);
-
-                        if (g) {
-                            onPick(g.key);
-                        }
-                    }}
-                    minZoom={0.2}
-                    maxZoom={1.5}
-                    zoomOnDoubleClick={false}
-                    aria-label="Run graph"
-                >
-                    <Background variant={BackgroundVariant.Dots} gap={18} />
-                    <Controls showInteractive={false} />
-                    <FirstFit />
-                </ReactFlow>
-            </div>
-            <StepList
-                label="Steps of this run"
-                selected={open ?? null}
-                onPick={(id) => {
-                    const g = groups.find((x) => x.id === id);
+        <div
+            className="h-full min-h-[16rem] overflow-hidden rounded-xl border bg-muted/30"
+            data-test="step-graph"
+        >
+            <ReactFlow<StepFlowNode, Edge>
+                nodes={shown}
+                onNodesChange={onNodesChange}
+                edges={edges}
+                nodeTypes={nodeTypes}
+                nodesDraggable={false}
+                nodesConnectable={false}
+                edgesFocusable={false}
+                deleteKeyCode={null}
+                elementsSelectable
+                onNodeClick={(_, n) => {
+                    const g = groups.find((x) => x.id === n.id);
 
                     if (g) {
                         onPick(g.key);
                     }
                 }}
-                items={groups.map((g) => ({
-                    id: g.id,
-                    icon: 'job',
-                    sub: g.children.length > 0 ? `${g.children.length} runs` : '',
-                    needs: g.needs,
-                    approval: g.approval,
-                    state: g.state,
-                    extra: countLine(g),
-                }))}
-            />
+                minZoom={0.2}
+                maxZoom={1.5}
+                zoomOnDoubleClick={false}
+                aria-label="Run graph"
+            >
+                <Background variant={BackgroundVariant.Dots} gap={18} />
+                <Controls showInteractive={false} />
+                <FitToNodes />
+            </ReactFlow>
         </div>
+    );
+}
+
+/** The steps of the run as a list, newest state first in the eye: a row picks its step (the run page's right column) */
+export function RunHistory({
+    steps,
+    picked,
+    onPick,
+}: {
+    steps: StepRun[];
+    picked: string | null;
+    onPick: (key: string) => void;
+}) {
+    const groups = useMemo(() => runNodes(steps), [steps]);
+    const open = groups.find(
+        (g) => g.key === picked || g.children.some((c) => c.key === picked),
+    )?.id;
+
+    return (
+        <StepList
+            always
+            label="Steps of this run"
+            selected={open ?? null}
+            onPick={(id) => {
+                const g = groups.find((x) => x.id === id);
+
+                if (g) {
+                    onPick(g.key);
+                }
+            }}
+            items={groups.map((g) => ({
+                id: g.id,
+                icon: 'job',
+                sub: g.children.length > 0 ? `${g.children.length} runs` : '',
+                needs: g.needs,
+                approval: g.approval,
+                state: g.state,
+                extra: countLine(g),
+            }))}
+        />
     );
 }

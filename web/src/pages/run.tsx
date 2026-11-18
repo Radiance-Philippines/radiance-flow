@@ -6,6 +6,9 @@ import {
     Check,
     ChevronsDown,
     ChevronsUp,
+    ChevronUp,
+    ChevronDown,
+    Workflow,
     ExternalLink,
     RotateCcw,
     ServerCog,
@@ -13,7 +16,7 @@ import {
     ThumbsUp,
 } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
-import { RunCanvas } from '@/components/flow/canvas/lazy';
+import { RunCanvas, RunHistory } from '@/components/flow/canvas/lazy';
 import { runNodes } from '@/lib/canvas/run-graph';
 import {
     Boundary,
@@ -39,6 +42,7 @@ import {
     SheetHeader,
     SheetTitle,
 } from '@/components/ui/sheet';
+import { useMedia } from '@/hooks/use-media';
 import { OWNER_ONLY_REASON } from '@/hooks/use-is-owner';
 import { cn } from '@/lib/utils';
 import flow from '@/lib/routes';
@@ -181,6 +185,9 @@ function View({ run }: { run: Run }) {
         attention?.key ?? steps[0]?.key ?? null,
     );
     const [cancel, setCancel] = useState(false);
+    // side by side from tablet landscape up; below that the history comes first and the canvas folds away
+    const wide = useMedia('(min-width: 1024px)');
+    const [graph, setGraph] = useState(false);
     const step = steps.find((s) => s.key === picked) ?? null;
     const reason = owner ? undefined : OWNER_ONLY_REASON;
     const group = useMemo(
@@ -288,66 +295,114 @@ function View({ run }: { run: Run }) {
                     No steps yet; Flow is planning this run.
                 </p>
             ) : (
-                <RunCanvas steps={steps} picked={picked} onPick={setPicked} />
-            )}
-            {siblings.length > 1 && (
                 <div
-                    className="flex flex-wrap items-center gap-1.5"
-                    data-test="matrix-children"
+                    className="grid gap-4 lg:h-[calc(100dvh-20rem)] lg:min-h-[28rem] lg:grid-cols-[minmax(0,1.15fr)_minmax(0,1fr)]"
+                    data-test="run-split"
                 >
-                    <span className="text-sm text-muted-foreground">
-                        {siblings.length} runs of {group?.id}:
-                    </span>
-                    {visible.map((c) => (
-                        <button
-                            key={c.key}
-                            type="button"
-                            aria-pressed={picked === c.key}
-                            onClick={() => setPicked(c.key)}
-                            className={cn(
-                                'inline-flex items-center gap-1.5 rounded-full border bg-card px-2.5 py-1 font-mono text-xs',
-                                picked === c.key && 'ring-2 ring-[#f38a35]',
-                            )}
-                        >
-                            <StateBadge state={c.state} />
-                            {c.key.slice(c.key.indexOf('[') + 1, -1) || c.key}
-                        </button>
-                    ))}
-                    {ordered.length > visible.length && (
-                        <Button
-                            size="sm"
-                            variant="outline"
-                            className="rounded-full"
-                            data-test="chips-more"
-                            onClick={() =>
-                                setChips({
-                                    of: group?.id ?? '',
-                                    shown: shown + CHIPS_PAGE,
-                                })
-                            }
-                        >
-                            <ChevronsDown className="size-4" /> Show all{' '}
-                            {ordered.length}
-                        </Button>
-                    )}
-                    {shown > CHIPS_PAGE && (
-                        <Button
-                            size="sm"
-                            variant="ghost"
-                            className="rounded-full"
-                            onClick={() =>
-                                setChips({
-                                    of: group?.id ?? '',
-                                    shown: CHIPS_PAGE,
-                                })
-                            }
-                        >
-                            <ChevronsUp className="size-4" /> Show fewer
-                        </Button>
-                    )}
+                    <div
+                        className="order-2 flex min-h-0 flex-col gap-2 lg:order-1"
+                        data-test="run-graph-col"
+                    >
+                        {!wide && (
+                            <Button
+                                size="sm"
+                                variant="outline"
+                                className="w-fit"
+                                aria-expanded={graph}
+                                onClick={() => setGraph((g) => !g)}
+                                data-test="graph-toggle"
+                            >
+                                <Workflow className="size-4" />
+                                {graph ? 'Hide the graph' : 'Show the graph'}
+                                {graph ? (
+                                    <ChevronUp className="size-4" />
+                                ) : (
+                                    <ChevronDown className="size-4" />
+                                )}
+                            </Button>
+                        )}
+                        {(wide || graph) && (
+                            <div className="h-[22rem] min-h-0 lg:h-auto lg:flex-1">
+                                <RunCanvas
+                                    steps={steps}
+                                    picked={picked}
+                                    onPick={setPicked}
+                                />
+                            </div>
+                        )}
+                    </div>
+                    <div
+                        className="order-1 flex min-h-0 flex-col gap-3 lg:order-2 lg:overflow-y-auto lg:pr-1"
+                        data-test="run-detail-col"
+                    >
+                        <RunHistory
+                            steps={steps}
+                            picked={picked}
+                            onPick={setPicked}
+                        />
+                        {siblings.length > 1 && (
+                            <div
+                                className="flex flex-wrap items-center gap-1.5"
+                                data-test="matrix-children"
+                            >
+                                <span className="text-sm text-muted-foreground">
+                                    {siblings.length} runs of {group?.id}:
+                                </span>
+                                {visible.map((c) => (
+                                    <button
+                                        key={c.key}
+                                        type="button"
+                                        aria-pressed={picked === c.key}
+                                        onClick={() => setPicked(c.key)}
+                                        className={cn(
+                                            'inline-flex items-center gap-1.5 rounded-full border bg-card px-2.5 py-1 font-mono text-xs',
+                                            picked === c.key && 'ring-2 ring-[#f38a35]',
+                                        )}
+                                    >
+                                        <StateBadge state={c.state} />
+                                        {c.key.slice(c.key.indexOf('[') + 1, -1) || c.key}
+                                    </button>
+                                ))}
+                                {ordered.length > visible.length && (
+                                    <Button
+                                        size="sm"
+                                        variant="outline"
+                                        className="rounded-full"
+                                        data-test="chips-more"
+                                        onClick={() =>
+                                            setChips({
+                                                of: group?.id ?? '',
+                                                shown: shown + CHIPS_PAGE,
+                                            })
+                                        }
+                                    >
+                                        <ChevronsDown className="size-4" /> Show all{' '}
+                                        {ordered.length}
+                                    </Button>
+                                )}
+                                {shown > CHIPS_PAGE && (
+                                    <Button
+                                        size="sm"
+                                        variant="ghost"
+                                        className="rounded-full"
+                                        onClick={() =>
+                                            setChips({
+                                                of: group?.id ?? '',
+                                                shown: CHIPS_PAGE,
+                                            })
+                                        }
+                                    >
+                                        <ChevronsUp className="size-4" /> Show fewer
+                                    </Button>
+                                )}
+                            </div>
+                        )}
+                        {step && (
+                            <StepPanel key={step.key} run={run} step={step} />
+                        )}
+                    </div>
                 </div>
             )}
-            {step && <StepPanel key={step.key} run={run} step={step} />}
             {run.outputs && Object.keys(run.outputs).length > 0 && (
                 <Callout tone="ok" icon={Check} title="Run outputs">
                     {Object.entries(run.outputs).map(([k, v]) => (

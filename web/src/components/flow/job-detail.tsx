@@ -29,7 +29,7 @@ import { Callout } from '@/components/network-ui';
 import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
 import { OWNER_ONLY_REASON } from '@/hooks/use-is-owner';
-import { SetupStep, splitSetup } from '@/components/flow/setup-step';
+import { LogSteps, type LogStatus } from '@/components/flow/log-steps';
 import { tailOf } from '@/lib/actions';
 import { liveHub, registerWatcher } from '@/lib/live';
 import flow from '@/lib/routes';
@@ -204,7 +204,6 @@ function pretty(text: string, json: boolean): string {
 export function JobLog({ id }: { id: string }) {
     const { detail, failure, live } = useJob(id);
     const last = detail?.attempts?.at(-1);
-    const { setup, rest } = splitSetup(last?.outputText);
 
     if (failure) {
         return (
@@ -225,29 +224,30 @@ export function JobLog({ id }: { id: string }) {
                 {live ? 'Live log, every 2 seconds' : 'Log'}
                 {last?.runner && ` · ${last.runner}`}
             </p>
-            {setup && <SetupStep info={setup} />}
-            <Mono follow className="max-h-48 bg-neutral-950 text-neutral-100">
-                {rest.trim() ||
-                    (live ? 'Waiting for the first line…' : 'No output.')}
-            </Mono>
+            <LogSteps
+                text={last?.outputText}
+                status={statusOf(stateKey(detail.job.state), live)}
+                follow
+                plainClass="max-h-48 bg-neutral-950 text-neutral-100"
+                empty={live ? 'Waiting for the first line…' : 'No output.'}
+            />
         </div>
     );
 }
 
-/** An attempt's log: its "Set up job" step first (collapsed), then the runner's own output */
-function AttemptLog({ text }: { text?: string | null }) {
-    const { setup, rest } = splitSetup(text);
+/** how a job is doing, for the step rows of its log */
+const statusOf = (state: string, live: boolean): LogStatus =>
+    live ? 'running' : state === 'FAILED' || state === 'DEAD' ? 'failed' : 'done';
 
-    return (
-        <>
-            {setup && <SetupStep info={setup} />}
-            {rest.trim() && (
-                <Mono follow className="max-h-48">
-                    {rest}
-                </Mono>
-            )}
-        </>
-    );
+/** An attempt's log: its "Set up job" step first (collapsed), then each group of the runner's output as a step row */
+function AttemptLog({
+    text,
+    status,
+}: {
+    text?: string | null;
+    status: LogStatus;
+}) {
+    return <LogSteps text={text} status={status} plainClass="max-h-48" follow />;
 }
 
 export function JobBody({
@@ -456,7 +456,7 @@ export function JobBody({
                     </p>
                 ) : (
                     <ol className="flex flex-col gap-3 border-l pl-4">
-                        {attempts.map((a) => (
+                        {attempts.map((a, i) => (
                             <li
                                 key={a.id ?? a.number}
                                 className="relative flex flex-col gap-1.5"
@@ -481,7 +481,7 @@ export function JobBody({
                                         {a.error}
                                     </p>
                                 )}
-                                <AttemptLog text={a.outputText} />
+                                <AttemptLog text={a.outputText} status={a.error ? 'failed' : i === attempts.length - 1 ? statusOf(state, LIVE.includes(state)) : 'done'} />
                             </li>
                         ))}
                     </ol>

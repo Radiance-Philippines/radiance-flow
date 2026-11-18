@@ -1,6 +1,8 @@
 import { Plus, Trash2, X } from 'lucide-react';
 import { useState } from 'react';
+import { JobPicker } from '@/components/flow/canvas/job-picker';
 import { ICONS } from '@/components/flow/canvas/step-node';
+import type { RunnerJobs } from '@/lib/runner-jobs';
 import { Field } from '@/components/network-ui';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
@@ -141,7 +143,10 @@ export function Inspector({
     onRename,
     onNeeds,
     onDelete,
+    jobs = { status: 'ready', jobs: [], retry: () => undefined },
 }: {
+    /** the job names the runners take (the Job field offers them) */
+    jobs?: RunnerJobs & { retry: () => void };
     step: StepFields;
     steps: StepFields[];
     readOnly: boolean;
@@ -247,13 +252,26 @@ export function Inspector({
             </Field>
 
             {step.kind === 'job' && (
-                <Field label="Job" htmlFor="step-job" hint="The job name a runner takes, like posv3.snapshot.">
-                    <Input
+                <Field label="Job" htmlFor="step-job">
+                    <JobPicker
                         id="step-job"
                         value={step.job}
                         disabled={off}
-                        onChange={(e) => onPatch({ job: e.target.value })}
-                        className="font-mono text-sm"
+                        source={jobs}
+                        onType={(job) => onPatch({ job })}
+                        onPick={(j) =>
+                            onPatch({
+                                job: j.name,
+                                // queue and runs on are filled from the runner only when they are empty
+                                ...(step.queue.trim() === '' && j.queues[0]
+                                    ? { queue: j.queues[0] }
+                                    : {}),
+                                ...(step.runsOn.every((r) => r.trim() === '') &&
+                                j.labels.length > 0
+                                    ? { runsOn: j.labels }
+                                    : {}),
+                            })
+                        }
                     />
                 </Field>
             )}

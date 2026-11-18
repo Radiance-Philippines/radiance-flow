@@ -62,7 +62,8 @@ export type StepFields = {
 
 /** What the palette can drop */
 export type NewStep =
-    | { type: 'job' }
+    /** a ready-made job (from a runner): `job` and, when known, its queue and runner labels are filled in */
+    | { type: 'job'; job?: string; queue?: string; runsOn?: string[] }
     | { type: 'script'; shell: Shell }
     | { type: 'uses'; name: string };
 
@@ -526,8 +527,12 @@ const SKELETON: Record<CommonStep, Entry[]> = {
 
 const TOKEN_STEPS: string[] = ['checkout', 'release'];
 
+/** `posv3.snapshot` → `snapshot`: the last part of a job's name */
+export const jobBaseId = (job: string): string =>
+    job.split(/[.:/]/).filter(Boolean).pop() ?? 'job';
+
 const baseId = (s: NewStep): string =>
-    s.type === 'job' ? 'job' : s.type === 'script' ? 'script' : s.name;
+    s.type === 'job' ? (s.job ? jobBaseId(s.job) : 'job') : s.type === 'script' ? 'script' : s.name;
 
 /** The first free id: `checkout`, `checkout-2`, … */
 export function freeId(taken: string[], base: string): string {
@@ -566,7 +571,15 @@ export function addStep(
         }
 
         if (spec.type === 'job') {
-            m.items.push(doc.createPair('job', ''));
+            m.items.push(doc.createPair('job', spec.job ?? ''));
+
+            if (spec.queue) {
+                m.items.push(doc.createPair('queue', spec.queue));
+            }
+
+            if (spec.runsOn && spec.runsOn.length > 0) {
+                setList(doc, m, 'runs_on', spec.runsOn);
+            }
         } else if (spec.type === 'script') {
             if (spec.shell !== 'bash') {
                 m.items.push(doc.createPair('shell', spec.shell));
