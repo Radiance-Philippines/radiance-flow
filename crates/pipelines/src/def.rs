@@ -22,6 +22,10 @@ pub struct PipelineDef {
     pub on: OnDef,
     #[serde(default)]
     pub params: IndexMap<String, ParamDef>,
+    /// Variable groups (Secrets and variables, scope `group:<name>`) this pipeline reads `${{ secrets.X }}` and
+    /// `${{ vars.X }}` from. Earlier groups win over later ones; the pipeline's and repository's own values win over all.
+    #[serde(default, deserialize_with = "text_list", skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<String>,
     pub steps: IndexMap<String, StepDef>,
     #[serde(default, deserialize_with = "text_map")]
     pub outputs: IndexMap<String, String>,

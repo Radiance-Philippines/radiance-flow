@@ -60,6 +60,28 @@ pub fn secrets_key_new(out: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// `radiance-flow secrets move-scope --from pipeline:posv3-config --to group:smtp-hello`: see
+/// `radiance_flow_core::secrets::move_scope`. Prints names only, never a value.
+pub fn secrets_move_scope(config: &Path, from: &str, to: &str) -> Result<(), String> {
+    let flow = FlowToml::load(config)?;
+    let cfg = flow.engine_config()?;
+    let moved = radiance_flow_core::secrets::move_scope_in_db(&flow.db, cfg.secret_key.as_ref(), from, to, "cli").map_err(|e| e.to_string())?;
+    if moved.group_created {
+        println!("created group {to}");
+    }
+    for n in &moved.secrets {
+        println!("moved secret   {n}  {from} -> {to}");
+    }
+    for n in &moved.variables {
+        println!("moved variable {n}  {from} -> {to}");
+    }
+    for n in &moved.kept {
+        println!("kept           {n}  (already in {to}; left as it is)");
+    }
+    println!("{} secret(s) and {} variable(s) moved, {} kept.", moved.secrets.len(), moved.variables.len(), moved.kept.len());
+    Ok(())
+}
+
 pub fn doctor(config: &Path) -> Result<(), String> {
     let mut problems = Vec::new();
     let mut ok = Vec::new();

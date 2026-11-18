@@ -5,6 +5,7 @@ import {
     GitBranch,
     Info,
     KeyRound,
+    Layers,
     Lock,
     PackageOpen,
     Pencil,
@@ -32,10 +33,11 @@ import { OWNER_ONLY_REASON } from '@/hooks/use-is-owner';
 import { SECRET_NAME } from '@/lib/actions';
 import { router } from '@/lib/router';
 import flow from '@/lib/routes';
+import { GroupDialog, GroupHeader, GroupsTable, type Group } from '@/pages/secrets-groups';
 
 type Secret = { scope: string; name: string; updatedAt?: string; updatedBy?: string };
 type Variable = Secret & { value?: string };
-type Scopes = { pipelines: { name: string; repo: string }[]; storeReady: boolean };
+type Scopes = { pipelines: { name: string; repo: string }[]; saved?: ScopeEntry[]; storeReady: boolean };
 type Kind = 'secret' | 'variable';
 /** What the dialog is for: a new one, or a replacement (the name is fixed, the value starts empty for a secret) */
 type Edit = { kind: Kind; name: string; value: string; isNew: boolean };
@@ -50,17 +52,81 @@ export function scopeLabel(scope: string): string {
           ? `Repository ${scope.slice(5)}`
           : scope.startsWith('pipeline:')
             ? `Pipeline ${scope.slice(9)}`
-            : scope;
+            : scope.startsWith('group:')
+              ? `Variable group ${scope.slice(6)}`
+              : scope;
+}
+
+/** One line of the picker: a scope, what is saved in it, and whether its pipeline or repository is still there */
+export type ScopeEntry = { scope: string; secrets: number; variables: number; exists: boolean };
+
+/** "1 secret · 5 variables"; empty when nothing is saved there */
+export function countsText(e: { secrets: number; variables: number }): string {
+    const part = (n: number, one: string, many: string) => (n > 0 ? `${n} ${n === 1 ? one : many}` : '');
+
+    return [part(e.secrets, 'secret', 'secrets'), part(e.variables, 'variable', 'variables')].filter(Boolean).join(' · ');
+}
+
+/**
+ * What the picker lists: the organisation, then the repositories, then the pipelines. A pipeline or repository Flow
+ * knows is always offered; so is every scope that has saved values, even when its pipeline or repository is gone or
+ * not created yet (flagged `exists: false`), so nothing saved is ever hidden (#36).
+ */
+export function pickerEntries(scopes: Scopes | undefined, scope: string) {
+    const saved = new Map((scopes?.saved ?? []).map((s) => [s.scope, s]));
+    const livePipes = new Set((scopes?.pipelines ?? []).map((p) => `pipeline:${p.name}`));
+    const liveRepos = new Set((scopes?.pipelines ?? []).map((p) => p.repo.toLowerCase()).filter(Boolean).map((r) => `repo:${r}`));
+    const entry = (s: string, live: boolean): ScopeEntry => {
+        const c = saved.get(s);
+
+        return { scope: s, secrets: c?.secrets ?? 0, variables: c?.variables ?? 0, exists: live || c?.exists === true };
+    };
+    const repoScopes = new Set(liveRepos);
+    const pipeScopes = new Set(livePipes);
+    const groupScopes = new Set<string>();
+
+    for (const s of saved.keys()) {
+        if (s.startsWith('repo:')) {
+            repoScopes.add(s);
+        } else if (s.startsWith('pipeline:')) {
+            pipeScopes.add(s);
+        } else if (s.startsWith('group:')) {
+            groupScopes.add(s);
+        }
+    }
+
+    // a scope that came from the address but is neither known nor saved is still offered, so the picker never lies
+    const known = scope === ORG || repoScopes.has(scope) || pipeScopes.has(scope) || groupScopes.has(scope);
+
+    return {
+        org: entry(ORG, true),
+        repos: [...repoScopes].sort().map((s) => entry(s, liveRepos.has(s))),
+        pipes: [...pipeScopes].sort().map((s) => entry(s, livePipes.has(s))),
+        // a variable group is "there" when Flow lists it; its entry says so through `exists`
+        groups: [...groupScopes].sort().map((s) => entry(s, false)),
+        extra: known ? [] : [scope],
+    };
+}
+
+function ScopeItem({ e, icon: Icon, label }: { e: ScopeEntry; icon: typeof Building2; label: string }) {
+    const counts = countsText(e);
+
+    return (
+        <SelectItem value={e.scope} data-test={`scope-${e.scope}`}>
+            <span className="flex min-w-0 items-center gap-2">
+                <Icon className="size-4 shrink-0" /> <span className="shrink-0">{label}</span>
+                {counts !== '' && <span className="truncate text-xs text-muted-foreground">{counts}</span>}
+                {!e.exists && <span className="truncate text-xs text-amber-700 dark:text-amber-400">not created yet / removed</span>}
+            </span>
+        </SelectItem>
+    );
 }
 
 function ScopePicker({ scope, scopes }: { scope: string; scopes: Scopes | undefined }) {
-    const repos = [...new Set((scopes?.pipelines ?? []).map((p) => p.repo.toLowerCase()).filter(Boolean))].sort();
-    const pipes = (scopes?.pipelines ?? []).map((p) => p.name).sort();
-    // a scope that came from the address but has no pipeline (yet) is still offered, so the picker never lies
-    const extra = scope !== ORG && !repos.includes(scope.slice(5)) && !pipes.includes(scope.slice(9)) ? [scope] : [];
+    const { org, repos, pipes, groups, extra } = pickerEntries(scopes, scope);
 
     return (
-        <Field label="Scope" htmlFor="sv-scope" hint="Pipeline wins over repository, repository over organisation.">
+        <Field label="Scope" htmlFor="sv-scope" hint="Pipeline wins over repository, repository over its variable groups, groups over organisation.">
             <Select
                 value={scope}
                 onValueChange={(v) =>
@@ -70,30 +136,32 @@ function ScopePicker({ scope, scopes }: { scope: string; scopes: Scopes | undefi
                 <SelectTrigger id="sv-scope" className="w-full sm:w-96" data-test="scope-picker">
                     <SelectValue />
                 </SelectTrigger>
-                <SelectContent>
+                <SelectContent position="popper" align="start" className="max-w-[calc(100vw-2rem)]">
                     <SelectGroup>
                         <SelectLabel>Everything</SelectLabel>
-                        <SelectItem value={ORG}>
-                            <Building2 className="size-4" /> Organisation
-                        </SelectItem>
+                        <ScopeItem e={org} icon={Building2} label="Organisation" />
                     </SelectGroup>
                     {repos.length > 0 && (
                         <SelectGroup>
                             <SelectLabel>Repository</SelectLabel>
-                            {repos.map((r) => (
-                                <SelectItem key={r} value={`repo:${r}`}>
-                                    <GitBranch className="size-4" /> {r}
-                                </SelectItem>
+                            {repos.map((e) => (
+                                <ScopeItem key={e.scope} e={e} icon={GitBranch} label={e.scope.slice(5)} />
                             ))}
                         </SelectGroup>
                     )}
                     {pipes.length > 0 && (
                         <SelectGroup>
                             <SelectLabel>Pipeline</SelectLabel>
-                            {pipes.map((p) => (
-                                <SelectItem key={p} value={`pipeline:${p}`}>
-                                    <Workflow className="size-4" /> {p}
-                                </SelectItem>
+                            {pipes.map((e) => (
+                                <ScopeItem key={e.scope} e={e} icon={Workflow} label={e.scope.slice(9)} />
+                            ))}
+                        </SelectGroup>
+                    )}
+                    {groups.length > 0 && (
+                        <SelectGroup>
+                            <SelectLabel>Variable group</SelectLabel>
+                            {groups.map((e) => (
+                                <ScopeItem key={e.scope} e={e} icon={Layers} label={e.scope.slice(6)} />
                             ))}
                         </SelectGroup>
                     )}
@@ -227,21 +295,44 @@ function EditForm({ edit, scope, onClose }: { edit: Edit; scope: string; onClose
 
 type Props = {
     scope: string;
-    tab: 'secrets' | 'variables';
+    tab: 'secrets' | 'variables' | 'groups';
     secrets?: Answer<Paged<Secret>>;
     variables?: Answer<Paged<Variable>>;
     scopes?: Answer<Scopes>;
+    /** the Variable groups tab (`?tab=groups`) */
+    groups?: Answer<Paged<Group>> | null;
+    /** a group's own page (`?scope=group:<name>`): undefined while loading, null when there is no such group */
+    group?: Answer<Group | null>;
 };
 
-export default function FlowSecrets({ scope, tab: initial, secrets, variables, scopes }: Props) {
+export default function FlowSecrets({ scope, tab: initial, secrets, variables, scopes, groups, group }: Props) {
     const owner = useOwner();
     const reason = owner ? undefined : OWNER_ONLY_REASON;
-    const [tab, setTab] = useState<'secrets' | 'variables'>(initial);
+    const onGroups = initial === 'groups';
+    const groupName = scope.startsWith('group:') ? scope.slice(6) : null;
+    const [kind, setKind] = useState<'secrets' | 'variables'>(initial === 'variables' ? 'variables' : 'secrets');
+    const tab = onGroups ? 'groups' : kind;
     const [edit, setEdit] = useState<Edit | null>(null);
     const [drop, setDrop] = useState<{ kind: Kind; name: string } | null>(null);
+    const [groupEdit, setGroupEdit] = useState<{ group: Group | null } | null>(null);
+    const [groupDrop, setGroupDrop] = useState<Group | null>(null);
     const known = scopes !== undefined && !isError(scopes) ? scopes : undefined;
     const ready = known?.storeReady !== false;
     const isSecrets = tab === 'secrets';
+    // the groups tab has its own address, because its list is only asked for there
+    const pick = (v: 'secrets' | 'variables' | 'groups') => {
+        if (v === 'groups' || onGroups) {
+            router.get(
+                flow.secrets.index.url({ query: { scope: scope === ORG || v === 'groups' ? null : scope, tab: v === 'secrets' ? null : v } }),
+                {},
+                { preserveScroll: true },
+            );
+        }
+
+        if (v !== 'groups') {
+            setKind(v);
+        }
+    };
 
     const rowButtons = (kind: Kind, name: string, value = '') => (
         <div className="flex flex-wrap gap-1.5" onClick={(e) => e.stopPropagation()}>
@@ -315,9 +406,13 @@ export default function FlowSecrets({ scope, tab: initial, secrets, variables, s
             title="Secrets and variables"
             description="The passwords, tokens and settings your pipelines can use. Secrets are encrypted and can’t be read back; variables are plain text."
             ownerWhat="change secrets and variables"
-            waiting={secrets === undefined}
+            waiting={onGroups ? groups === undefined : secrets === undefined}
             actions={
-                isSecrets ? (
+                onGroups ? (
+                    <Button disabled={!owner} title={reason} onClick={() => setGroupEdit({ group: null })}>
+                        <Plus className="size-4" /> New group
+                    </Button>
+                ) : isSecrets ? (
                     <Button
                         disabled={!owner || !ready}
                         title={reason}
@@ -341,6 +436,12 @@ export default function FlowSecrets({ scope, tab: initial, secrets, variables, s
                     <code className="rounded bg-muted px-1">{'${{ secrets.NAME }}'}</code>
                     <span>and</span>
                     <code className="rounded bg-muted px-1">{'${{ vars.NAME }}'}</code>
+                    {onGroups && (
+                        <>
+                            <span>after linking a group with</span>
+                            <code className="rounded bg-muted px-1">groups: [name]</code>
+                        </>
+                    )}
                 </p>
             </details>
             {!ready && (
@@ -358,24 +459,44 @@ export default function FlowSecrets({ scope, tab: initial, secrets, variables, s
                     </details>
                 </Callout>
             )}
-            {scopes === undefined ? (
+            {onGroups ? null : scopes === undefined ? (
                 <Skeleton className="h-16 w-full sm:w-96" />
             ) : isError(scopes) ? (
                 <Unavailable answer={scopes} />
             ) : (
                 <ScopePicker scope={scope} scopes={known} />
             )}
+            {groupName !== null && !onGroups && (
+                <GroupHeader
+                    name={groupName}
+                    group={group}
+                    owner={owner}
+                    reason={reason}
+                    onEdit={(g) => setGroupEdit({ group: g })}
+                    onDelete={setGroupDrop}
+                />
+            )}
             <Pills
                 id="flow-secrets-tab"
                 label="Kind"
                 value={tab}
-                onChange={setTab}
+                onChange={pick}
                 items={[
                     { value: 'secrets', title: 'Secrets', icon: KeyRound },
                     { value: 'variables', title: 'Variables', icon: Braces },
+                    ...(groupName === null ? [{ value: 'groups' as const, title: 'Variable groups', icon: Layers }] : []),
                 ]}
             />
-            {isSecrets ? (
+            {onGroups ? (
+                <GroupsTable
+                    groups={groups ?? undefined}
+                    owner={owner}
+                    reason={reason}
+                    onEdit={(g) => setGroupEdit({ group: g })}
+                    onDelete={setGroupDrop}
+                    onNew={() => setGroupEdit({ group: null })}
+                />
+            ) : isSecrets ? (
                 isError(secrets) ? (
                     <Unavailable answer={secrets} />
                 ) : (
@@ -438,6 +559,38 @@ export default function FlowSecrets({ scope, tab: initial, secrets, variables, s
             >
                 Pipelines that read it will fail with “unknown {drop?.kind}” until it is set again at another scope. This can’t be
                 undone.
+            </ConfirmDialog>
+            <GroupDialog edit={groupEdit} onClose={() => setGroupEdit(null)} />
+            <ConfirmDialog
+                open={groupDrop !== null}
+                onOpenChange={(o) => !o && setGroupDrop(null)}
+                title={`Delete the group ${groupDrop?.name}?`}
+                confirm="Delete group"
+                icon={<Trash2 className="size-4" />}
+                onConfirm={() =>
+                    groupDrop &&
+                    router.post(
+                        flow.secrets.groups.destroy.url(),
+                        { name: groupDrop.name },
+                        {
+                            preserveScroll: true,
+                            // from the group's own page, go back to the list: the group is gone
+                            onSuccess: () => groupName !== null && router.get(flow.secrets.index.url({ query: { tab: 'groups' } })),
+                        },
+                    )
+                }
+            >
+                {groupDrop && groupDrop.usedBy.length > 0 ? (
+                    <>
+                        Flow refuses while a pipeline links it: {groupDrop.usedBy.join(', ')}. Take <code>groups: [{groupDrop.name}]</code>{' '}
+                        out of {groupDrop.usedBy.length === 1 ? 'that pipeline' : 'those pipelines'} first.
+                    </>
+                ) : (
+                    <>
+                        This deletes the group and all {groupDrop ? groupDrop.secrets + groupDrop.variables : 0} value(s) in it. It can’t be
+                        undone.
+                    </>
+                )}
             </ConfirmDialog>
         </FlowShell>
     );

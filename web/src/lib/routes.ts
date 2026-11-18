@@ -95,6 +95,7 @@ export const flow = {
         put: action('secrets.put'),
         destroy: action('secrets.destroy'),
         variables: { put: action('variables.put'), destroy: action('variables.destroy') },
+        groups: { put: action('groups.put'), destroy: action('groups.destroy') },
     },
     events: route(() => '/events'),
     runners: {

@@ -181,10 +181,14 @@ Like GitHub Actions: set values once in the web app (**Secrets and variables** i
   without regard to case (`tok` and `TOK` are the same name; `secrets.tok` and `secrets.TOK` read the same value).
   A secret is at most 16 KiB, a variable 4096 bytes.
 - **Scopes:** `org`, `repo:<owner/name>` (the repository a `.flow` pipeline was loaded from, matched without regard to
-  case; for a pull request run, the base repository) and `pipeline:<name>`.
-- **Precedence**, first found wins: the pipeline's scope, then the run's repository, then `org`, then flow.toml's
-  `[secrets]` (**deprecated**, kept as the last fallback; variables have no flow.toml fallback). A secret that cannot be
-  decrypted (no key, wrong key) is left out and logged by name only; the step then fails with `unknown secret`.
+  case; for a pull request run, the base repository), `pipeline:<name>` and `group:<name>` (a variable group, below).
+  The scope picker on the page lists every scope that has saved values (`Secrets/ListScopes`, with counts), also one whose
+  pipeline or repository does not exist (yet, or any more): it is marked "not created yet / removed" and still opens, so
+  nothing saved is ever hidden (radiance-flow#36).
+- **Precedence**, first found wins: the pipeline's scope, then the run's repository, then the pipeline's linked variable
+  groups in the order listed, then `org`, then flow.toml's `[secrets]` (**deprecated**, kept as the last fallback;
+  variables have no flow.toml fallback). A secret that cannot be decrypted (no key, wrong key) is left out and logged by
+  name only; the step then fails with `unknown secret`.
 - **At rest** secrets are AES-256-GCM (`ring`) with a random 96-bit nonce per value; the associated data is
   `scope|name`, so a ciphertext copied to another name or scope does not decrypt. The 32-byte key is 64 hex digits in a
   file read once at start. `radiance-flow secrets-key new --out /etc/radiance-flow/secrets.key` writes one with mode
@@ -200,6 +204,46 @@ Like GitHub Actions: set values once in the web app (**Secrets and variables** i
   masked, and allowed in pull request runs; it follows the same placement rules as every template (not inside `run` text;
   fine in `env`, `with` and pipeline `outputs`). An unknown `vars.X` fails the step with
   `unknown variable`; validation checks the syntax of `vars.X` but cannot know which variables exist.
+
+### 6.1 Variable groups (radiance-flow#29)
+Like Azure DevOps Library: a **variable group** is a named set of secrets and variables (e.g. `smtp-hello`, the
+hello@radianceph.com mail settings) with a description. A pipeline links it by name and reads its values as
+`${{ secrets.X }}` and `${{ vars.X }}`:
+
+```yaml
+name: send-mail
+groups: [smtp-hello]        # first listed wins over later ones
+steps:
+  mail:
+    run: ./send.sh
+    env: { SMTP_HOST: "${{ vars.SMTP_HOST }}", SMTP_PASSWORD: "${{ secrets.SMTP_PASSWORD }}" }
+```
+
+- **Names** match `^[a-z][a-z0-9-]{0,63}$` (lower case, exactly as written in the YAML). Validation checks the syntax
+  only (and at most 16 groups, no duplicates). A group that does not exist when the run is planned **fails the run** with
+  `unknown variable group smtp-hello`; the other groups still resolve. Pull request runs keep today's rules: a group's
+  secret is refused there exactly as any other secret (only the `env` of a `uses` step), its variables are allowed.
+- **Storage.** A group is a row in `variable_groups` (name, description, created and updated, by whom; store migration v7)
+  and its values are the `secrets` / `variables` rows with scope `group:<name>`. A secret keeps the same encryption; its
+  associated data is `group:<name>|NAME`. Deleting a group deletes its values.
+- **Masking is unchanged.** The planner renders a group secret as a sentinel (`mask::sentinel`), so a stored job spec never
+  holds a value; it is filled in only when the job goes to the runner (`Engine::arm_picks`).
+- **API** (`Secrets` service). Reads need the `monitor` scope: `ListScopes`, `ListGroups` (each group with its counts and
+  `used_by`, the saved pipelines that link it). Changes need the `admin` scope and are audited as
+  `group.create|update|delete` with the group name, never a value: `PutGroup` (creates, or edits the description),
+  `DeleteGroup` (refused while a pipeline links it, naming the pipelines). A group's values use `PutSecret`, `PutVariable`,
+  `ListSecrets`, `ListVariables`, `DeleteSecret`, `DeleteVariable` with scope `group:<name>`; saving into a group that does
+  not exist is refused (create it first).
+- **The page.** Secrets and variables has a third tab, **Variable groups**: a table of groups (name, description, contents,
+  used by, updated), **New group**, **Open** (the group's own page with its secrets and variables, the YAML line
+  `groups: [name]` with a copy button, Edit and Delete group). Staff see names and variables; changes are owner-only.
+- **Moving values into a group (one-off).** `radiance-flow secrets move-scope --from pipeline:posv3-config --to
+  group:smtp-hello [--config /etc/radiance-flow/flow.toml]` moves every secret and variable of one scope into another in
+  ONE transaction: each secret is opened with its old associated data and sealed again under the new one, nothing is ever
+  printed, and each move is audited by name (`secret.move`, `variable.move`). It is idempotent: a name that already exists
+  in the target is left alone, a second run changes nothing, and a missing `group:` target is created. It can run
+  beside the server (SQLite WAL, 30 s busy timeout) and needs the same `flow.toml` key; run `radiance-flow doctor` first
+  to see that the key loads.
 
 ## 7. Code quality (radiance-flow#23)
 Owner, 2026-11-18 ~00:25 PHT ("code quality?" -> Checks + summary page, Coverage, Security scanning). Compiled tools on

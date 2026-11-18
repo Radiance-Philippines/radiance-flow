@@ -73,6 +73,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: SecretsKeyCmd,
     },
+    /// Saved secrets and variables: one-off maintenance.
+    Secrets {
+        #[command(subcommand)]
+        cmd: SecretsCmd,
+    },
     /// Pipelines from YAML files (each one checked first).
     Import {
         #[arg(long, default_value = "/etc/radiance-flow/flow.toml")]
@@ -113,6 +118,23 @@ enum WebCmd {
         role: String,
         #[arg(long, default_value = "cli")]
         user: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum SecretsCmd {
+    /// Moves every secret and variable of one scope into another (e.g. pipeline:posv3-config into group:smtp-hello) in
+    /// one transaction. Secrets are re-encrypted under the new scope; no value is ever printed; each move is audited by
+    /// name. Idempotent: a name already in the target is left alone, and a missing group is created.
+    MoveScope {
+        #[arg(long, default_value = "/etc/radiance-flow/flow.toml")]
+        config: PathBuf,
+        /// The scope to empty: org, repo:<owner/name>, pipeline:<name> or group:<name>.
+        #[arg(long)]
+        from: String,
+        /// The scope to fill.
+        #[arg(long)]
+        to: String,
     },
 }
 
@@ -179,6 +201,7 @@ fn main() -> ExitCode {
             }
             Cmd::Token { cmd: TokenCmd::Hash } => ops::token_hash(),
             Cmd::SecretsKey { cmd: SecretsKeyCmd::New { out } } => ops::secrets_key_new(&out),
+            Cmd::Secrets { cmd: SecretsCmd::MoveScope { config, from, to } } => ops::secrets_move_scope(&config, &from, &to),
             Cmd::Step { name } => radiance_flow_steps::run_process(&name).await.map_err(|e| format!("step {name}: {e}")),
             Cmd::Bench(a) => bench::run(a).await,
             Cmd::Doctor { config } => ops::doctor(&config),

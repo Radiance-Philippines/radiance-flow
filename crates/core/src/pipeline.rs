@@ -624,8 +624,11 @@ impl Engine {
     /// write, and a branch push can render this into a `run:` env), or the personal `github` secret when the App does not
     /// cover it. `github` itself becomes that read token only when no personal one is configured, so a pipeline that
     /// creates releases with the personal token keeps working until it is moved over on purpose.
-    async fn run_secrets(self: &Arc<Self>, pipeline: &str, repo: &str) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
-        let (mut secrets, vars) = self.resolve_scoped(pipeline, repo).await;
+    ///
+    /// `groups` are the variable groups the pipeline links (`groups:` in its YAML); the third answer lists the ones that
+    /// do not exist, in the order the pipeline names them.
+    async fn run_secrets(self: &Arc<Self>, pipeline: &str, repo: &str, groups: &[String]) -> (BTreeMap<String, String>, BTreeMap<String, String>, Vec<String>) {
+        let crate::secrets::Resolved { mut secrets, vars, missing } = self.resolve_scoped(pipeline, repo, groups).await;
         let personal = secrets.get("github").cloned();
         let token = match (self.repo_tokens(), repo.is_empty()) {
             (Some(t), false) => t.token(repo).await,
@@ -643,7 +646,7 @@ impl Engine {
             }
             (None, None) => {}
         }
-        (secrets, vars)
+        (secrets, vars, missing)
     }
 
     /// The secret values in effect for a run (by name), looked up when its job goes out: the store, flow.toml and the
@@ -652,8 +655,8 @@ impl Engine {
         let row = self
             .store
             .read(move |c| {
-                c.query_row("SELECT pipeline, src_repo FROM pipeline_runs WHERE id = ?1", [run.to_bytes()], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                c.query_row("SELECT pipeline, src_repo, yaml FROM pipeline_runs WHERE id = ?1", [run.to_bytes()], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
                 })
                 .optional()
             })
@@ -661,7 +664,10 @@ impl Engine {
             .ok()
             .flatten();
         match row {
-            Some((pipeline, repo)) => self.run_secrets(&pipeline, &repo).await.0,
+            Some((pipeline, repo, yaml)) => {
+                let groups = pl::parse(&yaml).map(|d| d.groups).unwrap_or_default();
+                self.run_secrets(&pipeline, &repo, &groups).await.0
+            }
             None => BTreeMap::new(),
         }
     }
@@ -781,7 +787,7 @@ impl Engine {
         for b in bad {
             tracing::warn!("pipeline run {run}: {b}");
         }
-        let (secrets, vars) = self.run_secrets(&row.pipeline, &row.src_repo).await;
+        let (secrets, vars, missing_groups) = self.run_secrets(&row.pipeline, &row.src_repo, &def.groups).await;
         // the default branch decides whether a `github_token: write` step may run; looked up only when one exists
         let default_branch = if !row.src_repo.is_empty() && def.steps.values().any(|s| s.github_token.as_deref() == Some("write")) {
             self.gh_get_repo(&row.src_repo).await.ok().flatten().map(|r| r.default_branch).unwrap_or_default()
@@ -803,7 +809,12 @@ impl Engine {
         // the planner renders placeholders, not secret values: a job spec is stored in the database, a secret never is
         // (the value is put in when the job goes to a runner, see `Engine::arm_picks`)
         let shadow: BTreeMap<String, String> = secrets.keys().map(|k| (k.clone(), crate::mask::sentinel(k))).collect();
-        let actions = pl::plan(&def, &state, &shadow);
+        let mut actions = pl::plan(&def, &state, &shadow);
+        if !missing_groups.is_empty() {
+            // a linked variable group does not exist: no step may start; each one that was about to fails with the reason
+            let why = missing_groups.iter().map(|g| format!("unknown variable group {g}")).collect::<Vec<_>>().join("; ");
+            actions = fail_dispatches(&def, &state, &shadow, actions, &why);
+        }
         let step_index: HashMap<&str, usize> = def.steps.keys().enumerate().map(|(i, k)| (k.as_str(), i)).collect();
         let mut new_rows: Vec<StepRow> = Vec::new();
         let mut dispatch: Vec<(String, NewJob)> = Vec::new();
@@ -1193,6 +1204,37 @@ fn pipe_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<pb::Pipeline> {
         updated_by: r.get(8)?,
         ..Default::default()
     })
+}
+
+/// Replaces every step the plan would start (or hold for approval) by a failure with `why`, then plans again from there
+/// until nothing more is due, so the run ends `Failed` (the rest are skipped as upstream failed) in this one advance.
+fn fail_dispatches(def: &pl::PipelineDef, state: &RunState, shadow: &BTreeMap<String, String>, first: Vec<Action>, why: &str) -> Vec<Action> {
+    let mut scratch = state.clone();
+    let mut all = Vec::new();
+    let mut next = first;
+    for _ in 0..64 {
+        let mut fresh = false;
+        for a in next {
+            let a = match a {
+                Action::Dispatch { key, .. } | Action::AwaitApproval { key } => {
+                    fresh = true;
+                    Action::FailStep { key, error: why.to_string() }
+                }
+                // a step that cannot find a secret or variable most likely reads it from the missing group: say that
+                Action::FailStep { key, error } if error.contains("unknown secret") || error.contains("unknown variable") => {
+                    Action::FailStep { key, error: why.to_string() }
+                }
+                other => other,
+            };
+            pl::apply_action(&mut scratch, &a);
+            all.push(a);
+        }
+        if !fresh {
+            break;
+        }
+        next = pl::plan(def, &scratch, shadow);
+    }
+    all
 }
 
 #[cfg(test)]
