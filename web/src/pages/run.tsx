@@ -6,9 +6,6 @@ import {
     Check,
     ChevronsDown,
     ChevronsUp,
-    ChevronUp,
-    ChevronDown,
-    Workflow,
     ExternalLink,
     RotateCcw,
     ServerCog,
@@ -42,7 +39,6 @@ import {
     SheetHeader,
     SheetTitle,
 } from '@/components/ui/sheet';
-import { useMedia } from '@/hooks/use-media';
 import { OWNER_ONLY_REASON } from '@/hooks/use-is-owner';
 import { cn } from '@/lib/utils';
 import flow from '@/lib/routes';
@@ -185,9 +181,6 @@ function View({ run }: { run: Run }) {
         attention?.key ?? steps[0]?.key ?? null,
     );
     const [cancel, setCancel] = useState(false);
-    // side by side from tablet landscape up; below that the history comes first and the canvas folds away
-    const wide = useMedia('(min-width: 1024px)');
-    const [graph, setGraph] = useState(false);
     const step = steps.find((s) => s.key === picked) ?? null;
     const reason = owner ? undefined : OWNER_ONLY_REASON;
     const group = useMemo(
@@ -303,33 +296,13 @@ function View({ run }: { run: Run }) {
                         className="order-2 flex min-h-0 flex-col gap-2 lg:order-1"
                         data-test="run-graph-col"
                     >
-                        {!wide && (
-                            <Button
-                                size="sm"
-                                variant="outline"
-                                className="w-fit"
-                                aria-expanded={graph}
-                                onClick={() => setGraph((g) => !g)}
-                                data-test="graph-toggle"
-                            >
-                                <Workflow className="size-4" />
-                                {graph ? 'Hide the graph' : 'Show the graph'}
-                                {graph ? (
-                                    <ChevronUp className="size-4" />
-                                ) : (
-                                    <ChevronDown className="size-4" />
-                                )}
-                            </Button>
-                        )}
-                        {(wide || graph) && (
-                            <div className="h-[22rem] min-h-0 lg:h-auto lg:flex-1">
-                                <RunCanvas
-                                    steps={steps}
-                                    picked={picked}
-                                    onPick={setPicked}
-                                />
-                            </div>
-                        )}
+                        <div className="h-[22rem] min-h-0 lg:h-auto lg:flex-1">
+                            <RunCanvas
+                                steps={steps}
+                                picked={picked}
+                                onPick={setPicked}
+                            />
+                        </div>
                     </div>
                     <div
                         className="order-1 flex min-h-0 flex-col gap-3 lg:order-2 lg:overflow-y-auto lg:pr-1"
