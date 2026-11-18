@@ -13,8 +13,9 @@ then **GitHub App** (one click in Flow, install on the org, pick the repos). It 
 | checks: write | one Check Run per pipeline run |
 | statuses: write | commit statuses for the failed-to-start error, and the fallback |
 
-Events: `push`, `pull_request`, `installation`, `installation_repositories`, `check_run`, `check_suite` to
-`https://flow.radianceph.com/hooks/github-app` (one webhook for every installed repo, no per-repo setup).
+Events: `push`, `pull_request`, `check_run`, `check_suite` to `https://flow.radianceph.com/hooks/github-app` (one
+webhook for every installed repo, no per-repo setup). `installation` and `installation_repositories` come to every App
+without asking; GitHub refuses them in the manifest's `default_events` ("Default events unsupported", 2026-11-18).
 
 Not granted: Workflows, Actions, Administration, Secrets or anything else. Contents is **write** since #28 (the
 manifest asks for it; an App created earlier has read, so the org owner must accept the raised permission on the

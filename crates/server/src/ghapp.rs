@@ -263,7 +263,7 @@ impl GhApp {
                 "checks": "write",
                 "statuses": "write"
             },
-            "default_events": ["push", "pull_request", "installation", "installation_repositories", "check_run", "check_suite"]
+            "default_events": ["push", "pull_request", "check_run", "check_suite"]
         })
     }
 

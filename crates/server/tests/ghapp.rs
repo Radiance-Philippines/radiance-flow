@@ -272,7 +272,8 @@ async fn the_manifest_names_what_the_app_may_do() {
     assert_eq!(m["redirect_url"], "https://flow.example.org/github/app/created");
     assert_eq!(m["public"], false);
     assert_eq!(m["default_permissions"], json!({"contents": "write", "metadata": "read", "pull_requests": "read", "checks": "write", "statuses": "write"}));
-    assert_eq!(m["default_events"], json!(["push", "pull_request", "installation", "installation_repositories", "check_run", "check_suite"]));
+    // GitHub refuses `installation` and `installation_repositories` here: an App always gets them (found 2026-11-18)
+    assert_eq!(m["default_events"], json!(["push", "pull_request", "check_run", "check_suite"]));
     // the page posts it to the organisation's "new app" address with the one-time state, and carries no script
     let page = e.app.connect_page("STATE").unwrap();
     assert!(page.contains(&format!("action=\"{}/organizations/Acme/settings/apps/new?state=STATE\"", e.url)));
