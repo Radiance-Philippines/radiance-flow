@@ -356,6 +356,10 @@ describe('variable groups (#29)', () => {
         open({ name: 'Dran', role: 'owner' }, '/secrets?tab=groups&groups_q=zzz');
 
         expect(await screen.findByTestId('datatable-no-results')).toBeInTheDocument();
+        expect(screen.getByText(/No groups match “zzz”/)).toBeInTheDocument();
+        expect(screen.queryByText('No variable groups yet')).not.toBeInTheDocument();
+        expect(screen.getAllByRole('button', { name: /clear search/i }).length).toBeGreaterThan(0);
+        expect(screen.getByRole('button', { name: /new group/i })).toBeInTheDocument(); // the header one; no empty-state copy
     });
 
     it('shows the error with Try again when Flow refuses the list, and a plain note when it cannot be reached', async () => {

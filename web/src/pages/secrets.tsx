@@ -113,10 +113,17 @@ function ScopeItem({ e, icon: Icon, label }: { e: ScopeEntry; icon: typeof Build
 
     return (
         <SelectItem value={e.scope} data-test={`scope-${e.scope}`}>
-            <span className="flex min-w-0 items-center gap-2">
-                <Icon className="size-4 shrink-0" /> <span className="shrink-0">{label}</span>
-                {counts !== '' && <span className="truncate text-xs text-muted-foreground">{counts}</span>}
-                {!e.exists && <span className="truncate text-xs text-amber-700 dark:text-amber-400">not created yet / removed</span>}
+            {/* phone: the name on one line, the counts and the note on a second line (and only the name in the closed picker) */}
+            <span className="flex min-w-0 flex-col sm:flex-row sm:items-center sm:gap-2">
+                <span className="flex min-w-0 items-center gap-2">
+                    <Icon className="size-4 shrink-0" /> <span className="shrink-0">{label}</span>
+                </span>
+                {(counts !== '' || !e.exists) && (
+                    <span className="flex min-w-0 flex-wrap gap-x-2 pl-6 sm:flex-nowrap sm:pl-0 [[data-slot=select-value]_&]:max-sm:hidden">
+                        {counts !== '' && <span className="text-xs text-muted-foreground sm:truncate">{counts}</span>}
+                        {!e.exists && <span className="text-xs text-amber-700 sm:truncate dark:text-amber-400">not created yet / removed</span>}
+                    </span>
+                )}
             </span>
         </SelectItem>
     );
