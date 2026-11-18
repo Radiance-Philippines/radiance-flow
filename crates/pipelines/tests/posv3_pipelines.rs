@@ -118,16 +118,14 @@ fn release_pipeline_is_valid_and_runs_on_main_only() {
         assert_eq!(s.with["sha"], "${{ source.sha }}");
         assert!(uniques.insert(s.unique.clone().unwrap()), "unique is per step and sha");
     }
-    // the version (radiance-flow#32): fetch works it out, build and push take it; fetch itself takes only the sha
-    assert_eq!(def.steps["fetch"].with.keys().collect::<Vec<_>>(), ["sha"]);
-    for id in ["build", "push"] {
-        assert_eq!(def.steps[id].with["version"], "${{ steps.fetch.outputs.version }}", "{id} gets the version from fetch");
+    // the version (radiance-flow#32) is assigned by push, under the mirror lock: no step takes it as a param, and the
+    // pipeline hands out push's outputs (push always emits version and release_url, empty when nothing was pushed)
+    for s in def.steps.values() {
+        assert_eq!(s.with.keys().collect::<Vec<_>>(), ["sha"], "only the sha");
     }
-    let params = worker_params("posv3.build");
-    let (pattern, required) = &params["version"];
-    assert!(!required, "version stays optional: a build without it is the old build");
-    assert_eq!(pattern, r"^[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[0-9]{1,3}$");
-    assert_eq!(worker_params("posv3.push")["version"], params["version"], "build and push declare the same version param");
+    for k in ["version", "release_url", "release_commit", "rel_sha7"] {
+        assert!(RELEASE.contains(&format!("  {k}: ${{{{ steps.push.outputs.{k} }}}}")), "output {k} comes from push");
+    }
     // the write token only for the push; none for the build, which runs the repo's code
     assert_eq!(token_levels(RELEASE), [("fetch".to_owned(), "read".to_owned()), ("push".to_owned(), "write".to_owned())]);
 }
