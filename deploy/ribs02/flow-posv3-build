@@ -42,8 +42,19 @@ DISK_STOP=90
 BOT_NAME="Radiance Flow"
 BOT_EMAIL="flow@radianceph.com"
 
+# Each `say` is one step in Flow's log view (GitHub's `::group::` markers; owner, 2026-11-18: "asan yung ibang CI
+# steps???"): it closes the step before it with "› done in N s" and opens its own. A step still open when the script
+# fails is the one that failed (the UI marks it ✗ and opens it); on success the EXIT trap closes the last one.
 STEP="start"
-say() { STEP="$*"; echo "› $*"; }
+GROUP_OPEN=""
+GROUP_T0=0
+group_end() {
+    [[ -n "$GROUP_OPEN" ]] || return 0
+    echo "› done in $((SECONDS - GROUP_T0)) s"
+    echo "::endgroup::"
+    GROUP_OPEN=""
+}
+say() { group_end; STEP="$*"; GROUP_OPEN=1; GROUP_T0=$SECONDS; echo "::group::$*"; }
 die() { echo "✗ $*" >&2; exit 2; }
 on_err() { local rc=$1 line=$2; trap - ERR; echo "✗ $STEP failed (exit $rc, line $line)" >&2; exit "$rc"; }
 trap 'on_err $? $LINENO' ERR
@@ -77,6 +88,9 @@ work=""
 work_out=""
 php_tmp=""
 cleanup() {
+    local rc=$?
+    # stderr is unbuffered and stdout may not be: the closing marker only on success, so a failed step stays open
+    [[ "$rc" -ne 0 ]] || group_end
     cd / || true
     [[ -n "$work_out" && -f "$work_out" ]] && { echo "test output:"; sed 's/^/  /' "$work_out"; } || true
     [[ -z "$work" ]] || rm -rf -- "$work"
@@ -132,7 +146,7 @@ EOF
 
     # one mirror operation at a time (fetches and the push share the mirror)
     exec 8> "$GIT_ROOT/.mirror.lock"
-    say "waiting for the mirror lock"
+    say "Wait for the mirror lock"
     flock -w 1500 8 || die "another job holds $GIT_ROOT/.mirror.lock"
     if [[ ! -d "$MIRROR" ]]; then git init -q --bare "$MIRROR"; fi
     if m remote get-url origin > /dev/null 2>&1; then m remote set-url origin "$REPO_URL"; else m remote add origin "$REPO_URL"; fi
@@ -169,7 +183,7 @@ EOF
     # fetch main in full and deploy at depth 1 (or drop the local deploy ref when origin has none)
     fetch_main_and_deploy() {
         local rc=0
-        say "fetching main and deploy"
+        say "Get main and the deploy tip"
         m fetch -q --no-tags origin "+refs/heads/main:refs/heads/main"
         m ls-remote -q --exit-code --heads origin deploy > /dev/null || rc=$?
         [[ "$rc" -eq 0 || "$rc" -eq 2 ]] || die "cannot read $REPO_URL (git ls-remote exit $rc)"
@@ -184,7 +198,7 @@ EOF
 
     case "$mode" in
         fetch-ci)
-            say "fetching ${sha7} into the mirror"
+            say "Get ${sha7} into the mirror"
             m fetch -q --no-tags origin "+$sha:refs/flow/sha/$sha"
             [[ "$(m rev-parse "refs/flow/sha/$sha^{commit}")" == "$sha" ]] || die "the mirror has not $sha"
             # keep the refs of commits from the last 2 days (a CI that is still fetching needs its own)
@@ -225,7 +239,7 @@ EOF
             fi
             grep -qx 'changed=true' "$status" || die "the build result for ${sha7} is neither changed=true nor changed=false"
             m merge-base --is-ancestor "$sha" refs/heads/main || die "$sha is no longer on main: not pushing"
-            say "checking the bundle"
+            say "Check the build's commit (one commit on the deploy tip, message, author, still on main)"
             [[ -r "$OUT_DIR/$sha.bundle" ]] || die "no bundle for ${sha7} in $OUT_DIR"
             cp -- "$OUT_DIR/$sha.bundle" "$work/candidate.bundle"   # our own copy: what is verified is what is fetched
             m bundle verify -q "$work/candidate.bundle" > /dev/null 2>&1 || die "the bundle does not verify (git bundle verify)"
@@ -259,7 +273,7 @@ EOF
             [[ "$(m log -1 --format=%B "$cand")" == "$want_msg" ]] || die "the candidate's message is not \"$want_msg\""
             ident="$(m log -1 --format='%an <%ae>|%cn <%ce>' "$cand")"
             [[ "$ident" == "$BOT_NAME <$BOT_EMAIL>|$BOT_NAME <$BOT_EMAIL>" ]] || die "the candidate's author or committer is not $BOT_NAME <$BOT_EMAIL> ($ident)"
-            say "pushing ${cand:0:7} to deploy"
+            say "Push ${cand:0:7} to the deploy branch"
             dest=refs/heads/deploy   # a constant; only a test against a file:// remote may name another, to see it refused
             [[ -z "$test_mode" || -z "${FLOW_POSV3_TEST_PUSH_DEST:-}" ]] || dest="$FLOW_POSV3_TEST_PUSH_DEST"
             push_deploy "$cand" "$dest"
@@ -311,28 +325,28 @@ git remote add origin "file://$MIRROR"
 build_report() {
     # Hostinger runs glibc 2.34: the release binary is fully static (musl; the bundled SQLite needs musl-gcc)
     export CARGO_TARGET_DIR="$work/target"
-    say "report engine: cargo test --release"
+    say "Report engine: tests (cargo test --release)"
     cargo test --release --manifest-path reports/Cargo.toml -- --test-threads=2
     mkdir -p bin
     if [[ -n "$SKIP_MUSL" ]]; then
         echo "› TEST without musl-gcc: a glibc rpos-report stands in for the static one"
-        say "report engine: cargo build --release (glibc stand-in)"
+        say "Report engine: build (glibc stand-in, test only)"
         cargo build --release --manifest-path reports/Cargo.toml
         cp "$CARGO_TARGET_DIR/release/rpos-report" bin/rpos-report
         strip bin/rpos-report
     else
         command -v musl-gcc > /dev/null || die "musl-gcc is not installed (deploy/ribs02/install-posv3-build-deps.sh)"
         rustup target list --installed | grep -qx x86_64-unknown-linux-musl || die "the musl rust target is missing (deploy/ribs02/install-posv3-build-deps.sh)"
-        say "report engine: cargo build --release --target x86_64-unknown-linux-musl"
+        say "Report engine: static build (musl)"
         CC_x86_64_unknown_linux_musl=musl-gcc cargo build --release --target x86_64-unknown-linux-musl --manifest-path reports/Cargo.toml
         cp "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/rpos-report" bin/rpos-report
         strip bin/rpos-report
-        say "report engine: it must be static"
+        say "Report engine: check it is static"
         fout="$(file bin/rpos-report)"
         echo "$fout" >&2
         grep -Eq 'statically linked|static-pie linked' <<< "$fout" || die "bin/rpos-report is not a static binary"
     fi
-    say "report engine: --version"
+    say "Report engine: version"
     bin/rpos-report --version
 }
 
@@ -344,11 +358,11 @@ checks() {
         grep -v '^No syntax errors detected' "$work/lint.log" >&2 || true
         die "php -l found a syntax error"
     fi
-    say "npm ci (no install scripts)"
+    say "Install the browser tools (npm ci, no install scripts)"
     npm ci --ignore-scripts --no-audit --no-fund --loglevel=error
-    say "the browser code (tsc strict, then built into public/js for the tests)"
+    say "Browser code: type check (tsc strict) and build"
     tools/build-js.sh --check
-    say "PHPUnit"
+    say "Tests (PHPUnit 11)"
     local log="$work/phpunit.log" rc=0 tests=0 failures=0 line
     # PHPUnit's temp files go outside /srv/build: tools/seed-demo.php treats anything under /srv/build as "a copy, never a
     # live shop", so SeedDemoTest's "a shop file is refused" case fails when TMPDIR is inside /srv/build (GitHub's is /tmp)
@@ -371,7 +385,7 @@ checks() {
 }
 
 fetch_sha() {
-    say "fetching ${sha7} from the mirror"
+    say "Get the code (${sha7}, from the mirror)"
     git fetch -q --no-tags --depth 1 origin "refs/flow/sha/$sha"
     git checkout -q --detach FETCH_HEAD
     [[ "$(git rev-parse HEAD)" == "$sha" ]] || die "checked out $(git rev-parse HEAD), wanted $sha"
@@ -389,7 +403,7 @@ fi
 # --- build ---------------------------------------------------------------------------------------------------------
 # one build at a time (they all commit on top of the one deploy tip)
 exec 9> "$CI_ROOT/.release.lock"
-say "waiting for the build lock"
+say "Wait for the build lock (one release at a time)"
 flock -w 2400 9 || die "another build holds $CI_ROOT/.release.lock"
 umask 027   # the bundle is read by group posv3git
 mkdir -p "$OUT_DIR"
@@ -419,7 +433,7 @@ fi
 build_report
 checks
 
-say "the release tree"
+say "Release tree (minified JS and CSS, asset hashes)"
 out="$work/release"
 mkdir -p "$out"
 # tools/ + migrations/: the MySQL copy (import-mysql.php), the nightly snapshot and the SQLite schema run on the host
@@ -447,7 +461,7 @@ for f in public/boot.php public/index.php engine/ignition.php modules/guard/Guar
     [[ -e "$out/$f" ]] || die "the release tree has no $f"
 done
 
-say "commit it on the deploy tip"
+say "Release commit on the deploy tip"
 if [[ -n "$tip" ]]; then
     git worktree add -q -B deploy "$work/deploy" origin/deploy
 else
@@ -468,7 +482,7 @@ git commit -q -m "Release ${sha7}: ${subject}"
 release_commit="$(git rev-parse HEAD)"
 echo "› committed $release_commit: Release ${sha7}: ${subject}"
 
-say "the bundle (posv3git checks it and pushes; this user never pushes)"
+say "Hand the commit to the push step (git bundle; this user never pushes)"
 if [[ -n "$tip" ]]; then
     git bundle create -q "$OUT_DIR/.$sha.bundle.new" refs/heads/deploy "^$tip"
 else

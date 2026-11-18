@@ -101,6 +101,11 @@ GitHub base URL from `FLOW_GITHUB_API` (default https://api.github.com) so tests
 - Phone: the canvas pans and zooms, and a step list below it is the fallback. Screenshots at laptop, tablet and phone,
   then owner-ui-gate.
 
+### Push triggers: `branches_ignore`
+`on.push.branches_ignore` (GitHub's `branches-ignore`) lists branches that never start the pipeline even when
+`branches` matches: `branches: ["*"], branches_ignore: [main]` is CI on every branch but main (where the release
+pipeline runs the same checks). Owner, 2026-11-18: "bakit sabay nag run ang CI at release?" → "Release lang sa main".
+
 ## 5. Pre-merge CI: pipelines on pull requests (radiance-flow#12)
 Owner, 2026-11-17: "asan na ang premerge sa CI?", with Flow ruled the official CI/CD for everything. A pull request
 runs the repo's pipelines and Flow reports pass/fail on the PR as a commit status, like a GitHub Actions PR gate.

@@ -66,7 +66,9 @@ impl OnDef {
     /// Does a push to `git_ref` (`main` or `refs/heads/main`) start this pipeline?
     pub fn matches_push(&self, git_ref: &str) -> bool {
         let branch = git_ref.strip_prefix("refs/heads/").unwrap_or(git_ref);
-        self.push.as_ref().is_some_and(|p| p.branches.iter().any(|b| glob_match(b, branch)))
+        self.push
+            .as_ref()
+            .is_some_and(|p| p.branches.iter().any(|b| glob_match(b, branch)) && !p.branches_ignore.iter().any(|b| glob_match(b, branch)))
     }
 
     /// Do the push's path filters let it run? `changed` is the pushed commits' changed files, or `None` when that
@@ -114,6 +116,10 @@ impl PathVerdict {
 pub struct PushDef {
     #[serde(default, deserialize_with = "text_list")]
     pub branches: Vec<String>,
+    /// Branches that never start it, even when `branches` matches (GitHub's `branches-ignore`), e.g. CI on every
+    /// branch but main, where the release runs the same checks.
+    #[serde(default, deserialize_with = "text_list")]
+    pub branches_ignore: Vec<String>,
     /// Run only if at least one changed file matches one of these globs.
     #[serde(default, deserialize_with = "text_list")]
     pub paths: Vec<String>,
@@ -517,6 +523,18 @@ mod tests {
         assert_eq!(p.paths, ["admin/**", "docs/*"]);
         assert!(p.paths_ignore.is_empty());
         assert!(parse("name: a\non:\n  push: { branches: [m], path: [x] }\nsteps:\n  x: { job: j }\n").is_err());
+    }
+
+    #[test]
+    fn branches_ignore_wins_over_branches() {
+        let o = on("{ branches: [\"*\"], branches_ignore: [main, \"release/*\"] }");
+        assert!(o.matches_push("refs/heads/feature-x"));
+        assert!(o.matches_push("deploy"));
+        assert!(!o.matches_push("refs/heads/main"));
+        assert!(!o.matches_push("main"));
+        assert!(!o.matches_push("refs/heads/release/1.2"));
+        // without it, every branch as before
+        assert!(on("{ branches: [\"*\"] }").matches_push("main"));
     }
 
     #[test]

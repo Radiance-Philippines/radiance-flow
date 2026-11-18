@@ -66,6 +66,12 @@ pub fn validate(def: &PipelineDef, opts: &ValidateOptions) -> Vec<Error> {
     }
     if let Some(push) = &def.on.push {
         validate_trigger(&mut v, "push", &push.branches, &push.paths, &push.paths_ignore);
+        for b in &push.branches_ignore {
+            if b.is_empty() || b.chars().any(char::is_whitespace) {
+                let line = v.def.lines.child("on", "push");
+                v.err(line, format!("bad branch pattern `{b}` in on.push.branches_ignore"));
+            }
+        }
     }
     if let Some(pr) = &def.on.pull_request {
         validate_trigger(&mut v, "pull_request", &pr.branches, &pr.paths, &pr.paths_ignore);
