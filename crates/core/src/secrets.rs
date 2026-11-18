@@ -58,16 +58,29 @@ impl SecretKey {
         Ok(SecretKey(b))
     }
 
-    /// Reads a key file. On unix it must not be readable by group or others (systemd credentials are 0400).
+    /// Reads a key file. On unix it must not be readable by group or others.
     pub fn load(path: &Path) -> std::result::Result<Self, String> {
+        Self::load_mode(path, 0o077, "0600 or 0400")
+    }
+
+    /// Reads systemd's copy of the key (`LoadCredential=`, `$CREDENTIALS_DIRECTORY/secrets-key`). systemd hands
+    /// credentials over as 0440 (found on store-vps, 2026-11-18) inside a directory only the service can open, so the
+    /// group bit is allowed there; others must still have no access, and nobody may write it.
+    pub fn load_credential(path: &Path) -> std::result::Result<Self, String> {
+        Self::load_mode(path, 0o037, "0400 or 0440")
+    }
+
+    fn load_mode(path: &Path, forbidden: u32, allowed: &str) -> std::result::Result<Self, String> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let mode = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?.permissions().mode();
-            if mode & 0o077 != 0 {
-                return Err(format!("{}: the key file must be mode 0600 or 0400 (it is {:o})", path.display(), mode & 0o777));
+            if mode & forbidden != 0 {
+                return Err(format!("{}: the key file must be mode {allowed} (it is {:o})", path.display(), mode & 0o777));
             }
         }
+        #[cfg(not(unix))]
+        let _ = (forbidden, allowed);
         let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
         Self::from_file_text(&text).map_err(|e| format!("{}: {e}", path.display()))
     }
@@ -462,5 +475,25 @@ mod tests {
         assert!(SecretKey::load(&p).is_ok());
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(SecretKey::load(&p).unwrap_err().contains("0600"));
+    }
+
+    #[test]
+    fn a_systemd_credential_may_be_group_readable_but_never_other_readable_or_writable() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("secrets-key");
+        SecretKey::write_new(&p).unwrap();
+        for ok in [0o400, 0o440, 0o600] {
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(ok)).unwrap();
+            assert!(SecretKey::load_credential(&p).is_ok(), "{ok:o}");
+        }
+        // the plain key file keeps the strict rule
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o440)).unwrap();
+        assert!(SecretKey::load(&p).is_err());
+        for bad in [0o444, 0o460, 0o404, 0o470] {
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(bad)).unwrap();
+            assert!(SecretKey::load_credential(&p).is_err(), "{bad:o}");
+        }
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
 }

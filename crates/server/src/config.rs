@@ -70,11 +70,11 @@ pub struct SecretsStoreToml {
 }
 
 impl SecretsStoreToml {
-    /// The key file to read: the configured one (it must exist), else systemd's credential.
-    pub fn key_path(&self) -> Option<PathBuf> {
-        self.key_file.clone().or_else(|| {
+    /// The key file to read: the configured one (it must exist), else systemd's credential (`true`: it is systemd's).
+    pub fn key_path(&self) -> Option<(PathBuf, bool)> {
+        self.key_file.clone().map(|p| (p, false)).or_else(|| {
             let p = Path::new(&std::env::var_os("CREDENTIALS_DIRECTORY")?).join("secrets-key");
-            p.exists().then_some(p)
+            p.exists().then_some((p, true))
         })
     }
 }
@@ -343,8 +343,9 @@ impl FlowToml {
             };
             c.secrets.insert(k.clone(), value);
         }
-        if let Some(p) = self.secrets_store.key_path() {
-            c.secret_key = Some(radiance_flow_core::SecretKey::load(&p).map_err(|e| format!("secrets key: {e}"))?);
+        if let Some((p, credential)) = self.secrets_store.key_path() {
+            let key = if credential { radiance_flow_core::SecretKey::load_credential(&p) } else { radiance_flow_core::SecretKey::load(&p) };
+            c.secret_key = Some(key.map_err(|e| format!("secrets key: {e}"))?);
         }
         Ok(c)
     }
