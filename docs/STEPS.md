@@ -106,6 +106,15 @@ GitHub base URL from `FLOW_GITHUB_API` (default https://api.github.com) so tests
 `branches` matches: `branches: ["*"], branches_ignore: [main]` is CI on every branch but main (where the release
 pipeline runs the same checks). Owner, 2026-11-18: "bakit sabay nag run ang CI at release?" → "Release lang sa main".
 
+### Repo pipelines: the saved definition comes from the default branch only (radiance-flow#33)
+A pipeline's saved definition (its YAML, sha and ref, what a manual or API run uses) comes from the repo's default
+branch only: a push there saves every `.flow/*.yml`, then runs the ones whose `on.push` matches. A push to any other
+branch never saves: each file whose `on.push` matches that branch (and whose path filters let it run) runs its own
+copy, a YAML snapshot kept with the run, under the request id `push-<sha>-<name>` (a redelivery is the same run).
+A saved pipeline of that name from a different repo is refused ("not a pipeline of <repo>"), and a YAML that fails
+validation fails that file's run only. The default branch is the one Flow knows for the repo (else the push event's
+`repository.default_branch`, else `main`).
+
 ## 5. Pre-merge CI: pipelines on pull requests (radiance-flow#12)
 Owner, 2026-11-17: "asan na ang premerge sa CI?", with Flow ruled the official CI/CD for everything. A pull request
 runs the repo's pipelines and Flow reports pass/fail on the PR as a commit status, like a GitHub Actions PR gate.

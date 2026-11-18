@@ -153,6 +153,9 @@ struct RunSeed {
     sha: String,
     src_repo: String,
     src_ref: String,
+    /// The run comes from a YAML snapshot that is not (or not only) the saved definition: a pull request, or a push
+    /// to a branch other than the default. Its pipeline may not be saved, so numbering falls back to its runs.
+    snapshot: bool,
 }
 
 /// A pull request event, as `sync_pull_request` needs it.
@@ -341,7 +344,10 @@ impl Engine {
         Ok(())
     }
 
-    /// Loads a repo's `.flow/*.yml` at a pushed commit, then runs the pipelines whose `on.push` matches the branch.
+    /// Handles a push to a repo: the `.flow/*.yml` at the pushed commit, then the pipelines whose `on.push` matches
+    /// the branch run. A pipeline's saved definition (yaml, sha, ref) comes from the repo's DEFAULT branch only: a push
+    /// there saves it, then runs it. A push to any other branch never saves: a matching pipeline runs from the pushed
+    /// YAML snapshot, so a later manual run still uses the default branch's definition.
     pub async fn sync_repo(
         self: &Arc<Self>,
         repo: &str,
@@ -350,9 +356,16 @@ impl Engine {
         files: Vec<(String, String)>,
         body: serde_json::Value,
     ) -> Result<Vec<(String, SyncOutcome)>> {
+        let default_ref = self.default_ref(repo, &body).await;
+        let on_default = git_ref == default_ref;
         let mut out = Vec::new();
         let changed = changed_files(&body);
         for (path, yaml) in files {
+            if !on_default {
+                let outcome = self.sync_branch_file(repo, git_ref, sha, &yaml, changed.as_deref(), &body).await;
+                out.push((path, outcome));
+                continue;
+            }
             let req = pb::PutPipelineRequest {
                 yaml: yaml.clone(),
                 source: PipelineSource::Repo as i32,
@@ -386,6 +399,69 @@ impl Engine {
             }
         }
         Ok(out)
+    }
+
+    /// The full ref of the repo's default branch: what Flow knows of the repo, else the push event's own
+    /// `repository.default_branch`, else `refs/heads/main` (logged once).
+    async fn default_ref(self: &Arc<Self>, repo: &str, body: &serde_json::Value) -> String {
+        let known = self.gh_get_repo(repo).await.ok().flatten().map(|r| r.default_branch).filter(|b| !b.is_empty());
+        let branch = known.or_else(|| body.pointer("/repository/default_branch").and_then(|v| v.as_str()).filter(|b| !b.is_empty()).map(str::to_owned));
+        match branch {
+            Some(b) => format!("refs/heads/{b}"),
+            None => {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| tracing::warn!("repo {repo}: default branch unknown, treating refs/heads/main as the default"));
+                "refs/heads/main".to_owned()
+            }
+        }
+    }
+
+    /// One `.flow/*.yml` pushed to a non-default branch: runs from its own YAML when `on.push` asks for the branch,
+    /// and is never saved.
+    async fn sync_branch_file(
+        self: &Arc<Self>,
+        repo: &str,
+        git_ref: &str,
+        sha: &str,
+        yaml: &str,
+        changed: Option<&[String]>,
+        body: &serde_json::Value,
+    ) -> SyncOutcome {
+        let def = match self.validate_yaml(yaml) {
+            Ok(d) => d,
+            Err(e) => return SyncOutcome::Failed(e.join("; ")),
+        };
+        if !def.on.matches_push(git_ref) {
+            return SyncOutcome::NotTriggered;
+        }
+        let verdict = def.on.path_verdict(changed);
+        if verdict != pl::PathVerdict::Run {
+            return SyncOutcome::Skipped(verdict.skip_reason().unwrap_or("skipped: path filter").to_owned());
+        }
+        if let Err(e) = self.ensure_own_pipeline(&def.name, repo).await {
+            return SyncOutcome::Failed(e.to_string());
+        }
+        let seed = RunSeed { name: def.name.clone(), yaml: yaml.to_owned(), sha: sha.to_owned(), src_repo: repo.to_owned(), src_ref: git_ref.to_owned(), snapshot: true };
+        let request_id = Some(format!("push-{sha}-{}", def.name));
+        match self.create_run(seed, BTreeMap::new(), &format!("repo:{sha}"), body.clone(), "github", request_id).await {
+            Ok(run) => SyncOutcome::Started(run.id),
+            Err(e) => SyncOutcome::Failed(e.to_string()),
+        }
+    }
+
+    /// A saved pipeline of this name must be the repo's own: a snapshot run never shows up under another's name.
+    async fn ensure_own_pipeline(self: &Arc<Self>, name: &str, repo: &str) -> Result<()> {
+        let n = name.to_string();
+        let saved = self
+            .store
+            .read(move |c| c.query_row("SELECT source, repo FROM pipelines WHERE name = ?1", [n], |r| Ok((r.get::<_, i32>(0)?, r.get::<_, String>(1)?))).optional())
+            .await?;
+        if let Some((src, saved_repo)) = saved
+            && (src != PipelineSource::Repo as i32 || !saved_repo.eq_ignore_ascii_case(repo))
+        {
+            return Err(Error::Invalid(format!("pipeline {name} is not a pipeline of {repo}")));
+        }
+        Ok(())
     }
 
     /// Pre-merge CI: runs the pipelines of a pull request's head commit whose `on.pull_request` asks for its base
@@ -431,18 +507,8 @@ impl Engine {
     }
 
     async fn start_pr_run(self: &Arc<Self>, pr: &PullRequest, src_ref: &str, name: &str, yaml: String, body: serde_json::Value) -> Result<pb::PipelineRun> {
-        // a saved pipeline of that name must be this repo's own: a pull request never shows up under another's name
-        let n = name.to_string();
-        let saved = self
-            .store
-            .read(move |c| c.query_row("SELECT source, repo FROM pipelines WHERE name = ?1", [n], |r| Ok((r.get::<_, i32>(0)?, r.get::<_, String>(1)?))).optional())
-            .await?;
-        if let Some((src, repo)) = saved
-            && (src != PipelineSource::Repo as i32 || !repo.eq_ignore_ascii_case(&pr.repo))
-        {
-            return Err(Error::Invalid(format!("pipeline {name} is not a pipeline of {}", pr.repo)));
-        }
-        let seed = RunSeed { name: name.to_string(), yaml, sha: pr.head_sha.clone(), src_repo: pr.repo.clone(), src_ref: src_ref.to_string() };
+        self.ensure_own_pipeline(name, &pr.repo).await?;
+        let seed = RunSeed { name: name.to_string(), yaml, sha: pr.head_sha.clone(), src_repo: pr.repo.clone(), src_ref: src_ref.to_string(), snapshot: true };
         let request_id = Some(format!("pr-{}-{}-{name}", pr.number, pr.head_sha));
         self.create_run(seed, BTreeMap::new(), PR_TRIGGER, body, "github", request_id).await
     }
@@ -479,7 +545,7 @@ impl Engine {
             })
             .await?
             .ok_or_else(|| Error::NotFound(format!("pipeline {name}")))?;
-        let seed = RunSeed { name: name.to_string(), yaml, sha, src_repo, src_ref };
+        let seed = RunSeed { name: name.to_string(), yaml, sha, src_repo, src_ref, snapshot: false };
         self.create_run(seed, given, trigger, body, started_by, request_id).await
     }
 
@@ -493,7 +559,7 @@ impl Engine {
         started_by: &str,
         request_id: Option<String>,
     ) -> Result<pb::PipelineRun> {
-        let RunSeed { name, yaml, sha, src_repo, src_ref } = seed;
+        let RunSeed { name, yaml, sha, src_repo, src_ref, snapshot } = seed;
         let name = name.as_str();
         let pull_request = trigger == PR_TRIGGER;
         let def = self.validate_yaml(&yaml).map_err(|e| Error::Invalid(e.join("; ")))?;
@@ -524,8 +590,8 @@ impl Engine {
                         |r| r.get::<_, i64>(0),
                     )
                 };
-                let number: i64 = if pull_request {
-                    // a pull request may run a pipeline that is not saved (and is never saved for it): count from its runs
+                let number: i64 = if snapshot {
+                    // a pull request or a branch push may run a pipeline that is not saved (and is never saved for it): count from its runs
                     match counter(c).optional()? {
                         Some(x) => x,
                         None => c.query_row("SELECT COALESCE(MAX(number), 0) + 1 FROM pipeline_runs WHERE pipeline = ?1", [&n], |r| r.get(0))?,
