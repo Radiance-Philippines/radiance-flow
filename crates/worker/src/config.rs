@@ -521,7 +521,7 @@ mod tests {
         let c = Config::parse(&text).unwrap();
         let names: Vec<&str> = c.jobs.iter().map(|j| j.name.as_str()).collect();
         assert_eq!(names, ["site.build", "site.deploy"]);
-        assert!(c.jobs.iter().all(|j| j.user == "ghrunner" && j.command[0] == "/opt/radiance-flow/flow-site"));
+        assert!(c.jobs.iter().all(|j| j.user == "sitedeploy" && j.workdir.as_deref() == Some(std::path::Path::new("/srv/build/sitedeploy")) && j.command[0] == "/opt/radiance-flow/flow-site"));
     }
 
     #[test]
