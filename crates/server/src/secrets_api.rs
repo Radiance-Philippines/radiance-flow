@@ -1,7 +1,8 @@
 //! Secrets and variables (secrets.proto): staff (monitor scope) read names, only the admin scope changes anything.
 //! Nothing here ever returns, logs or audits a secret's value.
 use radiance_flow_core::pb;
-use radiance_flow_core::Result;
+use radiance_flow_core::secrets::{normalize_name, normalize_scope};
+use radiance_flow_core::{Error, Result};
 
 use crate::api::Api;
 use crate::auth::Principal;
@@ -13,7 +14,9 @@ impl Api {
     }
 
     pub async fn secrets_put_secret(&self, p: &Principal, r: pb::PutSecretRequest) -> Result<pb::SecretEntry> {
-        p.require_admin()?;
+        if !p.is_admin() {
+            may_put_one(p, &r.scope, &r.name)?;
+        }
         self.engine.put_secret(r, &p.who()).await
     }
 
@@ -56,4 +59,16 @@ impl Api {
         p.require_admin()?;
         self.engine.delete_variable(&r.scope, &r.name, &p.who()).await.map(|()| pb::Empty {})
     }
+}
+
+/// `secret.put:<scope>/<NAME>` lets an app token save exactly that one secret, and nothing else (radiance-flow#38): an
+/// app that mints its own credential (Store's operator token for the admin) puts it here without the admin scope. Exact
+/// match only, never a glob: `secret.put:group:x/*` allows nothing. It can't delete, list or touch another name or scope.
+fn may_put_one(p: &Principal, scope: &str, name: &str) -> Result<()> {
+    let deny = || Error::Denied(format!("this token may not save secret {name} in {scope}"));
+    let want = (normalize_scope(scope).map_err(|_| deny())?, normalize_name(name).map_err(|_| deny())?);
+    let ok = p.scopes.iter().filter_map(|s| s.strip_prefix("secret.put:")).filter_map(|v| v.rsplit_once('/')).any(|(sc, n)| {
+        matches!((normalize_scope(sc), normalize_name(n)), (Ok(a), Ok(b)) if a == want.0 && b == want.1)
+    });
+    if ok { Ok(()) } else { Err(deny()) }
 }

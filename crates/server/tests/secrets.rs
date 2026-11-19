@@ -13,8 +13,14 @@ const ADMIN: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 const STAFF: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
 const APP: &str = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
 const NEEDLE: &str = "needle-value-42";
+const STORE: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
 
 async fn start() -> (SocketAddr, tempfile::TempDir) {
+    let (addr, dir, _) = start_engine().await;
+    (addr, dir)
+}
+
+async fn start_engine() -> (SocketAddr, tempfile::TempDir, Arc<Engine>) {
     let dir = tempfile::tempdir().unwrap();
     let flow: FlowToml = toml::from_str(&format!("db = \"{}\"\n", dir.path().join("flow.sqlite").display())).unwrap();
     let t = |app: &str, tok: &str, scopes: &[&str]| TokenEntry {
@@ -24,7 +30,16 @@ async fn start() -> (SocketAddr, tempfile::TempDir) {
         scopes: scopes.iter().map(|s| (*s).to_string()).collect(),
         rate_per_min: 0,
     };
-    let apps = AppsToml { token: vec![t("admin", ADMIN, &["admin"]), t("staff", STAFF, &["monitor"]), t("app", APP, &["dispatch:x*"])], ticket: vec![] };
+    let apps = AppsToml {
+        token: vec![
+            t("admin", ADMIN, &["admin"]),
+            t("staff", STAFF, &["monitor"]),
+            t("app", APP, &["dispatch:x*"]),
+            // one secret, written in another case; and a glob, which must allow nothing
+            t("store", STORE, &["dispatch:store*", "secret.put:group:store-admin/store_operator_token", "secret.put:group:loose/*"]),
+        ],
+        ticket: vec![],
+    };
     let engine = Engine::open(Config { db: dir.path().join("flow.sqlite"), secret_key: Some(SecretKey::from_bytes([3; 32])), ..Config::default() }).unwrap();
     let built = build(flow, &apps, Arc::clone(&engine)).await.unwrap();
     engine.start();
@@ -32,7 +47,7 @@ async fn start() -> (SocketAddr, tempfile::TempDir) {
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(l, router.into_make_service_with_connect_info::<SocketAddr>()).await });
-    (addr, dir)
+    (addr, dir, engine)
 }
 
 async fn call(addr: SocketAddr, method: &str, token: &str, body: &str) -> (u16, String) {
@@ -181,4 +196,43 @@ async fn groups_staff_read_only_the_admin_changes_and_a_linked_group_cannot_be_d
         .unwrap();
     let audit = r.text().await.unwrap();
     assert!(audit.contains("group.create") && audit.contains("smtp-hello") && !audit.contains(NEEDLE), "{audit}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_secret_put_scope_saves_exactly_one_secret_and_every_change_is_an_event_without_the_value() {
+    let (addr, _dir, engine) = start_engine().await;
+    for g in ["store-admin", "loose"] {
+        assert_eq!(call(addr, "PutGroup", ADMIN, &format!(r#"{{"name":"{g}"}}"#)).await.0, 200);
+    }
+    // Store saves (and later replaces) its own token: no admin scope, and the answer has no value
+    let put = format!(r#"{{"scope":"group:store-admin","name":"STORE_OPERATOR_TOKEN","value":"{NEEDLE}"}}"#);
+    for _ in 0..2 {
+        let (st, body) = call(addr, "PutSecret", STORE, &put).await;
+        assert_eq!(st, 200, "{body}");
+        assert!(body.contains("STORE_OPERATOR_TOKEN") && body.contains("store:store") && !body.contains(NEEDLE), "{body}");
+    }
+    // ...and nothing else: another name, another scope, the glob, a delete, a variable, reading names
+    for (scope, name) in [("group:store-admin", "OTHER"), ("org", "STORE_OPERATOR_TOKEN"), ("group:loose", "ANY"), ("group:store-admin2", "STORE_OPERATOR_TOKEN")] {
+        let body = format!(r#"{{"scope":"{scope}","name":"{name}","value":"x"}}"#);
+        assert_eq!(call(addr, "PutSecret", STORE, &body).await.0, 403, "{scope} {name}");
+    }
+    assert_eq!(call(addr, "PutSecret", STORE, r#"{"scope":"bad scope","name":"STORE_OPERATOR_TOKEN","value":"x"}"#).await.0, 403);
+    assert_eq!(call(addr, "DeleteSecret", STORE, r#"{"scope":"group:store-admin","name":"STORE_OPERATOR_TOKEN"}"#).await.0, 403);
+    assert_eq!(call(addr, "PutVariable", STORE, r#"{"scope":"group:store-admin","name":"STORE_OPERATOR_TOKEN","value":"x"}"#).await.0, 403);
+    assert_eq!(call(addr, "ListSecrets", STORE, r#"{"scope":"group:store-admin"}"#).await.0, 403);
+    // the admin's own changes are events too
+    assert_eq!(call(addr, "PutVariable", ADMIN, r#"{"scope":"group:store-admin","name":"STORE_URL","value":"https://store"}"#).await.0, 200);
+    assert_eq!(call(addr, "DeleteSecret", ADMIN, r#"{"scope":"group:store-admin","name":"STORE_OPERATOR_TOKEN"}"#).await.0, 200);
+    let evs = engine.read_events("flow.secrets", "group:store-admin", 0, 50).await.unwrap();
+    let kinds: Vec<&str> = evs.iter().map(|e| e.r#type.as_str()).collect();
+    assert_eq!(kinds, ["secret.put", "secret.put", "variable.put", "secret.delete"]);
+    for e in &evs {
+        let text = String::from_utf8(e.payload.clone()).unwrap();
+        assert!(!text.contains(NEEDLE) && !text.contains("https://store"), "{text}");
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["scope"], "group:store-admin");
+        assert_eq!(e.app, "flow");
+    }
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&evs[0].payload).unwrap()["by"], "store:store");
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&evs[0].payload).unwrap()["name"], "STORE_OPERATOR_TOKEN");
 }

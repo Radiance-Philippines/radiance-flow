@@ -245,6 +245,25 @@ steps:
   beside the server (SQLite WAL, 30 s busy timeout) and needs the same `flow.toml` key; run `radiance-flow doctor` first
   to see that the key loads.
 
+### 6.2 An app saves its own secret, and config follows every change (radiance-flow#38)
+For an app that mints or rotates a credential itself (Store's operator token for the admin, owner 2026-11-19: "Gawa ng
+Store sa server", "30 days + autho refresh"), so the value never passes through a person or a file:
+
+- **One secret, one scope.** The app's token in `apps.toml` gets `secret.put:<scope>/<NAME>`, e.g.
+  `secret.put:group:store-admin/STORE_OPERATOR_TOKEN`. With it, `Secrets/PutSecret` on exactly that scope and name is
+  allowed (create or replace); the name is compared in capitals, the scope as `normalize_scope` writes it. It is an
+  exact match: `secret.put:group:x/*` allows nothing. The token still cannot delete, list, read, or save any other name,
+  scope or variable. The audit log says `secret.create|replace` by `<app>:<token name>`, never the value; the group must
+  exist (the owner creates it).
+- **Every change is an event.** Each `PutSecret`, `DeleteSecret`, `PutVariable` and `DeleteVariable` (from any caller,
+  the web page included) publishes a durable event on topic `flow.secrets` (`radiance_flow_core::secrets::SECRETS_TOPIC`):
+  key = the scope (`group:store-admin`), type `secret.put|secret.delete|variable.put|variable.delete`, payload
+  `{"scope","name","updated_at","by"}`. Never a value. A failed publish is logged and does not undo the change.
+- **Config follows by itself.** A subscription (`Events/PutSubscription`, topic `flow.secrets`, key
+  `group:<name>`, target pipeline `<app>-config`) starts the app's config pipeline after each change, the way
+  `posv3-config` delivers POS v3's settings. A burst of changes starts one run each; the apply step must be safe to
+  repeat.
+
 ## 7. Code quality (radiance-flow#23)
 Owner, 2026-11-18 ~00:25 PHT ("code quality?" -> Checks + summary page, Coverage, Security scanning). Compiled tools on
 ribs02, no monthly cost; Flow keeps the results per repository and commit and shows them on the pull request's check run

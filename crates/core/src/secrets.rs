@@ -22,6 +22,8 @@ use crate::jobs::{like_escape, page_size};
 
 const MAX_SECRET: usize = 16 * 1024;
 const MAX_VARIABLE: usize = 4096;
+/// The durable topic told about every secret and variable change (radiance-flow#38); key = the scope.
+pub const SECRETS_TOPIC: &str = "flow.secrets";
 const NO_KEY: &str = "the secrets store has no key: set [secrets_store] key_file in flow.toml (radiance-flow secrets-key new) to save secrets";
 
 /// The 32-byte key that encrypts secrets at rest. Never printed: `Debug` shows nothing of it.
@@ -257,6 +259,7 @@ impl Engine {
             .await?
             .ok_or_else(|| no_group(&scope))?;
         self.audit(actor, "", if existed { "secret.replace" } else { "secret.create" }, &format!("{scope} {name}"), "");
+        self.secrets_changed("secret.put", &scope, &name, now, actor).await;
         Ok(pb::SecretEntry { scope, name, updated_at: now, updated_by: actor.to_string() })
     }
 
@@ -278,6 +281,7 @@ impl Engine {
             return Err(Error::NotFound(format!("secret {name} in {scope}")));
         }
         self.audit(actor, "", "secret.delete", &format!("{scope} {name}"), "");
+        self.secrets_changed("secret.delete", &scope, &name, now, actor).await;
         Ok(())
     }
 
@@ -344,6 +348,7 @@ impl Engine {
             .ok_or_else(|| no_group(&scope))?;
         // a variable's value is not secret, but the audit log still records only what changed, not its content
         self.audit(actor, "", if existed { "variable.replace" } else { "variable.create" }, &format!("{scope} {name}"), "");
+        self.secrets_changed("variable.put", &scope, &name, now, actor).await;
         Ok(pb::Variable { scope, name, value: req.value, updated_at: now, updated_by: actor.to_string() })
     }
 
@@ -365,7 +370,26 @@ impl Engine {
             return Err(Error::NotFound(format!("variable {name} in {scope}")));
         }
         self.audit(actor, "", "variable.delete", &format!("{scope} {name}"), "");
+        self.secrets_changed("variable.delete", &scope, &name, now, actor).await;
         Ok(())
+    }
+
+    /// Tells subscribers a secret or variable changed (radiance-flow#38): topic `flow.secrets`, key = the scope and type
+    /// `secret.put|secret.delete|variable.put|variable.delete`, so a subscription on one group starts that app's config
+    /// pipeline by itself. The payload is the name and who, never a value. A failed publish is logged and doesn't undo
+    /// the change: the value is saved, and the app's config run can still be started by hand.
+    async fn secrets_changed(self: &Arc<Self>, kind: &str, scope: &str, name: &str, at: i64, by: &str) {
+        let payload = serde_json::json!({"scope": scope, "name": name, "updated_at": at, "by": by});
+        let ev = pb::Event {
+            topic: SECRETS_TOPIC.into(),
+            key: scope.into(),
+            r#type: kind.into(),
+            payload: payload.to_string().into_bytes(),
+            ..Default::default()
+        };
+        if let Err(e) = self.publish("flow", ev).await {
+            tracing::warn!("secrets: could not publish {kind} for {name} in {scope}: {e}");
+        }
     }
 
     /// Every scope with saved secrets or variables, plus the organisation, each with its counts. `exists` is false for

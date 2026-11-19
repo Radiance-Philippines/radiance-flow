@@ -36,7 +36,10 @@ Radiance Flow session (or whoever runs store-vps) makes them; you never edit sto
    - `subscribe:<topic glob>`: read events over gRPC/Connect;
    - `schedules:<name glob>` and `queues:<name glob>`: manage your own schedules and queue caps (a schedule may only
      target what the token may dispatch);
-   - `pipelines:<name glob>`: start your pipelines.
+   - `pipelines:<name glob>`: start your pipelines;
+   - `secret.put:<scope>/<NAME>` (e.g. `secret.put:group:store-admin/STORE_OPERATOR_TOKEN`): save exactly that one
+     secret with `Secrets/PutSecret`, for an app that mints or rotates its own credential. Exact match, never a glob; it
+     cannot delete, list or touch any other secret ([STEPS.md §6.2](STEPS.md)).
 
    The token reaches your server without being printed (written straight into its env file or secret store). Never
    commit it, never log it, never put it on a command line.
