@@ -1,12 +1,13 @@
-# Appended to /etc/radiance-flow/worker.toml on ribs02 (radiance-flow#12): the website jobs, run as ghrunner (the
-# GitHub Actions runner user, so they use its installed site-deploy and Hostinger deploy key) through the wrapper
-# /opt/radiance-flow/flow-site. The mode is fixed here; a job only brings typed parameters.
+# Appended to /etc/radiance-flow/worker.toml on ribs02 (radiance-flow#12, #37): the website jobs, run as sitedeploy
+# through the wrapper /opt/radiance-flow/flow-site. sitedeploy (ribs02-base#37) has its own home with one Hostinger key
+# per site, each pinned to that site's folder, and the root-owned site-deploy client; it is not in the ghrunner group.
+# The mode is fixed here; a job only brings typed parameters.
 
 [[job]]
 name = "site.build"
 command = ["/opt/radiance-flow/flow-site", "build"]
-user = "ghrunner"
-workdir = "/srv/build/runners/home"
+user = "sitedeploy"
+workdir = "/srv/build/sitedeploy"
 timeout = 1800
 github_token = "write"   # site-deploy release makes the GitHub Release: contents: write (main runs only)
 
@@ -23,8 +24,8 @@ required = true
 [[job]]
 name = "site.deploy"
 command = ["/opt/radiance-flow/flow-site", "deploy"]
-user = "ghrunner"
-workdir = "/srv/build/runners/home"
+user = "sitedeploy"
+workdir = "/srv/build/sitedeploy"
 timeout = 900
 github_token = "read"   # site-deploy deploy downloads the release and reads the site env file: contents: read
 

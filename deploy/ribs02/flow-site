@@ -1,27 +1,32 @@
 #!/usr/bin/env bash
-# Radiance Flow website jobs on ribs02 (radiance-flow#12). The ribs02 runner's worker.toml runs this as ghrunner,
-# with the mode fixed in the command and only typed parameters from the job (FLOW_PARAM_*):
+# Radiance Flow website jobs on ribs02 (radiance-flow#12, #37). The ribs02 runner's worker.toml runs this as
+# sitedeploy, with the mode fixed in the command and only typed parameters from the job (FLOW_PARAM_*):
 #   flow-site build    site=<name> sha=<40 hex>   clone the site repo at sha (must be on main), scripts/ci-build.sh,
 #                                                site-deploy release; writes tag=… and sha=… to $FLOW_OUTPUT
 #   flow-site deploy   site=<name> tag=<tag>     site-deploy deploy <tag> (it takes the per-domain lock itself)
-# The GitHub token (fine-grained, the site repos only, contents read/write) is read from a file, never an argument.
+# sitedeploy (ribs02-base#37; owner, 2026-11-18: "Hatiin + limitahan kada site") holds one Hostinger key per site in
+# ~/.ssh/deploy-<domain>, each pinned on Hostinger to `site-deploy-remote <domain>`; site-deploy picks it by the site's
+# env file. The GitHub token is the job's own App token, read from the file the worker made for this job
+# (FLOW_GITHUB_TOKEN_FILE, under the worker's runtime dir), never from a file in the home and never an argument.
 set -euo pipefail
 
-HOME_DIR=/srv/build/runners/home
-SITE_DEPLOY="$HOME_DIR/bin/site-deploy"
-# the job's own App token (FLOW_GITHUB_TOKEN_FILE; github_token in worker.site.toml) first; the old ghrunner file is a
-# fallback until the App is live, then it goes
-TOKEN_FILE="${FLOW_GITHUB_TOKEN_FILE:-$HOME_DIR/.config/radiance-flow/github-token}"
+RUN_AS=sitedeploy
+HOME_DIR=/srv/build/sitedeploy
+SITE_DEPLOY="$HOME_DIR/bin/site-deploy"   # root-owned 0755: the job user can run it but not change it
+TOKEN_FILE="${FLOW_GITHUB_TOKEN_FILE:-}"
 WORK_ROOT="$HOME_DIR/flow-work"
 
 die() { echo "✗ $*" >&2; exit 2; }
+# a worker.toml still naming another user (the old ghrunner with its full-access key) fails here, not on Hostinger
+[[ "$(id -un)" == "$RUN_AS" ]] || die "run this as $RUN_AS (worker.toml user), not $(id -un)"
+[[ -x "$SITE_DEPLOY" ]] || die "no site-deploy at $SITE_DEPLOY"
 mode="${1:-}"
 site="${FLOW_PARAM_SITE:-}"
 case "$site" in
     radianceph) repo=Radiance-Philippines/radianceph; site_env=deploy/radianceph.com.env ;;
     *) die "unknown site '$site'" ;;
 esac
-[[ -s "$TOKEN_FILE" ]] || die "no GitHub token at $TOKEN_FILE"
+[[ -n "$TOKEN_FILE" && -s "$TOKEN_FILE" ]] || die "no GitHub token for this job (github_token in worker.toml)"
 GITHUB_TOKEN="$(tr -d '[:space:]' < "$TOKEN_FILE")"
 export GITHUB_TOKEN GITHUB_REPOSITORY="$repo" SITE_ENV="$site_env" SITE_DEPLOY HOME="$HOME_DIR"
 [[ -n "${FLOW_OUTPUT:-}" ]] || die "FLOW_OUTPUT is not set (run this through the Flow worker)"
