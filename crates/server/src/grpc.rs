@@ -158,6 +158,8 @@ grpc_service!(pb::secrets_server::Secrets {
     list_groups(pb::ListGroupsRequest) -> pb::ListGroupsResponse => secrets_list_groups;
     put_group(pb::PutGroupRequest) -> pb::VariableGroup => secrets_put_group;
     delete_group(pb::GroupRef) -> pb::Empty => secrets_delete_group;
+    get_secret_value(pb::GetSecretValueRequest) -> pb::SecretValue => secrets_get_secret_value;
+    list_secret_names(pb::ListSecretNamesRequest) -> pb::ListSecretNamesResponse => secrets_list_secret_names;
 });
 
 type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'static>>;

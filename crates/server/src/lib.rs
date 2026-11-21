@@ -75,6 +75,7 @@ pub async fn build(flow: FlowToml, apps: &AppsToml, engine: Arc<Engine>) -> Resu
         runner_url: flow.runner_url.clone(),
         github: github.clone(),
         started: std::time::Instant::now(),
+        secret_reads: auth::Buckets::default(),
     });
     let auth = Arc::new(auth::Auth::new(apps, Arc::clone(&engine)));
     let mut tickets = Vec::new();
@@ -136,13 +137,13 @@ pub async fn run(config: &Path) -> Result<(), String> {
     let inner = serve::http_router(built.app.clone(), None);
     let mut tasks = tokio::task::JoinSet::new();
     if let Some(sock) = built.flow.unix_socket.clone() {
-        let r = serve::split(Some(grpc.clone()), inner.clone());
+        let r = serve::unix_guard(serve::split(Some(grpc.clone()), inner.clone()));
         let mode = built.flow.socket_mode;
         tasks.spawn(async move { serve::serve_unix(&sock, mode, r).await });
     }
     let web = built.app.web.clone().map(|w| (w, serve::web_router(built.app.clone())));
     if let Some(addr) = built.flow.tailnet.clone() {
-        let r = serve::split_web(Some(grpc.clone()), serve::http_router(built.app.clone(), built.compat.clone()), web.clone());
+        let r = serve::mesh_guard(serve::split_web(Some(grpc.clone()), serve::http_router(built.app.clone(), built.compat.clone()), web.clone()));
         tasks.spawn(async move { serve::serve_tcp(&addr, r).await });
     }
     if built.flow.public.enabled {
@@ -152,7 +153,7 @@ pub async fn run(config: &Path) -> Result<(), String> {
         };
         let tls = tls::server_config(cert, key)?;
         let g = if p.grpc { Some(grpc.clone()) } else { None };
-        let r = serve::split_web(g, serve::http_router(built.app.clone(), built.compat.clone()), web.clone());
+        let r = serve::public_guard(serve::split_web(g, serve::http_router(built.app.clone(), built.compat.clone()), web.clone()));
         tasks.spawn(async move { serve::serve_tls(&p.listen, tls, r).await });
     }
     if tasks.is_empty() {

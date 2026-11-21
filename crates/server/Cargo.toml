@@ -53,4 +53,5 @@ tokio-stream.workspace = true
 tokio-tungstenite.workspace = true
 radiance-flow-pipelines.workspace = true
 tempfile.workspace = true
+tracing-subscriber.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

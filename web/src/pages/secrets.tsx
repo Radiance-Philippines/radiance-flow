@@ -2,6 +2,8 @@ import type { ColumnDef } from '@tanstack/react-table';
 import {
     Braces,
     Building2,
+    Check,
+    Copy,
     GitBranch,
     Info,
     KeyRound,
@@ -55,6 +57,44 @@ export function scopeLabel(scope: string): string {
             : scope.startsWith('group:')
               ? `Variable group ${scope.slice(6)}`
               : scope;
+}
+
+/**
+ * A secret's path, the address apps read it at (`GET /v1/secrets/<path>`, radiance-flow#41): `org/NAME`,
+ * `group/<group>/NAME`, `repo/<owner>/<repo>/NAME` or `pipeline/<name>/NAME`.
+ */
+export function secretPath(scope: string, name: string): string {
+    const i = scope.indexOf(':');
+
+    return `${i < 0 ? scope : `${scope.slice(0, i)}/${scope.slice(i + 1)}`}/${name}`;
+}
+
+/** The path in code type with a copy button; it carries no value */
+function PathCell({ path }: { path: string }) {
+    const [done, setDone] = useState(false);
+
+    return (
+        <span className="inline-flex max-w-full items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
+            <code className="min-w-0 truncate rounded bg-muted px-1.5 py-0.5 font-mono text-xs" data-test="secret-path">
+                {path}
+            </code>
+            <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                aria-label={`Copy path ${path}`}
+                onClick={() =>
+                    navigator.clipboard.writeText(path).then(() => {
+                        setDone(true);
+                        setTimeout(() => setDone(false), 2000);
+                    })
+                }
+            >
+                {done ? <Check className="size-4" /> : <Copy className="size-4" />}
+                {done ? 'Copied' : 'Copy path'}
+            </Button>
+        </span>
+    );
 }
 
 /** One line of the picker: a scope, what is saved in it, and whether its pipeline or repository is still there */
@@ -385,6 +425,11 @@ export default function FlowSecrets({ scope, tab: initial, secrets, variables, s
                 </span>
             ),
         },
+        {
+            id: 'path',
+            header: 'Path',
+            cell: ({ row: { original: r } }) => <PathCell path={secretPath(r.scope || scope, r.name)} />,
+        },
         { id: 'updated', header: 'Updated', cell: ({ row: { original: r } }) => updated(r) },
         { id: 'actions', header: '', cell: ({ row: { original: r } }) => rowButtons('secret', r.name) },
     ];
@@ -449,6 +494,11 @@ export default function FlowSecrets({ scope, tab: initial, secrets, variables, s
                             <code className="rounded bg-muted px-1">groups: [name]</code>
                         </>
                     )}
+                </p>
+                <p className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1" data-test="read-by-path">
+                    <span>An app reads a secret at its path (see the Path column) with a token that has the scope</span>
+                    <code className="rounded bg-muted px-1">secret.get:&lt;path&gt;</code>
+                    <span>(answered on the mesh and the local socket only).</span>
                 </p>
             </details>
             {!ready && (
@@ -521,6 +571,7 @@ export default function FlowSecrets({ scope, tab: initial, secrets, variables, s
                                 <span className="inline-flex items-center gap-1.5 text-muted-foreground">
                                     <Lock className="size-3.5" /> Hidden, write-only
                                 </span>
+                                <PathCell path={secretPath(r.scope || scope, r.name)} />
                                 {updated(r)}
                                 {rowButtons('secret', r.name)}
                             </div>

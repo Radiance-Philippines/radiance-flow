@@ -7,7 +7,7 @@ import { handlers } from '@/lib/actions';
 import { resetConnection } from '@/lib/connection';
 import { MeProvider } from '@/lib/page-data';
 import { markSignedIn, resetSession, type Me } from '@/lib/session';
-import { countsText, pickerEntries } from '@/pages/secrets';
+import { countsText, pickerEntries, secretPath } from '@/pages/secrets';
 
 const json = (body: unknown, status = 200) => () => new Response(JSON.stringify(body), { status });
 
@@ -67,6 +67,26 @@ describe('Secrets and variables', () => {
         expect(screen.getAllByText(/Hidden, write-only/).length).toBeGreaterThan(0);
         expect(screen.getByRole('button', { name: /new secret/i })).toBeEnabled();
         expect(screen.getByRole('link', { name: /Secrets and variables/ })).toBeInTheDocument();
+    });
+
+    it('shows each secret’s path with a copy button, and the path carries no value (radiance-flow#41)', async () => {
+        flow(base);
+        const writeText = vi.fn(() => Promise.resolve());
+        Object.assign(navigator, { clipboard: { writeText } });
+        open({ name: 'Dran', role: 'owner' });
+
+        const path = (await screen.findAllByText('org/DEPLOY_TOKEN'))[0];
+        expect(path).toBeInTheDocument();
+        await userEvent.click(screen.getAllByRole('button', { name: 'Copy path org/DEPLOY_TOKEN' })[0]);
+
+        expect(writeText).toHaveBeenCalledWith('org/DEPLOY_TOKEN');
+    });
+
+    it('maps every scope to its path', () => {
+        expect(secretPath('org', 'A')).toBe('org/A');
+        expect(secretPath('group:headscale-oidc', 'HEADPLANE_OIDC_SECRET')).toBe('group/headscale-oidc/HEADPLANE_OIDC_SECRET');
+        expect(secretPath('repo:acme/app', 'T')).toBe('repo/acme/app/T');
+        expect(secretPath('pipeline:deploy site', 'K')).toBe('pipeline/deploy site/K');
     });
 
     it('New secret opens a password field that starts empty, and saves through Secrets/PutSecret', async () => {
@@ -405,7 +425,7 @@ describe('variable groups (#29)', () => {
         // the values keep today's write-only handling
         expect(screen.getAllByText(/Hidden, write-only/).length).toBeGreaterThan(0);
         // the YAML line copies
-        await userEvent.click(screen.getByRole('button', { name: /copy/i }));
+        await userEvent.click(screen.getByRole('button', { name: /^copy$/i }));
         expect(navigator.clipboard.writeText).toHaveBeenCalledWith('groups: [smtp-hello]');
         // New secret saves into the group's scope
         await userEvent.click(screen.getByRole('button', { name: /new secret/i }));

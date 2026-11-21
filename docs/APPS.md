@@ -39,7 +39,9 @@ Radiance Flow session (or whoever runs store-vps) makes them; you never edit sto
    - `pipelines:<name glob>`: start your pipelines;
    - `secret.put:<scope>/<NAME>` (e.g. `secret.put:group:store-admin/STORE_OPERATOR_TOKEN`): save exactly that one
      secret with `Secrets/PutSecret`, for an app that mints or rotates its own credential. Exact match, never a glob; it
-     cannot delete, list or touch any other secret ([STEPS.md §6.2](STEPS.md)).
+     cannot delete, list or touch any other secret ([STEPS.md §6.2](STEPS.md));
+   - `secret.get:<path>` (e.g. `secret.get:group/headscale-oidc/*`, a trailing `*` is a prefix; the admin scope does not
+     imply it): read your own secrets by path, see "6. Read your own secrets" below.
 
    The token reaches your server without being printed (written straight into its env file or secret store). Never
    commit it, never log it, never put it on a command line.
@@ -128,3 +130,23 @@ the web app), `Put` what the code has, `Delete` your own that the code no longer
 - Tokens: SHA-256 only on Flow; the app keeps the token outside git (going forward: SOPS + Flow deploy, issue #18).
 - Handlers are idempotent (at-least-once delivery); a lost lease is retried after a backoff (10 s, 1 min, 5 min, 15 min).
 - Build and test on ribs02, never on a laptop.
+
+## 6. Read your own secrets (by path)
+An app does not get its secrets through a pipeline run: it reads them from Flow at a path, like Vault KV, on the
+mesh or the local socket (never over the public address, which answers 404). Ask the owner for a token with
+`secret.get:<path>` for exactly your paths; the owner saves the values in the web app (Secrets and variables, each secret
+shows its path with a copy button). Paths: `org/<NAME>`, `group/<group>/<NAME>`, `repo/<owner>/<repo>/<NAME>`,
+`pipeline/<name>/<NAME>`.
+
+```sh
+curl -sS -H "Authorization: Bearer $(cat /etc/myapp/flow.token)" \
+  http://100.115.18.3:50052/v1/secrets/group/headscale-oidc/HEADPLANE_OIDC_SECRET
+# {"path":"group/headscale-oidc/HEADPLANE_OIDC_SECRET","value":"...","version":1763720000000,"updated_at":1763720000000}
+curl -sS -H "Authorization: Bearer ..." http://100.115.18.3:50052/v1/secrets/group/headscale-oidc/   # names, no values
+```
+
+From systemd, without keeping the secret on disk: `ExecStartPre=radiance-flow secrets get <path> --token-file F
+--out %t/myapp/secret` (a tmpfs, mode 0600; or `--env NAME` for an `EnvironmentFile=`). 403 = the token has no `secret.get`
+for that path (admin does not count); 404 = no such secret, or you are not on the mesh; 429 = more than 60 reads a minute.
+Read at start (and again when `flow.secrets` says it changed), not per request. Every read is in Flow's audit log by
+path and token, never the value ([STEPS.md §6.3](STEPS.md)).

@@ -1779,6 +1779,7 @@ dependencies = [
  "radiance-flow-server",
  "radiance-flow-steps",
  "radiance-flow-worker",
+ "reqwest",
  "ring",
  "rusqlite",
  "serde_json",
@@ -1880,6 +1881,7 @@ dependencies = [
  "serde-saphyr",
  "serde_json",
  "tempfile",
+ "toml",
 ]
 
 [[package]]
@@ -1941,6 +1943,7 @@ dependencies = [
  "tonic-prost",
  "tower",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

@@ -329,6 +329,7 @@ async fn the_conversion_is_stored_with_strict_modes_and_no_secret_leaves() {
         runner_url: String::new(),
         github: Some(e.github.clone()),
         started: std::time::Instant::now(),
+        secret_reads: Default::default(),
     };
     let owner = Principal { app: "web".into(), name: "o".into(), scopes: vec!["admin".into()], runner: None, actor: "o".into(), ip: "local".into() };
     let a = api.github_get_app(&owner, pb::Empty {}).await.unwrap();
@@ -576,6 +577,7 @@ async fn a_refresh_rereads_installations_and_repos_from_github() {
         runner_url: String::new(),
         github: Some(e.github.clone()),
         started: std::time::Instant::now(),
+        secret_reads: Default::default(),
     };
     let owner = Principal { app: "web".into(), name: "o".into(), scopes: vec!["admin".into()], runner: None, actor: "o".into(), ip: "local".into() };
     let r = api.github_refresh(&owner, pb::Empty {}).await.unwrap();
@@ -745,6 +747,7 @@ async fn every_github_call_carries_the_required_headers_and_the_rate_limit_shows
         runner_url: String::new(),
         github: Some(e.github.clone()),
         started: std::time::Instant::now(),
+        secret_reads: Default::default(),
     };
     let owner = Principal { app: "web".into(), name: "o".into(), scopes: vec!["admin".into()], runner: None, actor: "o".into(), ip: "local".into() };
     let app = api.github_get_app(&owner, pb::Empty {}).await.unwrap();

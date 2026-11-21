@@ -17,6 +17,8 @@ pub struct Api {
     pub runner_url: String,
     pub github: Option<GitHub>,
     pub started: std::time::Instant,
+    /// Reads by path (`secret.get`), a bucket per token (radiance-flow#41).
+    pub secret_reads: crate::auth::Buckets,
 }
 
 fn spec_queue(s: Option<&pb::JobSpec>) -> String {
