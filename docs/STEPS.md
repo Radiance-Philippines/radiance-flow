@@ -283,9 +283,14 @@ in memory or on a tmpfs.
   with ONE trailing `*` (`secret.get:group/headscale-oidc/*`); a `*` anywhere else allows nothing. The admin scope does
   NOT imply it (nor does `monitor`): a read is always explicit. A path the token may not read is a 403 whether or not the
   secret exists, so a probe learns nothing; a 404 only means "inside your scope, not saved".
-- **Where.** Answered only on the mesh listener (`100.115.18.3:50052`, and only to a caller in 100.64.0.0/10 or this
-  machine) and the unix socket. The public listener (`live.radianceph.com:8443`) answers a plain 404 to the REST path and
-  to both RPCs over Connect and gRPC, before the token is even read (`serve::public_guard`, `serve::mesh_guard`).
+- **Where.** Answered only on the mesh listener (`100.115.18.3:50052`, and only to a caller whose address is in 100.64.0.0/10
+  or fd7a:115c:a1e0::/48; loopback is NOT the mesh, because a proxy on this machine looks like 127.0.0.1) and the unix
+  socket. The public listener (`live.radianceph.com:8443`) answers a plain 404 to the REST path and to both RPCs over
+  Connect and gRPC, before the token is even read (`serve::public_guard`, `serve::mesh_guard`, `serve::unix_guard`). One
+  function (`connect::method_name`) turns a path into a method name for both the guards and the router, the guard also
+  judges a decoded, slash-collapsed, lower-case copy, and the web app's Connect route refuses reads outright. Each
+  listener marks its requests (`serve::REACH`) and `GetSecretValue`/`ListSecretNames` re-check it: no mark, or a public
+  one, is a 404.
 - **Audit and rate.** Every read is audited as `secret.read` (target = the path, detail = `token <app>:<name> from <address>`,
   `local` on the socket), a refused one as `secret.read.denied`, a listing as `secret.list`; never a value. A token may
   read 60 times a minute (429 after). No value is ever in a log line, an error or the audit log.
@@ -293,7 +298,7 @@ in memory or on a tmpfs.
   a file (`--token-file`, or `$FLOW_TOKEN_FILE`), never the command line; `--url` is `http://100.115.18.3:50052`
   (default, or `$FLOW_URL`) or `unix:/run/radiance-flow/grpc.sock`. Without `--out` the value goes to stdout; `--out` writes
   it to a file created 0600 (a temp file renamed into place; a symbolic link or a directory is refused); `--env NAME`
-  writes `NAME=value` (quoted when needed, refused for a value with a line break), so with `--out` it is an
+  writes `NAME='value'` (POSIX single quotes, each quote written as `'\''`, so $, backticks and backslashes are inert; refused for a value with a line break), so with `--out` it is an
   `EnvironmentFile=`. For systemd:
 
   ```

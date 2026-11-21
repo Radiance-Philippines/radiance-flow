@@ -24,6 +24,10 @@ impl Api {
     /// for it (403, whether or not the secret exists, so a probe learns nothing), the token's read rate (429), then the
     /// value (404 when unknown). Every refused or served read is audited with the path, the token and the address.
     pub async fn secrets_get_secret_value(&self, p: &Principal, r: pb::GetSecretValueRequest) -> Result<pb::SecretValue> {
+        if !crate::serve::reach_may_read_secrets() {
+            // the listener that carried this request may not answer a secret read (defence in depth after the guard)
+            return Err(Error::NotFound("not found".into()));
+        }
         let (scope, name) = parse_secret_path(&r.path)?;
         let path = secret_path(&scope, &name);
         if let Err(e) = may_get(p, &path) {
@@ -39,6 +43,10 @@ impl Api {
     /// The names under one scope path that this token may read: names only, never a value. Only the names whose path
     /// the token's `secret.get` scopes allow are listed, so it can't learn what it may not read.
     pub async fn secrets_list_secret_names(&self, p: &Principal, r: pb::ListSecretNamesRequest) -> Result<pb::ListSecretNamesResponse> {
+        if !crate::serve::reach_may_read_secrets() {
+            // the listener that carried this request may not answer a secret read (defence in depth after the guard)
+            return Err(Error::NotFound("not found".into()));
+        }
         let scope = parse_scope_prefix(&r.prefix)?;
         let prefix = format!("{}/", scope_path(&scope));
         if !p.scopes.iter().any(|s| s.starts_with("secret.get:")) {

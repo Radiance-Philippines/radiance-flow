@@ -12,6 +12,13 @@ use radiance_flow_core::{Error, pb};
 use crate::api::Api;
 use crate::auth::{Auth, Principal};
 
+/// The one place a request path becomes a Connect method name (`Secrets/GetSecretValue`): leading slashes and every
+/// repeated `radiance.flow.v1.` prefix are dropped. The router's dispatch (`call`) and the listener guards
+/// (`serve::is_secret_read`) both use it, so a guard sees exactly the method the handler would run.
+pub fn method_name(path: &str) -> &str {
+    path.trim_start_matches('/').trim_start_matches("radiance.flow.v1.")
+}
+
 pub const MAX_BODY: usize = 4 * 1024 * 1024;
 
 pub struct ConnectError {
@@ -99,7 +106,7 @@ async fn handle_inner(
     peer: Option<SocketAddr>,
     body: &Bytes,
 ) -> Result<Response, ConnectError> {
-    let method = path.trim_start_matches('/').trim_start_matches("radiance.flow.v1.");
+    let method = method_name(path);
     let ip = peer.map_or_else(|| "local".to_string(), |c| c.ip().to_string());
     let p: Principal = if method == "Work/Register" {
         Principal { app: String::new(), name: String::new(), scopes: Vec::new(), runner: None, actor: String::new(), ip }
@@ -125,7 +132,7 @@ async fn call(api: &Arc<Api>, path: &str, headers: &HeaderMap, p: Principal, bod
     if body.len() > MAX_BODY {
         return Err(bad("resource_exhausted", StatusCode::PAYLOAD_TOO_LARGE, "body over 4 MB"));
     }
-    let method = path.trim_start_matches('/').trim_start_matches("radiance.flow.v1.");
+    let method = method_name(path);
     let body = body.as_ref();
     let api = api.as_ref();
     table!(api, p, method, body, json;
@@ -222,7 +229,7 @@ pub fn too_large() -> Response {
 }
 
 /// Percent-decoding for the path of `GET /v1/secrets/<path>` (a pipeline name may hold a space).
-fn percent_decode(s: &str) -> Option<String> {
+pub fn percent_decode(s: &str) -> Option<String> {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;

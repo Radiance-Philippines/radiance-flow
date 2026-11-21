@@ -23,7 +23,7 @@ async fn start() -> (SocketAddr, tempfile::TempDir) {
 }
 
 async fn start_engine() -> (SocketAddr, tempfile::TempDir, Arc<Engine>) {
-    start_guarded(|r| r).await
+    start_guarded(serve::unix_guard).await
 }
 
 /// As `start_engine`, with the router wrapped the way a listener is (`serve::public_guard` for the public one).
@@ -420,14 +420,119 @@ async fn the_public_listener_answers_404_to_every_way_of_reading_a_secret() {
 async fn the_mesh_listener_answers_the_mesh_and_this_machine_only() {
     use std::net::IpAddr;
     let on = |s: &str| serve::on_mesh(s.parse::<IpAddr>().unwrap());
-    assert!(on("100.64.0.1") && on("100.115.18.3") && on("100.127.255.254") && on("127.0.0.1") && on("::1") && on("fd7a:115c:a1e0::1"));
+    assert!(on("100.64.0.1") && on("100.115.18.3") && on("100.127.255.254") && on("fd7a:115c:a1e0::1") && on("::ffff:100.64.0.2"));
+    // loopback is NOT the mesh: a proxy on this machine looks like 127.0.0.1 whoever it forwards for
+    assert!(!on("127.0.0.1") && !on("::1") && !on("::ffff:127.0.0.1"));
     assert!(!on("100.63.255.255") && !on("100.128.0.1") && !on("8.8.8.8") && !on("192.168.1.5") && !on("2001:db8::1") && !on("::ffff:8.8.8.8"));
-    assert!(on("::ffff:100.64.0.2"));
-    // a loopback caller (this machine) is let through the guard; the read itself still needs the scope
+    // a request from loopback through the mesh listener (what a local proxy of public traffic is) is refused
     let (addr, _dir, _e) = start_guarded(serve::mesh_guard).await;
     seed(addr).await;
-    assert_eq!(rest(addr, HP, READER).await.0, 200);
-    assert_eq!(rest(addr, HP, ADMIN).await.0, 403);
+    assert_eq!(rest(addr, HP, READER).await.0, 404);
+    assert_eq!(call(addr, "GetSecretValue", READER, &format!(r#"{{"path":"{HP}"}}"#)).await.0, 404);
+    // ...while ordinary calls on it still work
+    assert_eq!(call(addr, "ListSecrets", STAFF, r#"{"scope":"org"}"#).await.0, 200);
+}
+
+/// The guards in isolation, with the caller's address put in by hand: the mesh address is answered, loopback and the
+/// internet are not on the mesh listener, nobody on the public one, and the unix socket (no address) always.
+#[tokio::test]
+async fn the_guards_decide_by_listener_and_address() {
+    use tower::ServiceExt;
+    let stub = || axum::Router::new().fallback(|| async { "inner" });
+    let status = |g: fn(axum::Router) -> axum::Router, peer: Option<&str>, path: &str| {
+        let router = g(stub());
+        let mut req = axum::http::Request::builder().uri(path).body(axum::body::Body::empty()).unwrap();
+        if let Some(p) = peer {
+            req.extensions_mut().insert(axum::extract::ConnectInfo(format!("{p}:5555").parse::<SocketAddr>().unwrap()));
+        }
+        async move { router.oneshot(req).await.unwrap().status().as_u16() }
+    };
+    let rest_path = format!("/v1/secrets/{HP}");
+    let rpc = "/radiance.flow.v1.Secrets/GetSecretValue";
+    for path in [rest_path.as_str(), rpc] {
+        assert_eq!(status(serve::mesh_guard, Some("100.64.0.5"), path).await, 200, "mesh {path}");
+        assert_eq!(status(serve::mesh_guard, Some("127.0.0.1"), path).await, 404, "loopback {path}");
+        assert_eq!(status(serve::mesh_guard, Some("8.8.8.8"), path).await, 404, "internet {path}");
+        assert_eq!(status(serve::mesh_guard, None, path).await, 404, "no address {path}");
+        assert_eq!(status(serve::public_guard, Some("100.64.0.5"), path).await, 404, "public {path}");
+        assert_eq!(status(serve::public_guard, Some("127.0.0.1"), path).await, 404, "public proxy {path}");
+        assert_eq!(status(serve::unix_guard, None, path).await, 200, "unix {path}");
+    }
+    // everything else is untouched on every listener
+    for g in [serve::public_guard, serve::mesh_guard, serve::unix_guard] {
+        assert_eq!(status(g, Some("8.8.8.8"), "/radiance.flow.v1.Secrets/ListSecrets").await, 200);
+        assert_eq!(status(g, Some("8.8.8.8"), "/_flow/health").await, 200);
+    }
+}
+
+/// Every spelling of the read that the router could still dispatch, or that a proxy might normalise into one.
+#[tokio::test]
+async fn odd_spellings_of_a_secret_read_never_get_past_the_public_guard() {
+    use tower::ServiceExt;
+    let shapes = [
+        "/radiance.flow.v1.Secrets/GetSecretValue",
+        "/Secrets/GetSecretValue",
+        "/radiance.flow.v1.radiance.flow.v1.Secrets/GetSecretValue",
+        "/radiance.flow.v1.radiance.flow.v1.radiance.flow.v1.Secrets/ListSecretNames",
+        "//Secrets/GetSecretValue",
+        "///radiance.flow.v1.Secrets/GetSecretValue",
+        "/radiance.flow.v1.Secrets%2FGetSecretValue",
+        "/radiance.flow.v1.Secrets%2fListSecretNames",
+        "/radiance.flow.v1.Secrets%252FGetSecretValue",
+        "/%53ecrets/GetSecretValue",
+        "/radiance.flow.v1.SECRETS/GETSECRETVALUE",
+        "/radiance.flow.v1.secrets/getsecretvalue",
+        "/radiance.flow.v1.Secrets%5CGetSecretValue",
+        "/v1/secrets",
+        "/v1/secrets/",
+        "/v1/secrets/group/headscale-oidc/",
+        "/v1//secrets/x",
+        "/v1%2Fsecrets/x",
+        "/%76%31/secrets/x",
+        "/V1/SECRETS/x",
+    ];
+    for path in shapes {
+        assert!(serve::is_secret_read(path), "{path} must count as a secret read");
+        let router = serve::public_guard(axum::Router::new().fallback(|| async { "inner" }));
+        let req = axum::http::Request::builder().uri(path).body(axum::body::Body::empty()).unwrap();
+        assert_eq!(router.oneshot(req).await.unwrap().status().as_u16(), 404, "{path}");
+    }
+    for path in ["/radiance.flow.v1.Secrets/ListSecrets", "/radiance.flow.v1.Secrets/PutSecret", "/_flow/health", "/ws", "/hooks/abc", "/v1/other"] {
+        assert!(!serve::is_secret_read(path), "{path} is not a secret read");
+    }
+    // the router itself and the guard agree on the method: one function names it
+    assert_eq!(radiance_flow_server::connect::method_name("//radiance.flow.v1.radiance.flow.v1.Secrets/GetSecretValue"), "Secrets/GetSecretValue");
+}
+
+/// A request that somehow got past the path guard on a listener that may not read secrets is still refused inside
+/// the API (it checks which listener carried the request, not the path).
+fn force_public(inner: axum::Router) -> axum::Router {
+    use tower::ServiceExt;
+    axum::Router::new().fallback_service(tower::service_fn(move |req: axum::http::Request<axum::body::Body>| {
+        let inner = inner.clone();
+        async move { Ok::<_, std::convert::Infallible>(serve::REACH.scope(serve::Reach::Public, inner.oneshot(req)).await.unwrap()) }
+    }))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_api_refuses_a_read_that_came_in_on_the_wrong_listener() {
+    let (addr, _dir, _e) = start_guarded(force_public).await;
+    seed(addr).await;
+    // no path guard here, but the request is marked public: every way of asking is refused with the right token
+    let (st, body) = rest(addr, HP, READER).await;
+    assert_eq!((st, body.contains(NEEDLE)), (404, false));
+    assert_eq!(rest(addr, "group/headscale-oidc/", READER).await.0, 404);
+    let (st, body) = call(addr, "GetSecretValue", READER, &format!(r#"{{"path":"{HP}"}}"#)).await;
+    assert_eq!((st, body.contains(NEEDLE)), (404, false));
+    assert_eq!(call(addr, "ListSecretNames", READER, r#"{"prefix":"group/headscale-oidc/"}"#).await.0, 404);
+    let ch = tonic::transport::Endpoint::from_shared(format!("http://{addr}")).unwrap().connect().await.unwrap();
+    let mut r = tonic::Request::new(pb::GetSecretValueRequest { path: HP.into() });
+    r.metadata_mut().insert("authorization", MetadataValue::try_from(format!("Bearer {READER}")).unwrap());
+    assert_eq!(pb::secrets_client::SecretsClient::new(ch).get_secret_value(r).await.unwrap_err().code(), tonic::Code::NotFound);
+    // an unmarked request (no listener wrapper at all) is refused too: unset means no
+    let (addr2, _d2, _e2) = start_guarded(|r| r).await;
+    seed(addr2).await;
+    assert_eq!(rest(addr2, HP, READER).await.0, 404);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

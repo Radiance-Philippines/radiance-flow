@@ -59,18 +59,13 @@ fn valid_env_name(n: &str) -> bool {
     !n.is_empty() && c.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && c.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// `NAME=value`, double-quoted with `\\` and `\"` escapes when the value holds anything systemd's EnvironmentFile or a
-/// shell would treat specially. A value with a line break can't be one line: refused, nothing written.
+/// `NAME='value'` in POSIX single quotes, each `'` in the value written as `'\''`: sourced by a shell, `$(...)`,
+/// backticks, `$VAR`, `\` and `"` stay plain text. A value with a line break can't be one line: refused, nothing written.
 pub fn env_line(name: &str, value: &str) -> Result<String, String> {
     if value.contains(['\n', '\r']) {
-        return Err("the value has a line break: it cannot be written as NAME=value (use --out without --env)".into());
+        return Err("the value has a line break: it cannot be written as NAME='value' (use --out without --env)".into());
     }
-    let plain = !value.is_empty() && value.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '~' | ':' | '/' | '+' | '=' | '@' | '%' | '-' | ','));
-    if plain {
-        Ok(format!("{name}={value}"))
-    } else {
-        Ok(format!("{name}=\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\"")))
-    }
+    Ok(format!("{name}='{}'", value.replace('\'', "'\\''")))
 }
 
 /// Writes `data` to `file` with mode 0600: a new file next to it, then a rename over it, so a half-written secret is
@@ -184,11 +179,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn env_lines_are_one_line_and_quoted_when_needed() {
-        assert_eq!(env_line("A", "abc-123").unwrap(), "A=abc-123");
-        assert_eq!(env_line("A", "a b\"c\\d").unwrap(), "A=\"a b\\\"c\\\\d\"");
-        assert_eq!(env_line("A", "").unwrap(), "A=\"\"");
-        assert!(env_line("A", "x\ny").is_err());
+    fn env_lines_are_single_quoted_so_nothing_in_the_value_is_live() {
+        assert_eq!(env_line("A", "abc-123").unwrap(), "A='abc-123'");
+        assert_eq!(env_line("A", "").unwrap(), "A=''");
+        assert_eq!(env_line("A", "it's").unwrap(), "A='it'\\''s'");
+        for v in ["$(id)", "`id`", "a'b", "a\"b", "a\\b", "$HOME ${X}", "'; rm -rf /; '", "\\'"] {
+            let line = env_line("A", v).unwrap();
+            let body = line.strip_prefix("A='").unwrap().strip_suffix('\'').unwrap();
+            // read back the way a shell reads it: the value returns exactly, and no bare quote is left
+            assert_eq!(body.replace("'\\''", "'"), v, "{line}");
+            assert!(!body.replace("'\\''", "").contains('\''), "{line}");
+        }
+        for v in ["x\ny", "x\ry", "\n", "$(id)\n`id`"] {
+            assert!(env_line("A", v).is_err());
+        }
         assert!(valid_env_name("HEADPLANE_OIDC_SECRET") && !valid_env_name("1A") && !valid_env_name("A-B") && !valid_env_name(""));
     }
 

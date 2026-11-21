@@ -160,6 +160,10 @@ async fn web_file(State(app): State<App>, headers: HeaderMap, uri: Uri) -> Respo
 /// The app's API calls: a bearer token works as anywhere; otherwise the session cookie plus `X-Flow-CSRF: 1`.
 async fn web_connect(State(app): State<App>, uri: Uri, headers: HeaderMap, Peer(peer): Peer, body: Bytes) -> Response {
     let Some(w) = web_of(&app) else { return StatusCode::NOT_FOUND.into_response() };
+    // the web app never carries a secret read, with a session or a token (radiance-flow#41)
+    if is_secret_read(uri.path()) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     if headers.contains_key(header::AUTHORIZATION) || uri.path().ends_with("/Work/Register") {
         return crate::connect::handle(Arc::clone(&app.api), Arc::clone(&app.auth), uri.path().to_string(), headers, peer, body).await;
     }
@@ -216,43 +220,100 @@ pub fn web_router(app: App) -> Router {
 
 // ---- Secrets by path: mesh and unix socket only (radiance-flow#41) ---------------------------------------------------
 
-/// Whether a request path asks for a secret's value or names: the REST read, and the two RPCs over Connect or gRPC
-/// (which share one path; the `radiance.flow.v1.` prefix is optional for Connect).
-pub fn is_secret_read(path: &str) -> bool {
-    let p = path.trim_start_matches('/');
-    let p = p.strip_prefix("radiance.flow.v1.").unwrap_or(p);
-    p == "v1/secrets" || p.starts_with("v1/secrets/") || p == "Secrets/GetSecretValue" || p == "Secrets/ListSecretNames"
+/// Which listener a request came in on, as far as secret reads care (radiance-flow#41). Set by the listener wrapper
+/// (`unix_guard`, `mesh_guard`, `public_guard`) around everything it serves; `Api` re-checks it before it answers a
+/// read, so a request that got past the path guard still needs a listener that may answer it. Unset = refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reach {
+    /// The local unix socket.
+    Unix,
+    /// The mesh listener, and the caller's address is in the mesh.
+    Mesh,
+    /// Anything else: the public listener, or a mesh-listener caller outside the mesh (a proxy on this machine).
+    Public,
 }
 
-/// The headscale mesh (100.64.0.0/10, fd7a:115c:a1e0::/48) or this machine.
+tokio::task_local! {
+    pub static REACH: Reach;
+}
+
+/// Whether the request being served may read secrets: only the unix socket and a real mesh caller.
+pub fn reach_may_read_secrets() -> bool {
+    REACH.try_with(|r| matches!(r, Reach::Unix | Reach::Mesh)).unwrap_or(false)
+}
+
+/// Whether a request path asks for a secret's value or names: the REST read, and the two RPCs over Connect or gRPC.
+/// Judged twice, on the path as the router will use it (`connect::method_name`) and on a normalised copy (percent
+/// escapes decoded, repeated slashes collapsed, lower case), so an odd spelling is refused rather than let through.
+pub fn is_secret_read(path: &str) -> bool {
+    fn hit(path: &str, lower: bool) -> bool {
+        let p = crate::connect::method_name(path);
+        let (get, list) = if lower { ("secrets/getsecretvalue", "secrets/listsecretnames") } else { ("Secrets/GetSecretValue", "Secrets/ListSecretNames") };
+        p == "v1/secrets" || p.starts_with("v1/secrets/") || p == get || p == list
+    }
+    if hit(path, false) {
+        return true;
+    }
+    let mut decoded = path.to_string();
+    // decode up to three times: %252F is still a slash to a careless proxy
+    for _ in 0..3 {
+        let next = crate::connect::percent_decode(&decoded).unwrap_or_else(|| decoded.clone());
+        if next == decoded {
+            break;
+        }
+        decoded = next;
+    }
+    let decoded = decoded.replace('\\', "/");
+    let mut flat = String::with_capacity(decoded.len());
+    for c in decoded.chars() {
+        if c == '/' && flat.ends_with('/') {
+            continue;
+        }
+        flat.push(c.to_ascii_lowercase());
+    }
+    hit(&decoded, false) || hit(&flat, true)
+}
+
+/// The headscale mesh (100.64.0.0/10, fd7a:115c:a1e0::/48). Loopback is NOT the mesh: a proxy on this machine
+/// (the web app's pass-through, a tunnel) shows up as 127.0.0.1 whatever the real caller is.
 pub fn on_mesh(ip: std::net::IpAddr) -> bool {
     match ip.to_canonical() {
-        std::net::IpAddr::V4(v4) => v4.is_loopback() || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xC0) == 64),
-        std::net::IpAddr::V6(v6) => v6.is_loopback() || v6.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0],
+        std::net::IpAddr::V4(v4) => v4.octets()[0] == 100 && (v4.octets()[1] & 0xC0) == 64,
+        std::net::IpAddr::V6(v6) => v6.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0],
     }
 }
 
 /// The public listener: any request for a secret's value or names is a plain 404, as if the route did not exist,
 /// whatever token it carries (the decision comes before the token is even read).
 pub fn public_guard(inner: Router) -> Router {
-    guard(inner, false)
+    guard(inner, Reach::Public)
 }
 
-/// The tailnet listener: secret reads are answered only to a caller on the mesh (or this machine).
+/// The tailnet listener: secret reads are answered only to a caller whose address is in the mesh; loopback and
+/// everything else is treated as public.
 pub fn mesh_guard(inner: Router) -> Router {
-    guard(inner, true)
+    guard(inner, Reach::Mesh)
 }
 
-fn guard(inner: Router, allow_mesh: bool) -> Router {
+/// The unix socket: reads are answered (the socket's file mode is the access control).
+pub fn unix_guard(inner: Router) -> Router {
+    guard(inner, Reach::Unix)
+}
+
+fn guard(inner: Router, listener: Reach) -> Router {
     Router::new().fallback_service(tower::service_fn(move |req: Request<Body>| {
-        let peer_ok = req.extensions().get::<ConnectInfo<SocketAddr>>().is_some_and(|c| on_mesh(c.0.ip()));
-        let refuse = is_secret_read(req.uri().path()) && !(allow_mesh && peer_ok);
+        let reach = match listener {
+            Reach::Mesh if req.extensions().get::<ConnectInfo<SocketAddr>>().is_some_and(|c| on_mesh(c.0.ip())) => Reach::Mesh,
+            Reach::Mesh => Reach::Public,
+            other => other,
+        };
+        let refuse = reach == Reach::Public && is_secret_read(req.uri().path());
         let inner = inner.clone();
         async move {
             if refuse {
                 return Ok::<Response, Infallible>(StatusCode::NOT_FOUND.into_response());
             }
-            Ok(inner.oneshot(req).await.unwrap_or_else(|e| match e {}))
+            Ok(REACH.scope(reach, inner.oneshot(req)).await.unwrap_or_else(|e| match e {}))
         }
     }))
 }

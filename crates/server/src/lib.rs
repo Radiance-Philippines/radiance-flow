@@ -137,7 +137,7 @@ pub async fn run(config: &Path) -> Result<(), String> {
     let inner = serve::http_router(built.app.clone(), None);
     let mut tasks = tokio::task::JoinSet::new();
     if let Some(sock) = built.flow.unix_socket.clone() {
-        let r = serve::split(Some(grpc.clone()), inner.clone());
+        let r = serve::unix_guard(serve::split(Some(grpc.clone()), inner.clone()));
         let mode = built.flow.socket_mode;
         tasks.spawn(async move { serve::serve_unix(&sock, mode, r).await });
     }
