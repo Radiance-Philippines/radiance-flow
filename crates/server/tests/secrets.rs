@@ -14,6 +14,8 @@ const STAFF: &str = "ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
 const APP: &str = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
 const NEEDLE: &str = "needle-value-42";
 const STORE: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+const READER: &str = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+const EXACT: &str = "1111111111111111111111111111111111111111111111111111111111111111";
 
 async fn start() -> (SocketAddr, tempfile::TempDir) {
     let (addr, dir, _) = start_engine().await;
@@ -21,6 +23,11 @@ async fn start() -> (SocketAddr, tempfile::TempDir) {
 }
 
 async fn start_engine() -> (SocketAddr, tempfile::TempDir, Arc<Engine>) {
+    start_guarded(|r| r).await
+}
+
+/// As `start_engine`, with the router wrapped the way a listener is (`serve::public_guard` for the public one).
+async fn start_guarded(wrap: fn(axum::Router) -> axum::Router) -> (SocketAddr, tempfile::TempDir, Arc<Engine>) {
     let dir = tempfile::tempdir().unwrap();
     let flow: FlowToml = toml::from_str(&format!("db = \"{}\"\n", dir.path().join("flow.sqlite").display())).unwrap();
     let t = |app: &str, tok: &str, scopes: &[&str]| TokenEntry {
@@ -36,6 +43,8 @@ async fn start_engine() -> (SocketAddr, tempfile::TempDir, Arc<Engine>) {
             t("staff", STAFF, &["monitor"]),
             t("app", APP, &["dispatch:x*"]),
             // one secret, written in another case; and a glob, which must allow nothing
+            t("reader", READER, &["secret.get:group/headscale-oidc/*"]),
+            t("exact", EXACT, &["secret.get:org/deploy_key"]),
             t("store", STORE, &["dispatch:store*", "secret.put:group:store-admin/store_operator_token", "secret.put:group:loose/*"]),
         ],
         ticket: vec![],
@@ -43,7 +52,7 @@ async fn start_engine() -> (SocketAddr, tempfile::TempDir, Arc<Engine>) {
     let engine = Engine::open(Config { db: dir.path().join("flow.sqlite"), secret_key: Some(SecretKey::from_bytes([3; 32])), ..Config::default() }).unwrap();
     let built = build(flow, &apps, Arc::clone(&engine)).await.unwrap();
     engine.start();
-    let router = serve::split(Some(serve::grpc_router(&built.app)), serve::http_router(built.app.clone(), built.compat.clone()));
+    let router = wrap(serve::split(Some(serve::grpc_router(&built.app)), serve::http_router(built.app.clone(), built.compat.clone())));
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(l, router.into_make_service_with_connect_info::<SocketAddr>()).await });
@@ -235,4 +244,260 @@ async fn a_secret_put_scope_saves_exactly_one_secret_and_every_change_is_an_even
     }
     assert_eq!(serde_json::from_slice::<serde_json::Value>(&evs[0].payload).unwrap()["by"], "store:store");
     assert_eq!(serde_json::from_slice::<serde_json::Value>(&evs[0].payload).unwrap()["name"], "STORE_OPERATOR_TOKEN");
+}
+
+// ---- Secrets by path (radiance-flow#41) --------------------------------------------------------------------------
+
+const HP: &str = "group/headscale-oidc/HEADPLANE_OIDC_SECRET";
+const HS: &str = "group/headscale-oidc/HEADSCALE_OIDC_SECRET";
+
+async fn rest(addr: SocketAddr, path: &str, token: &str) -> (u16, String) {
+    let r = reqwest::Client::new().get(format!("http://{addr}/v1/secrets/{path}")).bearer_auth(token).send().await.unwrap();
+    (r.status().as_u16(), r.text().await.unwrap())
+}
+
+async fn audit(addr: SocketAddr, want: &str) -> String {
+    for _ in 0..40 {
+        let r = reqwest::Client::new()
+            .post(format!("http://{addr}/radiance.flow.v1.Admin/Audit"))
+            .bearer_auth(ADMIN)
+            .header("Content-Type", "application/json")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        let text = r.text().await.unwrap();
+        if text.contains(want) {
+            return text;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("the audit log never had {want}");
+}
+
+/// The groups, four secrets, and a variable that must never be read through a path.
+async fn seed(addr: SocketAddr) {
+    for g in ["headscale-oidc", "other"] {
+        assert_eq!(call(addr, "PutGroup", ADMIN, &format!(r#"{{"name":"{g}"}}"#)).await.0, 200);
+    }
+    for (scope, name, value) in [
+        ("group:headscale-oidc", "HEADPLANE_OIDC_SECRET", NEEDLE),
+        ("group:headscale-oidc", "HEADSCALE_OIDC_SECRET", "second-value-77"),
+        ("group:other", "HEADPLANE_OIDC_SECRET", "other-value-88"),
+        ("org", "DEPLOY_KEY", "deploy-value-99"),
+    ] {
+        let b = format!(r#"{{"scope":"{scope}","name":"{name}","value":"{value}"}}"#);
+        assert_eq!(call(addr, "PutSecret", ADMIN, &b).await.0, 200);
+    }
+    assert_eq!(call(addr, "PutVariable", ADMIN, r#"{"scope":"group:headscale-oidc","name":"PLAIN","value":"plain"}"#).await.0, 200);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_token_reads_exactly_the_paths_its_secret_get_scope_names() {
+    let (addr, _dir, _e) = start_engine().await;
+    seed(addr).await;
+    // allowed path (prefix glob): the value, version and times, as plain JSON
+    let (st, body) = rest(addr, HP, READER).await;
+    assert_eq!(st, 200, "{body}");
+    let j: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!((j["path"].as_str(), j["value"].as_str()), (Some(HP), Some(NEEDLE)));
+    assert!(j["version"].as_i64().unwrap() > 0 && j["updated_at"].as_i64().unwrap() > 0, "{body}");
+    // the second name under the same prefix, and the name in lower case (names compare in capitals)
+    assert!(rest(addr, HS, READER).await.1.contains("second-value-77"));
+    let (st, body) = rest(addr, "group/headscale-oidc/headplane_oidc_secret", READER).await;
+    assert!(st == 200 && body.contains(HP), "{body}");
+    // a wrong path: another group with the same name, another scope, the org
+    for path in ["group/other/HEADPLANE_OIDC_SECRET", "org/DEPLOY_KEY", "group/headscale-oidc-x/A", "repo/acme/app/T"] {
+        let (st, body) = rest(addr, path, READER).await;
+        assert_eq!(st, 403, "{path}: {body}");
+        assert!(!body.contains("other-value-88") && !body.contains("deploy-value-99"), "{body}");
+    }
+    // 403 also for a path that does not exist (a probe learns nothing); 404 only inside the allowed prefix
+    assert_eq!(rest(addr, "group/nope/A", READER).await.0, 403);
+    assert_eq!(rest(addr, "group/headscale-oidc/MISSING", READER).await.0, 404);
+    // an exact scope reads that one path (any case) and nothing near it
+    assert!(rest(addr, "org/deploy_key", EXACT).await.1.contains("deploy-value-99"));
+    assert_eq!(rest(addr, "org/DEPLOY_KEY2", EXACT).await.0, 403);
+    assert_eq!(rest(addr, HP, EXACT).await.0, 403);
+    // admin does NOT imply it, nor does monitor, nor an app token without the scope
+    for token in [ADMIN, STAFF, APP, STORE] {
+        let (st, body) = rest(addr, HP, token).await;
+        assert_eq!(st, 403, "{body}");
+        assert!(!body.contains(NEEDLE));
+    }
+    // no token / an unknown token
+    assert_eq!(rest(addr, HP, "nope").await.0, 401);
+    assert_eq!(reqwest::Client::new().get(format!("http://{addr}/v1/secrets/{HP}")).send().await.unwrap().status().as_u16(), 401);
+    // malformed paths are 400, never guessed
+    for path in ["group/headscale-oidc", "group//A", "nope/x/A", "group/headscale-oidc/1BAD", "group/headscale-oidc/A/B"] {
+        assert_eq!(rest(addr, path, READER).await.0, 400, "{path}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn names_are_listed_by_prefix_without_values_and_only_the_readable_ones() {
+    let (addr, _dir, _e) = start_engine().await;
+    seed(addr).await;
+    let (st, body) = rest(addr, "group/headscale-oidc/", READER).await;
+    assert_eq!(st, 200, "{body}");
+    let j: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(j["prefix"], "group/headscale-oidc/");
+    assert_eq!(j["names"], serde_json::json!(["HEADPLANE_OIDC_SECRET", "HEADSCALE_OIDC_SECRET"]), "{body}");
+    assert_eq!(j["paths"], serde_json::json!([HP, HS]));
+    assert!(!body.contains(NEEDLE) && !body.contains("second-value-77") && !body.contains("PLAIN"), "{body}");
+    // a token only sees the names its scopes allow: the exact one gets its one name in the org, nothing elsewhere
+    let (st, body) = rest(addr, "org/", EXACT).await;
+    assert!(st == 200 && body.contains(r#""names":["DEPLOY_KEY"]"#), "{body}");
+    let (st, body) = rest(addr, "group/headscale-oidc/", EXACT).await;
+    assert!(st == 200 && body.contains(r#""names":[]"#), "{body}");
+    // admin and staff, with no secret.get, may not list either; a bad prefix is a 400
+    for token in [ADMIN, STAFF, APP] {
+        assert_eq!(rest(addr, "group/headscale-oidc/", token).await.0, 403);
+    }
+    assert_eq!(rest(addr, "group/", READER).await.0, 400);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_rpc_answers_the_same_over_connect_json_and_grpc() {
+    let (addr, _dir, _e) = start_engine().await;
+    seed(addr).await;
+    let body = format!(r#"{{"path":"{HP}"}}"#);
+    let (st, text) = call(addr, "GetSecretValue", READER, &body).await;
+    assert!(st == 200 && text.contains(NEEDLE) && text.contains(HP), "{text}");
+    assert_eq!(call(addr, "GetSecretValue", ADMIN, &body).await.0, 403);
+    assert_eq!(call(addr, "GetSecretValue", READER, r#"{"path":"group/other/HEADPLANE_OIDC_SECRET"}"#).await.0, 403);
+    assert_eq!(call(addr, "GetSecretValue", READER, r#"{"path":"nope"}"#).await.0, 400);
+    let (st, text) = call(addr, "ListSecretNames", READER, r#"{"prefix":"group/headscale-oidc/"}"#).await;
+    assert!(st == 200 && text.contains("HEADSCALE_OIDC_SECRET") && !text.contains(NEEDLE), "{text}");
+    // gRPC
+    let ch = tonic::transport::Endpoint::from_shared(format!("http://{addr}")).unwrap().connect().await.unwrap();
+    let mut c = pb::secrets_client::SecretsClient::new(ch);
+    let with = |token: &str| {
+        let mut r = tonic::Request::new(pb::GetSecretValueRequest { path: HP.into() });
+        r.metadata_mut().insert("authorization", MetadataValue::try_from(format!("Bearer {token}")).unwrap());
+        r
+    };
+    let v = c.get_secret_value(with(READER)).await.unwrap().into_inner();
+    assert_eq!((v.path.as_str(), v.value.as_str()), (HP, NEEDLE));
+    assert!(v.version > 0);
+    assert_eq!(c.get_secret_value(with(ADMIN)).await.unwrap_err().code(), tonic::Code::PermissionDenied);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_public_listener_answers_404_to_every_way_of_reading_a_secret() {
+    let (addr, _dir, _e) = start_guarded(serve::public_guard).await;
+    // saving and listing still work there; reading a value does not, even with the right token
+    assert_eq!(call(addr, "PutGroup", ADMIN, r#"{"name":"headscale-oidc"}"#).await.0, 200);
+    let put = format!(r#"{{"scope":"group:headscale-oidc","name":"HEADPLANE_OIDC_SECRET","value":"{NEEDLE}"}}"#);
+    assert_eq!(call(addr, "PutSecret", ADMIN, &put).await.0, 200);
+    assert_eq!(call(addr, "ListSecrets", STAFF, r#"{"scope":"group:headscale-oidc"}"#).await.0, 200);
+    for (path, body) in [("Secrets/GetSecretValue", format!(r#"{{"path":"{HP}"}}"#)), ("Secrets/ListSecretNames", r#"{"prefix":"group/headscale-oidc/"}"#.into())] {
+        for prefix in ["radiance.flow.v1.", ""] {
+            let r = reqwest::Client::new()
+                .post(format!("http://{addr}/{prefix}{path}"))
+                .bearer_auth(READER)
+                .header("Content-Type", "application/json")
+                .body(body.clone())
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status().as_u16(), 404, "{prefix}{path}");
+            assert!(!r.text().await.unwrap().contains(NEEDLE));
+        }
+    }
+    for p in [HP, "group/headscale-oidc/", "x"] {
+        let (st, body) = rest(addr, p, READER).await;
+        assert_eq!((st, body.contains(NEEDLE)), (404, false), "{p}");
+    }
+    // and over gRPC
+    let ch = tonic::transport::Endpoint::from_shared(format!("http://{addr}")).unwrap().connect().await.unwrap();
+    let mut r = tonic::Request::new(pb::GetSecretValueRequest { path: HP.into() });
+    r.metadata_mut().insert("authorization", MetadataValue::try_from(format!("Bearer {READER}")).unwrap());
+    assert!(pb::secrets_client::SecretsClient::new(ch).get_secret_value(r).await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_mesh_listener_answers_the_mesh_and_this_machine_only() {
+    use std::net::IpAddr;
+    let on = |s: &str| serve::on_mesh(s.parse::<IpAddr>().unwrap());
+    assert!(on("100.64.0.1") && on("100.115.18.3") && on("100.127.255.254") && on("127.0.0.1") && on("::1") && on("fd7a:115c:a1e0::1"));
+    assert!(!on("100.63.255.255") && !on("100.128.0.1") && !on("8.8.8.8") && !on("192.168.1.5") && !on("2001:db8::1") && !on("::ffff:8.8.8.8"));
+    assert!(on("::ffff:100.64.0.2"));
+    // a loopback caller (this machine) is let through the guard; the read itself still needs the scope
+    let (addr, _dir, _e) = start_guarded(serve::mesh_guard).await;
+    seed(addr).await;
+    assert_eq!(rest(addr, HP, READER).await.0, 200);
+    assert_eq!(rest(addr, HP, ADMIN).await.0, 403);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_read_is_audited_with_path_token_and_address_and_never_the_value() {
+    let (addr, _dir, _e) = start_engine().await;
+    seed(addr).await;
+    assert_eq!(rest(addr, HP, READER).await.0, 200);
+    assert_eq!(rest(addr, "group/headscale-oidc/", READER).await.0, 200);
+    assert_eq!(rest(addr, "group/other/HEADPLANE_OIDC_SECRET", READER).await.0, 403);
+    audit(addr, "secret.read.denied").await;
+    audit(addr, "secret.list").await;
+    let log = audit(addr, "\"secret.read\"").await;
+    assert!(log.contains(HP) && log.contains("reader:reader") && log.contains("127.0.0.1"), "{log}");
+    assert!(log.contains("group/other/HEADPLANE_OIDC_SECRET"), "the refused read is audited too: {log}");
+    for value in [NEEDLE, "second-value-77", "other-value-88", "deploy-value-99"] {
+        assert!(!log.contains(value), "a value reached the audit log: {value}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_token_that_reads_too_often_is_slowed_down() {
+    let (addr, _dir, _e) = start_engine().await;
+    seed(addr).await;
+    let mut last = 0;
+    for _ in 0..70 {
+        last = rest(addr, HP, READER).await.0;
+        if last != 200 {
+            break;
+        }
+    }
+    assert_eq!(last, 429);
+    // another token has its own bucket
+    assert_eq!(rest(addr, "org/DEPLOY_KEY", EXACT).await.0, 200);
+}
+
+#[derive(Clone, Default)]
+struct Sink(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Sink {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Sink {
+    type Writer = Sink;
+    fn make_writer(&'a self) -> Sink {
+        self.clone()
+    }
+}
+
+/// Everything tracing printed while secrets were saved, read, refused and listed holds no value (this test owns the
+/// process-wide subscriber in this file).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn values_never_reach_the_logs() {
+    let sink = Sink::default();
+    tracing::subscriber::set_global_default(tracing_subscriber::fmt().with_max_level(tracing::Level::TRACE).with_writer(sink.clone()).finish()).unwrap();
+    let (addr, _dir, _e) = start_engine().await;
+    seed(addr).await;
+    for (path, token) in [(HP, READER), (HS, READER), (HP, ADMIN), ("group/headscale-oidc/MISSING", READER), ("group/headscale-oidc/", READER), ("nope", READER)] {
+        rest(addr, path, token).await;
+    }
+    call(addr, "GetSecretValue", READER, &format!(r#"{{"path":"{HP}"}}"#)).await;
+    audit(addr, "secret.read").await;
+    let logged = String::from_utf8_lossy(&sink.0.lock().unwrap()).to_string();
+    for value in [NEEDLE, "second-value-77", "other-value-88", "deploy-value-99"] {
+        assert!(!logged.contains(value), "a value reached the tracing output: {value}");
+    }
 }

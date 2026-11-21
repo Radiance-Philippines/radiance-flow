@@ -180,6 +180,58 @@ pub fn normalize_scope(scope: &str) -> Result<String> {
     Err(bad())
 }
 
+const PATH_FORMS: &str = "a path is `group/<group>/<NAME>`, `org/<NAME>`, `repo/<owner>/<repo>/<NAME>` or `pipeline/<name>/<NAME>`";
+
+/// The scope that a path's leading segments name: `org`, `group/<g>`, `repo/<owner>/<repo>`, `pipeline/<name>`.
+fn scope_of_segments(segs: &[&str]) -> Result<String> {
+    let scope = match segs {
+        ["org"] => "org".to_string(),
+        ["group", g] => format!("group:{g}"),
+        ["repo", o, r] => format!("repo:{o}/{r}"),
+        ["pipeline", p] => format!("pipeline:{p}"),
+        _ => return Err(Error::Invalid(PATH_FORMS.into())),
+    };
+    normalize_scope(&scope).map_err(|_| Error::Invalid(PATH_FORMS.into()))
+}
+
+fn clean_segments(segs: &[&str]) -> bool {
+    segs.iter().all(|s| !s.is_empty() && *s != "." && *s != "..")
+}
+
+/// A secret's path (radiance-flow#41, like Vault KV) -> `(scope, NAME)`: `group/<g>/<NAME>` is scope `group:<g>`,
+/// `org/<NAME>` is `org`, `repo/<owner>/<repo>/<NAME>` is `repo:<owner>/<repo>`, `pipeline/<name>/<NAME>` is
+/// `pipeline:<name>`. A leading slash is ignored; an empty segment, `.`/`..` or a trailing slash is malformed.
+pub fn parse_secret_path(path: &str) -> Result<(String, String)> {
+    let segs: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    if !clean_segments(&segs) {
+        return Err(Error::Invalid(PATH_FORMS.into()));
+    }
+    let (name, head) = segs.split_last().ok_or_else(|| Error::Invalid(PATH_FORMS.into()))?;
+    Ok((scope_of_segments(head)?, normalize_name(name)?))
+}
+
+/// The scope behind a list prefix such as `group/headscale-oidc/` (the trailing slash is optional here).
+pub fn parse_scope_prefix(prefix: &str) -> Result<String> {
+    let segs: Vec<&str> = prefix.trim_start_matches('/').trim_end_matches('/').split('/').collect();
+    if !clean_segments(&segs) {
+        return Err(Error::Invalid("a prefix is `group/<group>/`, `org/`, `repo/<owner>/<repo>/` or `pipeline/<name>/`".into()));
+    }
+    scope_of_segments(&segs)
+}
+
+/// A scope as a path prefix without the trailing slash: `group:x` -> `group/x`, `org` -> `org`.
+pub fn scope_path(scope: &str) -> String {
+    match scope.split_once(':') {
+        Some((kind, rest)) => format!("{kind}/{rest}"),
+        None => scope.to_string(),
+    }
+}
+
+/// The canonical path of a stored `(scope, NAME)`; the inverse of `parse_secret_path`.
+pub fn secret_path(scope: &str, name: &str) -> String {
+    format!("{}/{name}", scope_path(scope))
+}
+
 fn query_like(q: &str) -> String {
     format!("%{}%", like_escape(&q.trim().to_ascii_uppercase()))
 }
@@ -223,6 +275,38 @@ impl Engine {
             String::new()
         };
         Ok(pb::ListSecretsResponse { secrets: rows, page: Some(pb::PageInfo { next, total }), store_ready: self.secrets_ready() })
+    }
+
+    /// One secret's value (radiance-flow#41). The caller has already checked the token's `secret.get` scope. The value
+    /// leaves only in the return value: nothing here logs it, and the audit entry is the caller's (path, never value).
+    /// `(value, updated_at)`; NotFound when the scope has no such name.
+    pub async fn get_secret_value(self: &Arc<Self>, scope: &str, name: &str) -> Result<(String, i64)> {
+        let scope = normalize_scope(scope)?;
+        let name = normalize_name(name)?;
+        let key = self.cfg.secret_key.as_ref().ok_or_else(|| Error::Unavailable(NO_KEY.into()))?;
+        let (s2, n2) = (scope.clone(), name.clone());
+        let row = self
+            .store
+            .read(move |c| {
+                c.query_row("SELECT ciphertext, nonce, updated_at FROM secrets WHERE scope = ?1 AND name = ?2", params![s2, n2], |r| {
+                    Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, i64>(2)?))
+                })
+                .optional()
+            })
+            .await?;
+        let (ct, nonce, at) = row.ok_or_else(|| Error::NotFound(format!("secret {}", secret_path(&scope, &name))))?;
+        Ok((key.open(&scope, &name, &ct, &nonce)?, at))
+    }
+
+    /// Every secret name saved in one scope, sorted; names only.
+    pub async fn secret_names(self: &Arc<Self>, scope: &str) -> Result<Vec<String>> {
+        let scope = normalize_scope(scope)?;
+        self.store
+            .read(move |c| {
+                let mut st = c.prepare("SELECT name FROM secrets WHERE scope = ?1 ORDER BY name")?;
+                st.query_map(params![scope], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .await
     }
 
     pub async fn put_secret(self: &Arc<Self>, req: pb::PutSecretRequest, actor: &str) -> Result<pb::SecretEntry> {
@@ -798,6 +882,25 @@ mod tests {
 
     fn key(b: u8) -> SecretKey {
         SecretKey::from_bytes([b; 32])
+    }
+
+    #[test]
+    fn paths_map_one_to_one_to_scope_and_name() {
+        let ok = |p: &str| parse_secret_path(p).unwrap();
+        assert_eq!(ok("group/headscale-oidc/HEADPLANE_OIDC_SECRET"), ("group:headscale-oidc".into(), "HEADPLANE_OIDC_SECRET".into()));
+        assert_eq!(ok("/org/deploy_key"), ("org".into(), "DEPLOY_KEY".into()));
+        assert_eq!(ok("repo/Acme/App/token"), ("repo:acme/app".into(), "TOKEN".into()));
+        assert_eq!(ok("pipeline/deploy site/KEY"), ("pipeline:deploy site".into(), "KEY".into()));
+        for (scope, name) in [("group:g", "A"), ("org", "B"), ("repo:o/r", "C"), ("pipeline:p", "D")] {
+            assert_eq!(parse_secret_path(&secret_path(scope, name)).unwrap(), (scope.to_string(), name.to_string()));
+        }
+        assert_eq!(parse_scope_prefix("group/headscale-oidc/").unwrap(), "group:headscale-oidc");
+        assert_eq!(parse_scope_prefix("org/").unwrap(), "org");
+        // malformed: nothing guessed
+        for bad in ["", "org", "org/", "group/x", "group/x/", "group//A", "group/x/A/B", "nope/x/A", "group/../A", "group/X Y/A", "org/1A", "repo/a/A"] {
+            assert!(matches!(parse_secret_path(bad), Err(Error::Invalid(_))), "{bad} should be refused");
+        }
+        assert!(parse_scope_prefix("group/").is_err() && parse_scope_prefix("").is_err());
     }
 
     #[test]

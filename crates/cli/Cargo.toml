@@ -33,6 +33,7 @@ prost.workspace = true
 radiance-flow-events.workspace = true
 parking_lot.workspace = true
 tempfile.workspace = true
+reqwest.workspace = true
 
 [[bin]]
 name = "radiance-flow"

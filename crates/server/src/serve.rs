@@ -55,6 +55,11 @@ async fn connect_route(
     crate::connect::handle(Arc::clone(&app.api), Arc::clone(&app.auth), uri.path().to_string(), headers, peer, body).await
 }
 
+/// `GET /v1/secrets/<path>` (radiance-flow#41): a secret by path, or its names when the path ends in a slash.
+async fn secret_get_route(State(app): State<App>, uri: Uri, headers: HeaderMap, Peer(peer): Peer) -> Response {
+    crate::connect::secret_rest(Arc::clone(&app.api), Arc::clone(&app.auth), uri.path(), headers, peer).await
+}
+
 async fn hook_route(State(app): State<App>, Path(id): Path<String>, headers: HeaderMap, body: Bytes) -> Response {
     app.hooks.handle(&id, &headers, &body).await
 }
@@ -102,6 +107,7 @@ pub fn http_router(app: App, compat: Option<Router>) -> Router {
         .route("/hooks/github-app", post(github_app_hook))
         .route("/hooks/{id}", post(hook_route))
         .route("/_flow/health", get(health))
+        .route("/v1/secrets/{*path}", get(secret_get_route))
         .route("/{service}/{method}", post(connect_route))
         .layer(DefaultBodyLimit::max(crate::connect::MAX_BODY))
         .with_state(app);
@@ -206,6 +212,49 @@ pub fn web_router(app: App) -> Router {
         .fallback(get(web_file))
         .layer(DefaultBodyLimit::max(crate::connect::MAX_BODY))
         .with_state(app)
+}
+
+// ---- Secrets by path: mesh and unix socket only (radiance-flow#41) ---------------------------------------------------
+
+/// Whether a request path asks for a secret's value or names: the REST read, and the two RPCs over Connect or gRPC
+/// (which share one path; the `radiance.flow.v1.` prefix is optional for Connect).
+pub fn is_secret_read(path: &str) -> bool {
+    let p = path.trim_start_matches('/');
+    let p = p.strip_prefix("radiance.flow.v1.").unwrap_or(p);
+    p == "v1/secrets" || p.starts_with("v1/secrets/") || p == "Secrets/GetSecretValue" || p == "Secrets/ListSecretNames"
+}
+
+/// The headscale mesh (100.64.0.0/10, fd7a:115c:a1e0::/48) or this machine.
+pub fn on_mesh(ip: std::net::IpAddr) -> bool {
+    match ip.to_canonical() {
+        std::net::IpAddr::V4(v4) => v4.is_loopback() || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xC0) == 64),
+        std::net::IpAddr::V6(v6) => v6.is_loopback() || v6.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0],
+    }
+}
+
+/// The public listener: any request for a secret's value or names is a plain 404, as if the route did not exist,
+/// whatever token it carries (the decision comes before the token is even read).
+pub fn public_guard(inner: Router) -> Router {
+    guard(inner, false)
+}
+
+/// The tailnet listener: secret reads are answered only to a caller on the mesh (or this machine).
+pub fn mesh_guard(inner: Router) -> Router {
+    guard(inner, true)
+}
+
+fn guard(inner: Router, allow_mesh: bool) -> Router {
+    Router::new().fallback_service(tower::service_fn(move |req: Request<Body>| {
+        let peer_ok = req.extensions().get::<ConnectInfo<SocketAddr>>().is_some_and(|c| on_mesh(c.0.ip()));
+        let refuse = is_secret_read(req.uri().path()) && !(allow_mesh && peer_ok);
+        let inner = inner.clone();
+        async move {
+            if refuse {
+                return Ok::<Response, Infallible>(StatusCode::NOT_FOUND.into_response());
+            }
+            Ok(inner.oneshot(req).await.unwrap_or_else(|e| match e {}))
+        }
+    }))
 }
 
 pub fn grpc_router(app: &App) -> Router {

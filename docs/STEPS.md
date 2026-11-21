@@ -264,6 +264,48 @@ Store sa server", "30 days + autho refresh"), so the value never passes through 
   `posv3-config` delivers POS v3's settings. A burst of changes starts one run each; the apply step must be safe to
   repeat.
 
+### 6.3 An app reads its own secret by path (radiance-flow#41)
+Owner, 2026-11-21 ("bakit kailangan naka pipeline ang pag lagay ng secret?", "hindi ba pedeng gaya ng vault???"). A pipeline
+run is no longer the way for an app to get a secret: the app asks Flow for it at a **path**, like Vault KV, and keeps it
+in memory or on a tmpfs.
+
+- **Paths.** One per secret, mapping 1:1 to the scope and name: `org/<NAME>` is scope `org`, `group/<group>/<NAME>` is
+  `group:<group>`, `repo/<owner>/<repo>/<NAME>` is `repo:<owner>/<repo>` (lower case), `pipeline/<name>/<NAME>` is
+  `pipeline:<name>`. Names are compared in capitals (`.../headplane_oidc_secret` reads `HEADPLANE_OIDC_SECRET`). A path
+  that is none of these, or has an empty segment, `.`/`..`, or a name that is not `A-Z0-9_`, is a 400.
+- **Read.** `GET /v1/secrets/<path>` with `Authorization: Bearer <app token>` answers
+  `{"path","value","version","updated_at"}` (`version` is the save time in ms: it changes with every save). A path
+  ending in `/` (`GET /v1/secrets/group/headscale-oidc/`) lists names: `{"prefix","names","paths"}`, only the names the
+  token may read, never a value. The same as the `Secrets` RPCs `GetSecretValue` and `ListSecretNames` (gRPC, and Connect
+  JSON at `POST /radiance.flow.v1.Secrets/GetSecretValue`, whose answer is proto3 JSON: `updatedAt`, `version` as strings).
+  Responses carry `Cache-Control: no-store`.
+- **Policy.** The token scope `secret.get:<path>` in `apps.toml`: an exact path (`secret.get:org/DEPLOY_KEY`) or a prefix
+  with ONE trailing `*` (`secret.get:group/headscale-oidc/*`); a `*` anywhere else allows nothing. The admin scope does
+  NOT imply it (nor does `monitor`): a read is always explicit. A path the token may not read is a 403 whether or not the
+  secret exists, so a probe learns nothing; a 404 only means "inside your scope, not saved".
+- **Where.** Answered only on the mesh listener (`100.115.18.3:50052`, and only to a caller in 100.64.0.0/10 or this
+  machine) and the unix socket. The public listener (`live.radianceph.com:8443`) answers a plain 404 to the REST path and
+  to both RPCs over Connect and gRPC, before the token is even read (`serve::public_guard`, `serve::mesh_guard`).
+- **Audit and rate.** Every read is audited as `secret.read` (target = the path, detail = `token <app>:<name> from <address>`,
+  `local` on the socket), a refused one as `secret.read.denied`, a listing as `secret.list`; never a value. A token may
+  read 60 times a minute (429 after). No value is ever in a log line, an error or the audit log.
+- **CLI.** `radiance-flow secrets get <path> [--url U] [--token-file F] [--out FILE | --env NAME]`. The token is read from
+  a file (`--token-file`, or `$FLOW_TOKEN_FILE`), never the command line; `--url` is `http://100.115.18.3:50052`
+  (default, or `$FLOW_URL`) or `unix:/run/radiance-flow/grpc.sock`. Without `--out` the value goes to stdout; `--out` writes
+  it to a file created 0600 (a temp file renamed into place; a symbolic link or a directory is refused); `--env NAME`
+  writes `NAME=value` (quoted when needed, refused for a value with a line break), so with `--out` it is an
+  `EnvironmentFile=`. For systemd:
+
+  ```
+  [Service]
+  RuntimeDirectory=headplane
+  ExecStartPre=/usr/local/bin/radiance-flow secrets get group/headscale-oidc/HEADPLANE_OIDC_SECRET \
+      --token-file=/etc/headplane/flow.token --out=%t/headplane/oidc-secret
+  ```
+- **The web app** shows each secret's path with a copy button (Secrets and variables).
+- **First users:** Headplane and headscale OIDC client secrets (radianceph#120), group `headscale-oidc`, token scope
+  `secret.get:group/headscale-oidc/*`.
+
 ## 7. Code quality (radiance-flow#23)
 Owner, 2026-11-18 ~00:25 PHT ("code quality?" -> Checks + summary page, Coverage, Security scanning). Compiled tools on
 ribs02, no monthly cost; Flow keeps the results per repository and commit and shows them on the pull request's check run

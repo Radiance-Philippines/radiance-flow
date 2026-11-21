@@ -195,6 +195,8 @@ async fn call(api: &Arc<Api>, path: &str, headers: &HeaderMap, p: Principal, bod
         "Secrets/ListGroups" => secrets_list_groups(pb::ListGroupsRequest);
         "Secrets/PutGroup" => secrets_put_group(pb::PutGroupRequest);
         "Secrets/DeleteGroup" => secrets_delete_group(pb::GroupRef);
+        "Secrets/GetSecretValue" => secrets_get_secret_value(pb::GetSecretValueRequest);
+        "Secrets/ListSecretNames" => secrets_list_secret_names(pb::ListSecretNamesRequest);
         "Admin/PutQueue" => admin_put_queue(pb::QueueSettings);
         "Admin/CreateRegistration" => admin_create_registration(pb::CreateRegistrationRequest);
         "Admin/PutHttpsRunner" => admin_put_https_runner(pb::HttpsRunnerRequest);
@@ -217,4 +219,49 @@ async fn call(api: &Arc<Api>, path: &str, headers: &HeaderMap, p: Principal, bod
 /// A body we refuse before reading it all.
 pub fn too_large() -> Response {
     (StatusCode::PAYLOAD_TOO_LARGE, Body::empty()).into_response()
+}
+
+/// Percent-decoding for the path of `GET /v1/secrets/<path>` (a pipeline name may hold a space).
+fn percent_decode(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            let h = s.get(i + 1..i + 3)?;
+            out.push(u8::from_str_radix(h, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// `GET /v1/secrets/<path>` is `Secrets/GetSecretValue`, and `GET /v1/secrets/<prefix>/` (a trailing slash) is
+/// `Secrets/ListSecretNames` (radiance-flow#41): the same rules, the answer as plain JSON with snake_case keys
+/// (`path`, `value`, `version`, `updated_at`). The public listener never gets here (serve::public_guard answers 404).
+pub async fn secret_rest(api: Arc<Api>, auth: Arc<Auth>, uri_path: &str, headers: HeaderMap, peer: Option<SocketAddr>) -> Response {
+    let run = async {
+        let rest = uri_path
+            .strip_prefix("/v1/secrets/")
+            .and_then(percent_decode)
+            .ok_or_else(|| bad("invalid_argument", StatusCode::BAD_REQUEST, "malformed path"))?;
+        let ip = peer.map_or_else(|| "local".to_string(), |c| c.ip().to_string());
+        let bearer = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
+        let p = auth.check(bearer, None, &ip).map_err(ConnectError::from)?;
+        let body = if rest.ends_with('/') {
+            let r = api.secrets_list_secret_names(&p, pb::ListSecretNamesRequest { prefix: rest }).await.map_err(ConnectError::from)?;
+            serde_json::json!({"prefix": r.prefix, "names": r.names, "paths": r.paths})
+        } else {
+            let r = api.secrets_get_secret_value(&p, pb::GetSecretValueRequest { path: rest }).await.map_err(ConnectError::from)?;
+            serde_json::json!({"path": r.path, "value": r.value, "version": r.version, "updated_at": r.updated_at})
+        };
+        Ok::<_, ConnectError>(body)
+    };
+    match run.await {
+        Ok(b) => ([(header::CONTENT_TYPE, "application/json"), (header::CACHE_CONTROL, "no-store")], b.to_string()).into_response(),
+        Err(e) => e.into_response(),
+    }
 }

@@ -6,6 +6,7 @@ use clap::{Parser, Subcommand};
 
 mod bench;
 mod ops;
+mod secret_get;
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -123,6 +124,26 @@ enum WebCmd {
 
 #[derive(Subcommand)]
 enum SecretsCmd {
+    /// Reads one secret from Flow by path (an app's own secret, radiance-flow#41), e.g. from a systemd ExecStartPre= into
+    /// $RUNTIME_DIRECTORY. The token needs the scope `secret.get:<path>` and is read from a file, never the command
+    /// line. Without --out the value goes to stdout; with --out it goes to a file created 0600 (a symbolic link is
+    /// refused). Reads work on the mesh and the unix socket only.
+    Get {
+        /// group/<group>/<NAME>, org/<NAME>, repo/<owner>/<repo>/<NAME> or pipeline/<name>/<NAME>
+        path: String,
+        /// Flow's address: http://100.115.18.3:50052 (default; or $FLOW_URL) or unix:/run/radiance-flow/grpc.sock
+        #[arg(long)]
+        url: Option<String>,
+        /// A file holding the app's token ($FLOW_TOKEN_FILE).
+        #[arg(long)]
+        token_file: Option<PathBuf>,
+        /// Write the value to this file (mode 0600) instead of stdout.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Write `NAME=value` (for an EnvironmentFile) instead of the bare value.
+        #[arg(long)]
+        env: Option<String>,
+    },
     /// Moves every secret and variable of one scope into another (e.g. pipeline:posv3-config into group:smtp-hello) in
     /// one transaction. Secrets are re-encrypted under the new scope; no value is ever printed; each move is audited by
     /// name. Idempotent: a name already in the target is left alone, and a missing group is created.
@@ -202,6 +223,9 @@ fn main() -> ExitCode {
             Cmd::Token { cmd: TokenCmd::Hash } => ops::token_hash(),
             Cmd::SecretsKey { cmd: SecretsKeyCmd::New { out } } => ops::secrets_key_new(&out),
             Cmd::Secrets { cmd: SecretsCmd::MoveScope { config, from, to } } => ops::secrets_move_scope(&config, &from, &to),
+            Cmd::Secrets { cmd: SecretsCmd::Get { path, url, token_file, out, env } } => {
+                secret_get::run(secret_get::Args { path, url, token_file, out, env }).await
+            }
             Cmd::Step { name } => radiance_flow_steps::run_process(&name).await.map_err(|e| format!("step {name}: {e}")),
             Cmd::Bench(a) => bench::run(a).await,
             Cmd::Doctor { config } => ops::doctor(&config),

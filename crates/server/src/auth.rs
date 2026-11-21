@@ -85,16 +85,36 @@ struct Bucket {
     at: Instant,
 }
 
+/// Token buckets by key: `per_min` calls a minute, refilled continuously, a full bucket at the start.
+#[derive(Default)]
+pub struct Buckets(Mutex<HashMap<String, Bucket>>);
+
+impl Buckets {
+    pub fn take(&self, key: &str, per_min: u32) -> Result<(), Error> {
+        let mut b = self.0.lock();
+        let cap = f64::from(per_min);
+        let now = Instant::now();
+        let e = b.entry(key.to_string()).or_insert(Bucket { tokens: cap, at: now });
+        e.tokens = (e.tokens + now.duration_since(e.at).as_secs_f64() * cap / 60.0).min(cap);
+        e.at = now;
+        if e.tokens < 1.0 {
+            return Err(Error::Unavailable("rate limit: slow down".into()));
+        }
+        e.tokens -= 1.0;
+        Ok(())
+    }
+}
+
 pub struct Auth {
     tokens: HashMap<String, TokenEntry>,
-    buckets: Mutex<HashMap<String, Bucket>>,
+    buckets: Buckets,
     engine: Arc<Engine>,
 }
 
 impl Auth {
     pub fn new(apps: &AppsToml, engine: Arc<Engine>) -> Self {
         let tokens = apps.token.iter().map(|t| (t.sha256.to_lowercase(), t.clone())).collect();
-        Auth { tokens, buckets: Mutex::new(HashMap::new()), engine }
+        Auth { tokens, buckets: Buckets::default(), engine }
     }
 
     /// The caller behind `Authorization: Bearer <token>`.
@@ -120,17 +140,7 @@ impl Auth {
     }
 
     fn rate(&self, key: &str, per_min: u32) -> Result<(), Error> {
-        let mut b = self.buckets.lock();
-        let cap = f64::from(per_min);
-        let now = Instant::now();
-        let e = b.entry(key.to_string()).or_insert(Bucket { tokens: cap, at: now });
-        e.tokens = (e.tokens + now.duration_since(e.at).as_secs_f64() * cap / 60.0).min(cap);
-        e.at = now;
-        if e.tokens < 1.0 {
-            return Err(Error::Unavailable("rate limit: slow down".into()));
-        }
-        e.tokens -= 1.0;
-        Ok(())
+        self.buckets.take(key, per_min)
     }
 }
 
