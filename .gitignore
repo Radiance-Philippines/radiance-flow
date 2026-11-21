@@ -4,4 +4,5 @@
 *.sqlite-wal
 *.sqlite-shm
 .ribs-files
-/.claude/
+/.claude/*
+!/.claude/rules/
