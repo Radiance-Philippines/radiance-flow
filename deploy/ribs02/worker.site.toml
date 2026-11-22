@@ -13,7 +13,7 @@ github_token = "write"   # site-deploy release makes the GitHub Release: content
 
 [job.params.site]
 type = "choice"
-choices = ["radianceph"]
+choices = ["radianceph", "shiba-katsu-cafe"]
 required = true
 
 [job.params.sha]
@@ -31,7 +31,7 @@ github_token = "read"   # site-deploy deploy downloads the release and reads the
 
 [job.params.site]
 type = "choice"
-choices = ["radianceph"]
+choices = ["radianceph", "shiba-katsu-cafe"]
 required = true
 
 [job.params.tag]
