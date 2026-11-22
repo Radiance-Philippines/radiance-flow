@@ -24,6 +24,7 @@ mode="${1:-}"
 site="${FLOW_PARAM_SITE:-}"
 case "$site" in
     radianceph) repo=Radiance-Philippines/radianceph; site_env=deploy/radianceph.com.env ;;
+    shiba-katsu-cafe) repo=Radiance-Philippines/shiba-katsu-cafe; site_env=deploy/site.env ;;   # radiance-flow#45
     *) die "unknown site '$site'" ;;
 esac
 [[ -n "$TOKEN_FILE" && -s "$TOKEN_FILE" ]] || die "no GitHub token for this job (github_token in worker.toml)"
