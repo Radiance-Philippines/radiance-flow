@@ -358,7 +358,22 @@ fn subst(v: &Value, params: &Map<String, Value>, errs: &mut Vec<Error>, bud: &mu
         }
         Value::Array(a) => Value::Array(a.iter().map(|x| subst(x, params, errs, bud)).collect()),
         // keys are kept as they are: the template's steps map uses the key `${{ insert }}` to take a stepList
-        Value::Object(m) => Value::Object(m.iter().map(|(k, x)| (k.clone(), subst(x, params, errs, bud))).collect()),
+        Value::Object(m) => Value::Object(
+            m.iter()
+                .map(|(k, x)| {
+                    // `run` is script text: a parameter never goes into it (it would be shell injection); hand the value
+                    // to the script through `env` and quote it there
+                    if k == "run"
+                        && let Value::String(t) = x
+                        && param_re().is_match(t)
+                    {
+                        errs.push(Error::new("`${{ parameters.* }}` cannot be used inside `run`; pass it through `env` and use the quoted variable in the script"));
+                        return (k.clone(), x.clone());
+                    }
+                    (k.clone(), subst(x, params, errs, bud))
+                })
+                .collect(),
+        ),
         other => other.clone(),
     }
 }

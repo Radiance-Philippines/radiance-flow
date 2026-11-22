@@ -574,9 +574,11 @@ steps:
 - **Parameters** are checked against the template's declarations: unknown names, wrong types, missing `required`
   values and values outside `values` are errors; a parameter with no default and not given is an error. `${{ parameters.x }}`
   (and `parameters.obj.key`) is replaced at compile time; a string that is exactly one expression keeps the parameter's
-  type (a number, a map), inside longer text only a string, number or boolean embeds. `parameters` also replaces text
-  inside `run:`, but the validator still refuses any `${{` left in `run`, so a value that looks like an expression
-  cannot reach a script.
+  type (a number, a map), inside longer text only a string, number or boolean embeds. `${{ parameters.* }}` is refused inside
+  `run:` (an expansion error): a value pasted into script text is shell injection. Pass it through `env`
+  (`env: { CMD: "${{ parameters.command }}" }`) and use the quoted variable in the script; for a command line,
+  `read -r -a argv <<< "$CMD"; "${argv[@]}"` splits it into words without a shell. The same rule as for `${{` in any
+  `run`, now stated for parameters at expansion time.
 - **Limits.** Nesting 5 deep, at most 200 template entries, 400 expanded steps, 128 KiB per template file, 512 KiB of
   expanded YAML (the budget is spent while values are copied, so a parameter referenced many times, or a template that
   fans out, stops as soon as it passes the limit), 64 KiB per parameter value, 10 repositories; a cycle (`a.yml -> b.yml -> a.yml`) is refused with its path.

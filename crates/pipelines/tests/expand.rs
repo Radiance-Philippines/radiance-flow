@@ -55,11 +55,11 @@ steps:
     env: { PHP: "${{ parameters.php }}" }
   phpunit:
     needs: [deps]
-    run: vendor/bin/phpunit --filter "${{ parameters.filter }}"
+    env: { FILTER: "${{ parameters.filter }}", PREV: "${{ steps.deps.outputs.x }}" }
+    run: vendor/bin/phpunit --filter "$FILTER"
     queue: ribs
     runs_on: [ribs02]
     retries: "${{ parameters.retries }}"
-    env: { PREV: "${{ steps.deps.outputs.x }}" }
 "#;
 
 fn ok(y: &str) -> radiance_flow_pipelines::PipelineDef {
@@ -90,7 +90,7 @@ fn expands_into_named_steps_with_needs_and_origin() {
     assert_eq!(def.steps["test_phpunit"].needs, ["test_deps"]);
     assert_eq!(def.steps["after"].needs, ["test_deps", "test_phpunit"], "needing an entry means needing all its steps");
     assert_eq!(def.steps["test_deps"].env["PHP"], "8.3", "default");
-    assert_eq!(def.steps["test_phpunit"].run.as_deref(), Some("vendor/bin/phpunit --filter \"Unit\""));
+    assert_eq!(def.steps["test_phpunit"].env["FILTER"], "Unit");
     assert_eq!(def.steps["test_phpunit"].retries, Some(2), "a whole-value parameter keeps its type");
     assert_eq!(def.steps["test_phpunit"].env["PREV"], "${{ steps.test_deps.outputs.x }}", "inner step references are prefixed");
     let origin = def.steps["test_deps"].from_template.as_deref().unwrap();
@@ -143,8 +143,8 @@ parameters:
   extra: { type: stepList, default: {} }
 steps:
   main:
-    run: echo "${{ parameters.mode }}"
-    env: { A: "${{ parameters.opts.a }}" }
+    run: echo "$MODE"
+    env: { A: "${{ parameters.opts.a }}", MODE: "${{ parameters.mode }}" }
     queue: ribs
     runs_on: [ribs02]
   "${{ insert }}": "${{ parameters.extra }}"
@@ -238,7 +238,7 @@ fn refusals() {
     let unknown_key = "steps:\n  a:\n    run: echo\nresources: {}\n";
     assert!(Mock::new(&[("t.yml", unknown_key)]).run(&pipeline("  x:\n    template: t.yml@du\n")).unwrap_err().join(" ").contains("unknown key `resources`"));
     let no_params = pipeline("  x:\n    template: t.yml@du\n");
-    let e = Mock::new(&[("t.yml", "steps:\n  a:\n    run: echo ${{ parameters.zz }}\n")]).run(&no_params).unwrap_err().join(" ");
+    let e = Mock::new(&[("t.yml", "steps:\n  a:\n    run: echo\n    env: { Z: \"${{ parameters.zz }}\" }\n")]).run(&no_params).unwrap_err().join(" ");
     assert!(e.contains("unknown parameter `zz`"), "{e}");
 }
 
@@ -262,12 +262,6 @@ fn the_validator_still_judges_template_steps() {
     let def = parse(&out.yaml).unwrap();
     let errs = validate(&def, &ValidateOptions { machine_labels: vec!["ribs02".into()] });
     assert!(errs.iter().any(|e| e.message.contains("trigger")), "{errs:?}");
-    // and run text may not hold an expression, even one a parameter produced
-    let t2 = "parameters:\n  v: { default: x }\nsteps:\n  a:\n    run: echo ${{ parameters.v }}\n";
-    let y = pipeline("  x:\n    template: t.yml@du\n    parameters: { v: \"${{ secrets.k }}\" }\n");
-    let out = Mock::new(&[("t.yml", t2)]).run(&y).unwrap();
-    let errs = validate(&parse(&out.yaml).unwrap(), &ValidateOptions::default());
-    assert!(!errs.is_empty(), "a secret pasted into run text must be refused");
 }
 
 #[test]
@@ -303,4 +297,17 @@ fn the_template_list_restricts_repositories() {
     let y = "name: t\nresources:\n  repositories:\n    - { repository: other, ref: v1 }\nsteps:\n  x:\n    template: t.yml@other\n";
     let e = expand_with(y, &opts, &mut |_| Err("never".into())).unwrap_err();
     assert!(e[0].message.contains("not on this Flow's template list"), "{e:?}");
+}
+
+#[test]
+fn a_parameter_in_run_text_is_refused() {
+    let t = "parameters:\n  cmd: { type: string, default: ls }\nsteps:\n  a:\n    run: \"${{ parameters.cmd }}; echo pwned\"\n    queue: ribs\n    runs_on: [ribs02]\n";
+    let err = Mock::new(&[("t.yml", t)]).run(&pipeline("  x:\n    template: t.yml@du\n")).unwrap_err().join(" ");
+    assert!(err.contains("cannot be used inside `run`"), "{err}");
+    // through env it is fine, and the script sees one variable
+    let ok = "parameters:\n  cmd: { type: string, default: ls }\nsteps:\n  a:\n    env: { CMD: \"${{ parameters.cmd }}\" }\n    run: read -r -a argv <<< \"$CMD\"; \"${argv[@]}\"\n    queue: ribs\n    runs_on: [ribs02]\n";
+    let out = Mock::new(&[("t.yml", ok)]).run(&pipeline("  x:\n    template: t.yml@du\n    parameters: { cmd: \"echo hi; rm -rf /\" }\n")).unwrap();
+    let def = parse(&out.yaml).unwrap();
+    assert_eq!(def.steps["x_a"].env["CMD"], "echo hi; rm -rf /");
+    assert!(!def.steps["x_a"].run.as_deref().unwrap().contains("rm -rf"));
 }

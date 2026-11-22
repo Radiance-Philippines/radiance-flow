@@ -22,7 +22,8 @@ steps:
     run: cargo build
   test:
     needs: [build]
-    run: "${{ parameters.cmd }}"
+    env: { CMD: "${{ parameters.cmd }}" }
+    run: echo "$CMD"
 "#;
 
 const PIPE: &str = r#"
