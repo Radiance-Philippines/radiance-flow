@@ -171,6 +171,8 @@ pub struct EngineToml {
     #[serde(default)]
     pub silenced_jobs: Vec<String>,
     pub machine_labels: Option<Vec<String>>,
+    /// Repositories pipeline templates may come from (default: Radiance-Philippines/devops-utilities).
+    pub template_repos: Option<Vec<String>>,
     pub keep_completed_h: Option<i64>,
     pub keep_failed_days: Option<i64>,
     pub keep_runs_days: Option<i64>,
@@ -327,6 +329,9 @@ impl FlowToml {
         c.silenced_jobs.clone_from(&e.silenced_jobs);
         if let Some(v) = &e.machine_labels {
             c.machine_labels.clone_from(v);
+        }
+        if let Some(v) = &e.template_repos {
+            c.template_repos.clone_from(v);
         }
         if let Some(h) = e.keep_completed_h {
             c.keep_completed_ms = h * 3_600_000;

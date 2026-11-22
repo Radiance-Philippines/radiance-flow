@@ -46,26 +46,54 @@ impl Engine {
     }
 
     /// The pipeline YAML with its `template:` entries expanded (a pipeline without any comes back as it is).
-    /// Errors are ready to show.
+    /// Errors are ready to show and never quote a template's content.
     pub async fn expand_yaml(&self, yaml: &str) -> Result<pl::Expanded, Vec<String>> {
-        let opts = pl::ExpandOptions::default();
+        self.expand_yaml_with(yaml, true).await
+    }
+
+    /// The same without any network: only what is already cached is used; a template that is not cached is an error.
+    /// For callers that may look but not make Flow reach out (a monitor's validation).
+    pub async fn expand_yaml_cached(&self, yaml: &str) -> Result<pl::Expanded, Vec<String>> {
+        self.expand_yaml_with(yaml, false).await
+    }
+
+    fn allowed(&self, repo: &str) -> bool {
+        self.cfg.template_repos.iter().any(|a| a.eq_ignore_ascii_case(repo))
+    }
+
+    async fn expand_yaml_with(&self, yaml: &str, fetch: bool) -> Result<pl::Expanded, Vec<String>> {
+        let opts = pl::ExpandOptions { allowed_repos: self.cfg.template_repos.clone(), ..Default::default() };
         for _ in 0..(pl::MAX_DEPTH * 2 + 4) {
-            let step = {
+            // the cache lock is held only to copy what is known (file texts are shared, not copied); the expansion
+            // itself runs on a blocking thread, outside any lock
+            let lib = {
                 let mut c = self.tpl.cache.lock();
                 let stale: Vec<(String, String)> = c.refs.iter().filter(|(_, at)| at.elapsed() > REF_TTL).map(|(k, _)| k.clone()).collect();
                 for k in stale {
                     c.lib.forget_ref(&k.0, &k.1);
                     c.refs.remove(&k);
                 }
-                pl::expand(yaml, &c.lib, &opts)
+                c.lib.clone()
             };
+            let (text, o) = (yaml.to_owned(), opts.clone());
+            let step = tokio::task::spawn_blocking(move || pl::expand(&text, &lib, &o)).await.map_err(|_| vec!["template expansion stopped".to_owned()])?;
             let needs = match step {
                 Ok(x) => return Ok(x),
                 Err(ExpandError::Invalid(e)) => return Err(e.iter().map(ToString::to_string).collect()),
                 Err(ExpandError::Need(n)) => n,
             };
+            if !fetch {
+                return Err(vec!["a template of this pipeline has not been loaded yet; an admin's validation or a run loads it".to_owned()]);
+            }
             let fetcher = self.tpl.fetcher.lock().clone().ok_or_else(|| vec!["templates are not available: Flow has no GitHub access configured".to_owned()])?;
             for need in needs {
+                let repo = match &need {
+                    Need::Ref { repo, .. } | Need::File { repo, .. } => repo,
+                };
+                // defence in depth: expansion already refused other repositories, and nothing else is ever fetched
+                if !self.allowed(repo) {
+                    return Err(vec![format!("{repo} is not on this Flow's template list")]);
+                }
                 let got = match &need {
                     Need::Ref { repo, git_ref } => fetcher.resolve(repo, git_ref).await.map(Fetched::Sha).map_err(|e| format!("cannot resolve {repo}@{git_ref}: {e}")),
                     Need::File { repo, sha, path } => fetcher.file(repo, sha, path).await.map(Fetched::File).map_err(|e| format!("cannot read {repo}/{path} at {}: {e}", &sha[..sha.len().min(7)])),

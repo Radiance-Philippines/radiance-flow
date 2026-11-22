@@ -21,7 +21,7 @@
 //! [`ExpandError::Need`] with what to fetch (a ref to resolve to a sha, a file at a sha), and the caller retries.
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use regex::Regex;
 use serde_json::{Map, Value};
@@ -38,17 +38,21 @@ pub const MAX_INCLUDES: usize = 200;
 pub const MAX_TEMPLATE_BYTES: usize = 128 * 1024;
 /// The expanded YAML.
 pub const MAX_EXPANDED_BYTES: usize = 512 * 1024;
+/// One parameter value a caller passes (its size as text); it may be referenced many times, so it is capped on its own.
+pub const MAX_PARAM_BYTES: usize = 64 * 1024;
 const MAX_REPOS: usize = 10;
 
 #[derive(Debug, Clone)]
 pub struct ExpandOptions {
     /// The only GitHub owner a template repository may belong to (compared without regard to case).
     pub org: String,
+    /// When not empty, only these repositories (`owner/name`, no case) may be used, on top of the organisation rule.
+    pub allowed_repos: Vec<String>,
 }
 
 impl Default for ExpandOptions {
     fn default() -> Self {
-        Self { org: "Radiance-Philippines".into() }
+        Self { org: "Radiance-Philippines".into(), allowed_repos: Vec::new() }
     }
 }
 
@@ -72,7 +76,7 @@ pub enum Fetched {
 #[derive(Debug, Clone, Default)]
 pub struct Library {
     shas: HashMap<(String, String), String>,
-    files: HashMap<(String, String, String), String>,
+    files: HashMap<(String, String, String), Arc<str>>,
 }
 
 impl Library {
@@ -81,7 +85,7 @@ impl Library {
     }
 
     pub fn add_file(&mut self, repo: &str, sha: &str, path: &str, text: &str) {
-        self.files.insert((repo.to_ascii_lowercase(), sha.to_ascii_lowercase(), path.to_owned()), text.to_owned());
+        self.files.insert((repo.to_ascii_lowercase(), sha.to_ascii_lowercase(), path.to_owned()), Arc::from(text));
     }
 
     pub fn forget_ref(&mut self, repo: &str, git_ref: &str) {
@@ -204,6 +208,10 @@ fn parse_resources(root: &Map<String, Value>, opts: &ExpandOptions, warnings: &m
             errs.push(Error::new(format!("repository `{alias}`: `{name}` is outside {}; templates only come from the organisation", opts.org)));
             continue;
         }
+        if !opts.allowed_repos.is_empty() && !opts.allowed_repos.iter().any(|a| a.eq_ignore_ascii_case(&name)) {
+            errs.push(Error::new(format!("repository `{alias}`: `{name}` is not on this Flow's template list")));
+            continue;
+        }
         let Some(git_ref) = text("ref") else {
             errs.push(Error::new(format!("repository `{alias}`: `ref` is required (a tag or a 40-character commit sha)")));
             continue;
@@ -243,6 +251,53 @@ fn param_re() -> &'static Regex {
     re(&R, r"\$\{\{\s*parameters\.([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)\s*\}\}")
 }
 
+/// What expansion may still produce. It is spent as values are copied (a parameter referenced many times costs its
+/// size each time), so a template cannot allocate its way past the limits before they are checked.
+struct Budget {
+    left: usize,
+    steps: usize,
+    tripped: Option<String>,
+}
+
+impl Budget {
+    fn new() -> Self {
+        Self { left: MAX_EXPANDED_BYTES, steps: 0, tripped: None }
+    }
+
+    fn take(&mut self, n: usize) -> bool {
+        if self.tripped.is_some() {
+            return false;
+        }
+        if n > self.left {
+            self.left = 0;
+            self.tripped = Some(format!("the templates expand to more than {} KiB; at most {} KiB", MAX_EXPANDED_BYTES / 1024, MAX_EXPANDED_BYTES / 1024));
+            return false;
+        }
+        self.left -= n;
+        true
+    }
+
+    fn step(&mut self) -> bool {
+        self.steps += 1;
+        if self.steps > MAX_STEPS && self.tripped.is_none() {
+            self.tripped = Some(format!("the templates expand to more than {MAX_STEPS} steps"));
+        }
+        self.tripped.is_none()
+    }
+}
+
+/// A cheap estimate of a value's size as text.
+fn size(v: &Value) -> usize {
+    match v {
+        Value::String(s) => s.len() + 2,
+        Value::Number(_) => 8,
+        Value::Bool(_) => 5,
+        Value::Null => 4,
+        Value::Array(a) => a.iter().map(|x| size(x) + 2).sum::<usize>() + 2,
+        Value::Object(m) => m.iter().map(|(k, x)| k.len() + size(x) + 4).sum::<usize>() + 2,
+    }
+}
+
 fn scalar_text(v: &Value) -> Option<String> {
     match v {
         Value::String(s) => Some(s.clone()),
@@ -263,7 +318,10 @@ fn lookup<'a>(params: &'a Map<String, Value>, path: &str) -> Option<&'a Value> {
 
 /// Replaces `${{ parameters.x }}` in every string. A string that is exactly one expression takes the parameter's
 /// own value (a map or list stays one); inside longer text only a string, number or boolean can be embedded.
-fn subst(v: &Value, params: &Map<String, Value>, errs: &mut Vec<Error>) -> Value {
+fn subst(v: &Value, params: &Map<String, Value>, errs: &mut Vec<Error>, bud: &mut Budget) -> Value {
+    if bud.tripped.is_some() {
+        return Value::Null;
+    }
     match v {
         Value::String(s) => {
             let r = param_re();
@@ -272,7 +330,8 @@ fn subst(v: &Value, params: &Map<String, Value>, errs: &mut Vec<Error>) -> Value
             {
                 let path = c.get(1).map_or("", |m| m.as_str());
                 return match lookup(params, path) {
-                    Some(x) => x.clone(),
+                    Some(x) if bud.take(size(x)) => x.clone(),
+                    Some(_) => Value::Null,
                     None => {
                         errs.push(Error::new(format!("unknown parameter `{path}`")));
                         Value::Null
@@ -294,11 +353,12 @@ fn subst(v: &Value, params: &Map<String, Value>, errs: &mut Vec<Error>) -> Value
                 }
             }
             out.push_str(&s[last..]);
+            bud.take(out.len());
             Value::String(out)
         }
-        Value::Array(a) => Value::Array(a.iter().map(|x| subst(x, params, errs)).collect()),
+        Value::Array(a) => Value::Array(a.iter().map(|x| subst(x, params, errs, bud)).collect()),
         // keys are kept as they are: the template's steps map uses the key `${{ insert }}` to take a stepList
-        Value::Object(m) => Value::Object(m.iter().map(|(k, x)| (k.clone(), subst(x, params, errs))).collect()),
+        Value::Object(m) => Value::Object(m.iter().map(|(k, x)| (k.clone(), subst(x, params, errs, bud))).collect()),
         other => other.clone(),
     }
 }
@@ -366,6 +426,12 @@ fn bind_params(label: &str, defs: Option<&Value>, given: Option<&Value>, errs: &
         errs.push(Error::new(format!("{label}: unknown parameter `{k}`")));
     }
     let mut out = Map::new();
+    for (name, v) in given {
+        if size(v) > MAX_PARAM_BYTES {
+            errs.push(Error::new(format!("{label}: parameter `{name}` is over {} KiB", MAX_PARAM_BYTES / 1024)));
+            return out;
+        }
+    }
     for (name, def) in defs {
         let Some(d) = def.as_object() else {
             errs.push(Error::new(format!("{label}: parameter `{name}` must be a map (type, default, required, values)")));
@@ -438,6 +504,7 @@ struct Ex<'a> {
     errs: Vec<Error>,
     used: Vec<UsedTemplate>,
     includes: usize,
+    bud: Budget,
 }
 
 fn join_id(prefix: &str, id: &str) -> String {
@@ -446,7 +513,10 @@ fn join_id(prefix: &str, id: &str) -> String {
 
 impl Ex<'_> {
     fn err(&mut self, msg: impl Into<String>) {
-        self.errs.push(Error::new(msg.into()));
+        // a hostile template cannot make the error list itself the allocation
+        if self.errs.len() < 100 {
+            self.errs.push(Error::new(msg.into()));
+        }
     }
 
     /// `path@alias` (or a path next to the including template) to a place, or the need to fetch first.
@@ -490,6 +560,9 @@ impl Ex<'_> {
     }
 
     fn expand_scope(&mut self, entries: &Map<String, Value>, prefix: &str, here: Option<&Place>, stack: &[Place], depth: usize, origin: Option<&str>) -> Vec<Item> {
+        if self.bud.tripped.is_some() {
+            return Vec::new();
+        }
         // 1. entries of this scope: the steps map, plus what a stepList parameter inserts
         let mut all: Vec<(String, Value)> = Vec::new();
         for (k, v) in entries {
@@ -544,6 +617,9 @@ impl Ex<'_> {
                 }
                 Some(_) => self.err(format!("step `{full}`: `template` must be text like `laravel/test.yml@devops-utilities`")),
                 None => {
+                    if !self.bud.step() {
+                        break;
+                    }
                     if entry.contains_key("parameters") {
                         self.err(format!("step `{full}`: `parameters` only goes with `template`"));
                     }
@@ -599,6 +675,9 @@ impl Ex<'_> {
     }
 
     fn include(&mut self, reference: &str, given: Option<&Value>, full: &str, from: Option<&Place>, stack: &[Place], depth: usize) -> Vec<Item> {
+        if self.bud.tripped.is_some() {
+            return Vec::new();
+        }
         let label = format!("step `{full}`");
         self.includes += 1;
         if self.includes > MAX_INCLUDES {
@@ -618,7 +697,7 @@ impl Ex<'_> {
             self.err(format!("{label}: template cycle {}", chain.join(" -> ")));
             return Vec::new();
         }
-        let Some(text) = self.lib.files.get(&key) else {
+        let Some(text) = self.lib.files.get(&key).cloned() else {
             self.needs.insert(Need::File { repo: place.repo.clone(), sha: place.sha.clone(), path: place.path.clone() });
             return Vec::new();
         };
@@ -626,7 +705,7 @@ impl Ex<'_> {
             self.err(format!("{label}: template {} is over {} KiB", place.path, MAX_TEMPLATE_BYTES / 1024));
             return Vec::new();
         }
-        let doc: Value = match parse_value(text) {
+        let doc: Value = match parse_value(&text, false) {
             Ok(v) => v,
             Err(e) => {
                 self.err(format!("template {}: {e}", place.path));
@@ -647,7 +726,9 @@ impl Ex<'_> {
             return Vec::new();
         }
         let mut serrs = Vec::new();
-        let steps = subst(doc.get("steps").unwrap_or(&Value::Null), &params, &mut serrs);
+        let raw_steps = doc.get("steps").unwrap_or(&Value::Null);
+        self.bud.take(size(raw_steps));
+        let steps = subst(raw_steps, &params, &mut serrs, &mut self.bud);
         for e in serrs {
             self.err(format!("{label} ({}): {}", place.path, e.message));
         }
@@ -689,16 +770,20 @@ fn rewrite_steps(v: &Value, prefix: &str, names: &[String], nested: &[String]) -
     }
 }
 
-fn parse_value(yaml: &str) -> Result<Value, String> {
+/// `show_message: false` (a template file) reports only the line: a parse error can quote the text it choked on, and a
+/// template's content is not for the person who asked for the run.
+fn parse_value(yaml: &str, show_message: bool) -> Result<Value, String> {
     let mut options = serde_saphyr::Options::default();
     options.strict_booleans = true;
     serde_saphyr::from_str_with_options::<Value>(yaml, options).map_err(|e| {
         let line = e.location().map(|l| l.line());
         let text = e.to_string();
         let msg = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("invalid YAML").trim().to_owned();
-        match line {
-            Some(l) => format!("line {l}: {msg}"),
-            None => msg,
+        match (line, show_message) {
+            (Some(l), true) => format!("line {l}: {msg}"),
+            (Some(l), false) => format!("line {l}: not valid YAML"),
+            (None, true) => msg,
+            (None, false) => "not valid YAML".to_owned(),
         }
     })
 }
@@ -707,7 +792,7 @@ fn parse_value(yaml: &str) -> Result<Value, String> {
 pub fn expand(yaml: &str, lib: &Library, opts: &ExpandOptions) -> Result<Expanded, ExpandError> {
     let unchanged = |warnings: Vec<String>| Expanded { yaml: yaml.to_owned(), templates: Vec::new(), warnings };
     // a YAML error is the parser's to report, with its line
-    let Ok(doc) = parse_value(yaml) else { return Ok(unchanged(Vec::new())) };
+    let Ok(doc) = parse_value(yaml, true) else { return Ok(unchanged(Vec::new())) };
     let Some(root) = doc.as_object() else { return Ok(unchanged(Vec::new())) };
     let uses = root.get("steps").and_then(Value::as_object).is_some_and(|s| s.values().any(|v| v.get("template").is_some()));
     if !uses && !root.contains_key("resources") {
@@ -721,8 +806,11 @@ pub fn expand(yaml: &str, lib: &Library, opts: &ExpandOptions) -> Result<Expande
     let Some(steps) = root.get("steps").and_then(Value::as_object) else {
         return Err(bad("`steps` must be a map"));
     };
-    let mut ex = Ex { repos: &repos, lib, needs: BTreeSet::new(), errs: Vec::new(), used: Vec::new(), includes: 0 };
+    let mut ex = Ex { repos: &repos, lib, needs: BTreeSet::new(), errs: Vec::new(), used: Vec::new(), includes: 0, bud: Budget::new() };
     let items = ex.expand_scope(steps, "", None, &[], 0, None);
+    if let Some(why) = ex.bud.tripped.take() {
+        return Err(bad(why));
+    }
     if !ex.errs.is_empty() {
         return Err(ExpandError::Invalid(ex.errs));
     }

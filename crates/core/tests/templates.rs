@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use common::*;
 use radiance_flow_core::pb;
-use radiance_flow_core::{Engine, ManualClock, PullRequest, SyncOutcome, TemplateFetcher, TemplateFuture};
+use radiance_flow_core::{Config, Engine, ManualClock, PullRequest, SyncOutcome, TemplateFetcher, TemplateFuture};
 
 const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
 const TAG_SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -67,7 +67,8 @@ impl TemplateFetcher for Fake {
 
 fn setup(dir: &std::path::Path) -> (Arc<Engine>, Arc<Fake>) {
     let c = Arc::new(ManualClock::new(T0));
-    let e = open(dir, &c);
+    let cfg = Config { template_repos: vec!["Radiance-Philippines/du".into()], ..cfg(dir) };
+    let e = Engine::open_with_clock(cfg, c as Arc<dyn radiance_flow_core::Clock>).unwrap();
     let f = Arc::new(Fake { files: HashMap::from([("rust.yml".to_owned(), TEMPLATE.to_owned())]), ..Default::default() });
     e.set_template_fetcher(Arc::clone(&f) as Arc<dyn TemplateFetcher>);
     (e, f)
@@ -104,7 +105,7 @@ async fn files_are_cached_by_sha_and_a_tag_is_looked_up_once_in_a_while() {
     let dir = tempfile::tempdir().unwrap();
     let (e, f) = setup(dir.path());
     for _ in 0..3 {
-        let v = e.validate_pipeline(PIPE).await;
+        let v = e.validate_pipeline(PIPE, true).await;
         assert!(v.ok, "{:?}", v.errors);
     }
     assert_eq!(f.resolves.load(Ordering::SeqCst), 1);
@@ -116,11 +117,11 @@ async fn a_floating_branch_is_a_warning_when_allowed_and_an_error_when_not() {
     let dir = tempfile::tempdir().unwrap();
     let (e, _) = setup(dir.path());
     let main = PIPE.replace("ref: v1.0.0 }", "ref: main }");
-    let v = e.validate_pipeline(&main).await;
+    let v = e.validate_pipeline(&main, true).await;
     assert!(!v.ok && v.errors.join(" ").contains("moving branch"), "{:?}", v.errors);
     let main = PIPE.replace("ref: v1.0.0 }", "ref: main, allow_floating: true }");
     // main is not a tag the fake knows: the lookup fails with a readable reason once floating is allowed
-    let v = e.validate_pipeline(&main).await;
+    let v = e.validate_pipeline(&main, true).await;
     assert!(!v.ok && v.errors.join(" ").contains("cannot resolve"), "{:?}", v.errors);
 }
 
@@ -128,18 +129,59 @@ async fn a_floating_branch_is_a_warning_when_allowed_and_an_error_when_not() {
 async fn unreadable_templates_and_a_missing_fetcher_are_refused_in_words() {
     let dir = tempfile::tempdir().unwrap();
     let (e, _) = setup(dir.path());
-    let v = e.validate_pipeline(&PIPE.replace("rust.yml@du", "absent.yml@du")).await;
+    let v = e.validate_pipeline(&PIPE.replace("rust.yml@du", "absent.yml@du"), true).await;
     assert!(!v.ok && v.errors.join(" ").contains("cannot read Radiance-Philippines/du/absent.yml"), "{:?}", v.errors);
     let outside = PIPE.replace("{ repository: du, ref: v1.0.0 }", "{ repository: du, name: Other/du, ref: v1.0.0 }");
-    let v = e.validate_pipeline(&outside).await;
+    let v = e.validate_pipeline(&outside, true).await;
     assert!(!v.ok && v.errors.join(" ").contains("outside Radiance-Philippines"), "{:?}", v.errors);
 
     let dir2 = tempfile::tempdir().unwrap();
     let c = Arc::new(ManualClock::new(T0));
-    let bare = open(dir2.path(), &c);
-    let v = bare.validate_pipeline(PIPE).await;
+    let bare = Engine::open_with_clock(Config { template_repos: vec!["Radiance-Philippines/du".into()], ..cfg(dir2.path()) }, c as Arc<dyn radiance_flow_core::Clock>).unwrap();
+    let v = bare.validate_pipeline(PIPE, true).await;
     assert!(!v.ok && v.errors.join(" ").contains("templates are not available"), "{:?}", v.errors);
     // a pipeline without templates does not need a fetcher
-    assert!(bare.validate_pipeline("name: x\nsteps:\n  a:\n    run: echo\n").await.ok);
+    assert!(bare.validate_pipeline("name: x\nsteps:\n  a:\n    run: echo\n", true).await.ok);
     let _ = pb::Pipeline::default();
+}
+
+#[tokio::test]
+async fn only_listed_repositories_are_read_and_nothing_is_fetched_for_a_monitor() {
+    let dir = tempfile::tempdir().unwrap();
+    let (e, f) = setup(dir.path());
+    // another repository of the organisation, not on the list: refused before any fetch
+    let other = PIPE.replace("{ repository: du, ref: v1.0.0 }", "{ repository: du, name: Radiance-Philippines/secrets-repo, ref: v1.0.0 }");
+    let v = e.validate_pipeline(&other, true).await;
+    assert!(!v.ok && v.errors.join(" ").contains("not on this Flow's template list"), "{:?}", v.errors);
+    assert_eq!(f.resolves.load(Ordering::SeqCst) + f.reads.load(Ordering::SeqCst), 0);
+    // a monitor (fetch: false) reads nothing and is told so
+    let v = e.validate_pipeline(PIPE, false).await;
+    assert!(!v.ok && v.errors.join(" ").contains("has not been loaded yet"), "{:?}", v.errors);
+    assert_eq!(f.resolves.load(Ordering::SeqCst) + f.reads.load(Ordering::SeqCst), 0);
+    // once an admin's call has loaded it, the monitor's check passes from the cache, still without a fetch
+    assert!(e.validate_pipeline(PIPE, true).await.ok);
+    let calls = f.resolves.load(Ordering::SeqCst) + f.reads.load(Ordering::SeqCst);
+    assert!(e.validate_pipeline(PIPE, false).await.ok);
+    assert_eq!(f.resolves.load(Ordering::SeqCst) + f.reads.load(Ordering::SeqCst), calls);
+}
+
+struct Bad;
+impl TemplateFetcher for Bad {
+    fn resolve<'a>(&'a self, _: &'a str, _: &'a str) -> TemplateFuture<'a> {
+        Box::pin(async { Ok(TAG_SHA.to_owned()) })
+    }
+    fn file<'a>(&'a self, _: &'a str, _: &'a str, _: &'a str) -> TemplateFuture<'a> {
+        Box::pin(async { Ok("steps: [ {unclosed: SUPERSECRETCONTENT".to_owned()) })
+    }
+}
+
+#[tokio::test]
+async fn a_broken_template_never_has_its_text_in_the_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let (e, _) = setup(dir.path());
+    e.set_template_fetcher(Arc::new(Bad));
+    let v = e.validate_pipeline(PIPE, true).await;
+    assert!(!v.ok);
+    let text = v.errors.join(" ");
+    assert!(text.contains("not valid YAML") && !text.contains("SUPERSECRETCONTENT"), "{text}");
 }

@@ -553,8 +553,16 @@ steps:
   `refs/heads/*`) is refused unless `allow_floating: true` is set on that repository, and then every validation shows a
   warning (`ValidateResponse.warnings`). The expanded YAML is what a run keeps, so a run never reads a template again
   and a rerun uses the same steps.
-- **Organisation only.** A repository whose owner is not the organisation (`Radiance-Philippines`) is refused. Flow reads
-  it with the same GitHub credentials as `.flow/*.yml` (the App must cover the template repository).
+- **Organisation only, and a list.** A repository whose owner is not the organisation (`Radiance-Philippines`) is
+  refused, and so is any repository that is not on Flow's template list: `flow.toml` key `template_repos` (default
+  `["Radiance-Philippines/devops-utilities"]`). Nothing else is ever fetched, so a pipeline cannot make Flow read another
+  private repository its GitHub credential happens to reach. Flow reads the listed repository with the same GitHub
+  credentials as `.flow/*.yml` (the App must cover it). Fork pull requests are refused before any pipeline is read
+  (section 5), so a fork can never use a template.
+- **Who may make Flow fetch.** Saving a pipeline, running one, a push and the admin's `Validate` fetch templates. A caller
+  who only monitors gets validation from what is already loaded, and is told "has not been loaded yet" otherwise: a
+  monitor token cannot make Flow reach out to GitHub.
+- **Errors never quote a template.** A fetch or parse error names the file, the line and a fixed reason, not its text.
 - **`template:` entries** take only `template`, `parameters` and `needs`. `path@alias` names a file in a declared
   repository; inside a template a path without `@` is relative to that template's folder, in the same repository and
   commit. Paths are `[A-Za-z0-9._/-]`, end in `.yml` or `.yaml`, no `..`, no leading `/`.
@@ -570,7 +578,8 @@ steps:
   inside `run:`, but the validator still refuses any `${{` left in `run`, so a value that looks like an expression
   cannot reach a script.
 - **Limits.** Nesting 5 deep, at most 200 template entries, 400 expanded steps, 128 KiB per template file, 512 KiB of
-  expanded YAML, 10 repositories; a cycle (`a.yml -> b.yml -> a.yml`) is refused with its path.
+  expanded YAML (the budget is spent while values are copied, so a parameter referenced many times, or a template that
+  fans out, stops as soon as it passes the limit), 64 KiB per parameter value, 10 repositories; a cycle (`a.yml -> b.yml -> a.yml`) is refused with its path.
 - **Security.** The expanded pipeline goes through the same validator as a hand-written one, so the machine rule
   (no `trigger.*` in `env`/`with` of a step on machine labels) and the secrets placement rules apply to template steps
   unchanged, and a pull request run is still untrusted (no `job:` steps, no approvals, secrets only in the `env` of

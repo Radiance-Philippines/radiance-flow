@@ -218,7 +218,11 @@ impl Engine {
     /// Expands the templates, parses and validates. Returns the plain definition and what the expansion made
     /// (its YAML is what a run keeps, so a run never fetches a template again).
     async fn validate_yaml(&self, yaml: &str) -> std::result::Result<(pl::PipelineDef, pl::Expanded), Vec<String>> {
-        let expanded = self.expand_yaml(yaml).await?;
+        self.validate_yaml_with(yaml, true).await
+    }
+
+    async fn validate_yaml_with(&self, yaml: &str, fetch: bool) -> std::result::Result<(pl::PipelineDef, pl::Expanded), Vec<String>> {
+        let expanded = if fetch { self.expand_yaml(yaml).await? } else { self.expand_yaml_cached(yaml).await? };
         let def = pl::parse(&expanded.yaml).map_err(|e| errors_text(&e))?;
         let errs = pl::validate(&def, &pl::ValidateOptions { machine_labels: self.cfg.machine_labels.clone() });
         if errs.is_empty() { Ok((def, expanded)) } else { Err(errors_text(&errs)) }
@@ -246,8 +250,10 @@ impl Engine {
         }
     }
 
-    pub async fn validate_pipeline(&self, yaml: &str) -> pb::ValidateResponse {
-        match self.validate_yaml(yaml).await {
+    /// Checks a pipeline. `fetch: false` (a caller who only monitors) never makes Flow read a template repository: what
+    /// is not cached already is reported as not loaded.
+    pub async fn validate_pipeline(&self, yaml: &str, fetch: bool) -> pb::ValidateResponse {
+        match self.validate_yaml_with(yaml, fetch).await {
             Ok((def, expanded)) => pb::ValidateResponse {
                 ok: true,
                 errors: Vec::new(),

@@ -204,7 +204,7 @@ fn size_limits_hold() {
         body.push_str(&format!("  s{i}:\n    run: echo\n    queue: ribs\n    runs_on: [ribs02]\n"));
     }
     let err = Mock::new(&[("wide.yml", &body)]).run(&pipeline("  x:\n    template: wide.yml@du\n")).unwrap_err().join(" ");
-    assert!(err.contains("at most 400"), "{err}");
+    assert!(err.contains("more than 400 steps"), "{err}");
     let huge = format!("steps:\n  a:\n    run: \"{}\"\n", "x".repeat(130 * 1024));
     let err = Mock::new(&[("huge.yml", &huge)]).run(&pipeline("  x:\n    template: huge.yml@du\n")).unwrap_err().join(" ");
     assert!(err.contains("is over 128 KiB"), "{err}");
@@ -275,4 +275,32 @@ fn an_unexpanded_template_entry_is_refused_by_the_validator() {
     let def = parse("name: a\nsteps:\n  x:\n    template: t.yml@du\n").unwrap();
     let errs = validate(&def, &ValidateOptions::default());
     assert!(errs.iter().any(|e| e.message.contains("not expanded")), "{errs:?}");
+}
+
+#[test]
+fn the_budget_stops_amplification_and_big_parameters() {
+    // one 40 KiB parameter referenced 100 times is 4 MB: stopped as it is copied, not after
+    let t = "parameters:\n  big: { type: string }\nsteps:\n".to_owned()
+        + &(0..100).map(|i| format!("  s{i}:\n    run: echo\n    env: {{ V: \"${{{{ parameters.big }}}}\" }}\n")).collect::<String>();
+    let y = pipeline(&format!("  x:\n    template: t.yml@du\n    parameters: {{ big: \"{}\" }}\n", "a".repeat(40 * 1024)));
+    let err = Mock::new(&[("t.yml", &t)]).run(&y).unwrap_err().join(" ");
+    assert!(err.contains("more than 512 KiB"), "{err}");
+    // a single parameter over 64 KiB is refused outright
+    let y = pipeline(&format!("  x:\n    template: t.yml@du\n    parameters: {{ big: \"{}\" }}\n", "a".repeat(70 * 1024)));
+    let err = Mock::new(&[("t.yml", &t)]).run(&y).unwrap_err().join(" ");
+    assert!(err.contains("is over 64 KiB"), "{err}");
+}
+
+#[test]
+fn a_template_file_parse_error_shows_the_line_only() {
+    let err = Mock::new(&[("t.yml", "steps: [ {oops: HUNTEDWORD")]).run(&pipeline("  x:\n    template: t.yml@du\n")).unwrap_err().join(" ");
+    assert!(err.contains("not valid YAML") && !err.contains("HUNTEDWORD"), "{err}");
+}
+
+#[test]
+fn the_template_list_restricts_repositories() {
+    let opts = ExpandOptions { allowed_repos: vec!["Radiance-Philippines/devops-utilities".into()], ..Default::default() };
+    let y = "name: t\nresources:\n  repositories:\n    - { repository: other, ref: v1 }\nsteps:\n  x:\n    template: t.yml@other\n";
+    let e = expand_with(y, &opts, &mut |_| Err("never".into())).unwrap_err();
+    assert!(e[0].message.contains("not on this Flow's template list"), "{e:?}");
 }
