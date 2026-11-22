@@ -325,7 +325,7 @@ DTDs and bounded node counts, at most 10 000 findings kept, and Flow only ever s
 | step | with | notes |
 |---|---|---|
 | `test-report` | `files`: JUnit XML globs | cargo-nextest, vitest (`--reporter=junit`), PHPUnit (`--log-junit`), pytest... A failed test becomes an annotation when the report has `file` and `line`. |
-| `coverage` | `files`: globs; `format`: `auto` (default), `lcov`, `cobertura`, `clover`, `llvm-cov`; `strip`: path prefixes to cut; `repo` and `ref` (`${{ source.ref }}`) or `pr`, with `GITHUB_TOKEN` in `env` and `network: true`, for **diff coverage** | Totals and per-file lines and branches. Paths are made relative to the workspace. cargo-llvm-cov JSON: the tool's own totals are used; its per-line data (for diff coverage only) is derived from the region segments and is approximate. |
+| `coverage` | `files`: globs; `format`: `auto` (default), `lcov`, `cobertura`, `clover`, `llvm-cov`; `strip`: path prefixes to cut; `repo` and `ref` (`${{ source.ref }}`) or `pr`, with `GITHUB_TOKEN` in `env` and `network: true`, for **diff coverage**; `diff_min`: a percent (0 to 100): on a pull request the step fails, after reporting, when the changed lines are covered less than that (or when the diff cannot be read); off a pull request nothing is gated | Totals and per-file lines and branches. Paths are made relative to the workspace. cargo-llvm-cov JSON: the tool's own totals are used; its per-line data (for diff coverage only) is derived from the region segments and is approximate. |
 | `scan-secrets` | `path` (default `.`), `mode`: `dir` (default, the files) or `git` (the history), `config`, `timeout` | `gitleaks dir --redact`; the matched text is never read, a finding is rule + file:line + gitleaks' fingerprint; severity `high`. |
 | `scan-deps` | `lockfiles`: default `Cargo.lock package-lock.json composer.lock` (the ones that exist; globs allowed), `timeout` | `osv-scanner scan source`; needs `network: true` (it asks osv.dev). One finding per vulnerability group of each package; severity from OSV's `max_severity` score, else the advisory's own word. Exit 1 (vulnerabilities found) is a result, 128 (no packages) is an error. |
 | `sast` | `sarif`: SARIF files to import, **or** `config`: Opengrep rules (default `/opt/flow-tools/rules/opengrep-rules`) to run Opengrep with; `kind`: `security` (default) or `lint` (import only); `path` | SARIF from any tool: clippy, phpstan, eslint... `kind: lint` keeps SARIF `error`/`warning`/`note` as lint results; `kind: security` maps `security-severity` (CVSS score) or the level to critical/high/medium/low/info. |
@@ -498,3 +498,87 @@ steps:
 - **Limits:** a job that is running when Flow restarts keeps its token, but Flow cannot mask a token it never stored,
   so that one attempt's later log lines are not masked (the token still lives only an hour and one repository).
   `write` needs the App's Contents permission set to write (see docs/GITHUB.md).
+
+## 9. Templates
+Owner, 2026-11-23: "gusto ko ganon ang lahat ng ci kita ang jobs at steps. pero may kulang sa ADO pede yung template:
+tapos yung reusable ay ilagay sa ... devops-utilities na repository" (dialog: "Idagdag sa Flow + devops-utilities repo").
+Like Azure DevOps templates: a pipeline reuses `template:` files from a private repository of the organisation and **the
+run page still shows every job and step**, because templates are expanded before validation.
+
+Flow's pipeline has one level, `steps:` (what the run page calls jobs and steps). A `template:` entry in `steps:` stands
+for a group of steps (the "jobs" level of Azure DevOps); a `template:` entry inside a template file nests another group;
+and a `stepList` parameter lets the caller hand steps to the template (the "steps" level).
+
+```yaml
+name: app-ci
+resources:
+  repositories:
+    - repository: devops-utilities            # the alias used after @
+      name: Radiance-Philippines/devops-utilities   # optional: default is <org>/<alias>
+      ref: v1.0.0                             # a tag or a 40-hex commit sha
+steps:
+  checkout: { uses: checkout, queue: ribs, runs_on: [ribs02], network: true, with: { repo: "${{ source.repo }}", sha: "${{ source.sha }}" }, env: { GITHUB_TOKEN: "${{ secrets.github }}" } }
+  deps:                                       # expands to deps_install (steps are named <entry>_<inner>)
+    template: laravel/deps.yml@devops-utilities
+    needs: [checkout]
+    parameters: { php: "8.3" }
+  test:
+    template: laravel/test.yml@devops-utilities
+    needs: [deps]
+```
+A template file (`laravel/test.yml` in devops-utilities):
+```yaml
+description: PHPUnit with a JUnit report
+parameters:
+  filter: { type: string, default: "" }       # string | number | boolean | object | stepList | jobList
+  retries: { type: number, default: 0 }
+  mode: { type: string, values: [fast, full], default: fast }
+  target: { type: string, required: true }    # required: the caller must give it
+steps:
+  phpunit:
+    run: vendor/bin/phpunit --filter "${{ parameters.filter }}"
+    queue: ribs
+    runs_on: [ribs02]
+    retries: "${{ parameters.retries }}"
+  report:
+    needs: [phpunit]
+    uses: test-report
+    env: { PREV: "${{ steps.phpunit.outputs.status }}" }   # same-template steps are renamed for you
+  "${{ insert }}": "${{ parameters.extra }}"  # where a stepList parameter's steps go
+```
+
+- **Pinned ref.** `resources.repositories[].ref` is a tag or a 40-hex sha, declared once per pipeline. Flow resolves a tag
+  to a commit sha (`GET /repos/{repo}/commits/{ref}`, trusted for 5 minutes) and reads every template file **at that
+  sha** (`contents?ref=<sha>`, cached by sha). A moving branch (`main`, `master`, `develop`, `dev`, `trunk`, `HEAD`,
+  `refs/heads/*`) is refused unless `allow_floating: true` is set on that repository, and then every validation shows a
+  warning (`ValidateResponse.warnings`). The expanded YAML is what a run keeps, so a run never reads a template again
+  and a rerun uses the same steps.
+- **Organisation only.** A repository whose owner is not the organisation (`Radiance-Philippines`) is refused. Flow reads
+  it with the same GitHub credentials as `.flow/*.yml` (the App must cover the template repository).
+- **`template:` entries** take only `template`, `parameters` and `needs`. `path@alias` names a file in a declared
+  repository; inside a template a path without `@` is relative to that template's folder, in the same repository and
+  commit. Paths are `[A-Za-z0-9._/-]`, end in `.yml` or `.yaml`, no `..`, no leading `/`.
+- **Names.** The expanded step id is `<entry id>_<inner id>` at every level (a step `phpunit` of entry `test` is
+  `test_phpunit`; a nested entry `x` inside gives `test_x_leaf`). Use the full id from the pipeline:
+  `${{ steps.test_phpunit.outputs.status }}`; inside a template the inner id is enough and is rewritten.
+- **`needs`.** In a template, `needs` names steps of that template. A `needs` of the entry itself goes on the steps that
+  wait for nothing inside the template. `needs: [test]` on another step means every step of the `test` entry.
+- **Parameters** are checked against the template's declarations: unknown names, wrong types, missing `required`
+  values and values outside `values` are errors; a parameter with no default and not given is an error. `${{ parameters.x }}`
+  (and `parameters.obj.key`) is replaced at compile time; a string that is exactly one expression keeps the parameter's
+  type (a number, a map), inside longer text only a string, number or boolean embeds. `parameters` also replaces text
+  inside `run:`, but the validator still refuses any `${{` left in `run`, so a value that looks like an expression
+  cannot reach a script.
+- **Limits.** Nesting 5 deep, at most 200 template entries, 400 expanded steps, 128 KiB per template file, 512 KiB of
+  expanded YAML, 10 repositories; a cycle (`a.yml -> b.yml -> a.yml`) is refused with its path.
+- **Security.** The expanded pipeline goes through the same validator as a hand-written one, so the machine rule
+  (no `trigger.*` in `env`/`with` of a step on machine labels) and the secrets placement rules apply to template steps
+  unchanged, and a pull request run is still untrusted (no `job:` steps, no approvals, secrets only in the `env` of
+  `uses` steps). Fork pull requests are still refused. A template cannot declare `on`, `groups`, `resources`, `name`
+  or `outputs`: a template file has only `description`, `parameters` and `steps`.
+- **The run page.** Each step carries `StepRun.template`, e.g. `laravel/test.yml@devops-utilities (a1b2c3d)` (empty for
+  a step written in the pipeline), and the steps list is the expanded one.
+- **Local check.** `radiance-flow pipeline expand .flow/ci.yml --templates devops-utilities=../devops-utilities`
+  prints the expanded YAML and validates it like Flow does (machine labels `ribs02`, `store-vps`); the commit is not
+  looked up locally, files come from the folder.
+- **Not supported (yet).** Conditional insertion (`${{ if }}`), `${{ each }}`, templates for `on:` or `params:`.

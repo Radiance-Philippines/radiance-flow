@@ -177,6 +177,34 @@ async fn diff_coverage_uses_the_changed_lines_of_the_pull_request() {
 }
 
 #[tokio::test]
+async fn diff_min_fails_a_pull_request_below_it_but_never_gates_main() {
+    let d = tempfile::tempdir().unwrap();
+    write(d.path(), "lcov.info", LCOV);
+    let api = format!("http://127.0.0.1:{}", github().await);
+    let pr = |min: &str| {
+        ctx(
+            d.path(),
+            &[("FLOW_WITH_FILES", "lcov.info"), ("FLOW_WITH_REPO", "Acme/app"), ("FLOW_WITH_REF", "refs/pull/7/head"), ("FLOW_WITH_DIFF_MIN", min), ("GITHUB_TOKEN", "ghs_test"), ("FLOW_GITHUB_API", &api)],
+        )
+    };
+    // 1 of the 2 changed lines is covered: 50%
+    let err = run(&pr("80"), "coverage").await.unwrap_err();
+    assert!(err.contains("diff coverage 50.0%") && err.contains("below the minimum 80%"), "{err}");
+    // the result is still reported before the step fails
+    assert_eq!(report(d.path()).0.coverage.unwrap().diff_total, 2);
+    run(&pr("50"), "coverage").await.unwrap();
+    assert!(run(&pr("eighty"), "coverage").await.unwrap_err().contains("must be a number"));
+    // main: no pull request, nothing to gate, lines_pct still reported
+    let _ = std::fs::remove_file(d.path().join("flow-output"));
+    run(&ctx(d.path(), &[("FLOW_WITH_FILES", "lcov.info"), ("FLOW_WITH_REF", "refs/heads/main"), ("FLOW_WITH_DIFF_MIN", "80")]), "coverage").await.unwrap();
+    assert!(!report(d.path()).1["lines_pct"].is_empty());
+    // a diff that cannot be read fails the gate
+    let _ = std::fs::remove_file(d.path().join("flow-output"));
+    let c = ctx(d.path(), &[("FLOW_WITH_FILES", "lcov.info"), ("FLOW_WITH_REPO", "Acme/app"), ("FLOW_WITH_PR", "7"), ("FLOW_WITH_DIFF_MIN", "80"), ("GITHUB_TOKEN", "t"), ("FLOW_GITHUB_API", "http://127.0.0.1:1")]);
+    assert!(run(&c, "coverage").await.unwrap_err().contains("cannot be checked"));
+}
+
+#[tokio::test]
 async fn scan_secrets_runs_gitleaks_and_keeps_no_secret() {
     let d = tempfile::tempdir().unwrap();
     let bin = script(

@@ -18,6 +18,7 @@ pub mod runners;
 pub mod schedules;
 pub mod secrets;
 pub mod store;
+pub mod templates;
 pub mod web;
 pub mod work;
 
@@ -32,5 +33,6 @@ pub use notices::DELIVER_JOB;
 pub use radiance_flow_proto::v1 as pb;
 pub use runners::sha256_hex;
 pub use secrets::SecretKey;
+pub use templates::{TemplateFetcher, TemplateFuture};
 pub use web::WebSession;
 pub use work::End;

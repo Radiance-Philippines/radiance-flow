@@ -125,7 +125,7 @@ async fn a_pipeline_passes_outputs_waits_for_approval_and_reruns_only_what_faile
     let e = open(dir.path(), &c);
     let mut watch = e.subscribe_watch();
     let mut line = runner(&e, "t", &["default"], 4).await;
-    let v = e.validate_pipeline("name: x\nsteps:\n  a:\n    job: a\n    needs: [b]\n");
+    let v = e.validate_pipeline("name: x\nsteps:\n  a:\n    job: a\n    needs: [b]\n").await;
     assert!(!v.ok && !v.errors.is_empty());
     e.put_pipeline(pb::PutPipelineRequest { yaml: PIPE.into(), ..Default::default() }, "owner").await.unwrap();
     let run = e.run_pipeline(pb::RunPipelineRequest { pipeline: "ship".into(), ..Default::default() }, "owner", "manual").await.unwrap();

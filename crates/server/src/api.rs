@@ -146,7 +146,7 @@ impl Api {
             // the owner's online edit of a repo pipeline: committed to the repo first (owner, 2026-11-16:
             // "Mag-commit pabalik sa repo"), then saved at that commit
             let gh = self.github.as_ref().ok_or_else(|| Error::Unavailable("no GitHub token configured".into()))?;
-            let v = self.engine.validate_pipeline(&r.yaml);
+            let v = self.engine.validate_pipeline(&r.yaml).await;
             if !v.ok {
                 return Err(Error::Invalid(v.errors.join("; ")));
             }
@@ -160,7 +160,7 @@ impl Api {
 
     pub async fn pipelines_validate(&self, p: &Principal, r: pb::ValidateRequest) -> Result<pb::ValidateResponse> {
         p.require_monitor()?;
-        Ok(self.engine.validate_pipeline(&r.yaml))
+        Ok(self.engine.validate_pipeline(&r.yaml).await)
     }
 
     pub async fn pipelines_get(&self, p: &Principal, r: pb::PipelineRef) -> Result<pb::Pipeline> {

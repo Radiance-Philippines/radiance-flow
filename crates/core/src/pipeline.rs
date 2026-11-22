@@ -215,10 +215,13 @@ pub(crate) fn changed_files(body: &serde_json::Value) -> Option<Vec<String>> {
 }
 
 impl Engine {
-    fn validate_yaml(&self, yaml: &str) -> std::result::Result<pl::PipelineDef, Vec<String>> {
-        let def = pl::parse(yaml).map_err(|e| errors_text(&e))?;
+    /// Expands the templates, parses and validates. Returns the plain definition and what the expansion made
+    /// (its YAML is what a run keeps, so a run never fetches a template again).
+    async fn validate_yaml(&self, yaml: &str) -> std::result::Result<(pl::PipelineDef, pl::Expanded), Vec<String>> {
+        let expanded = self.expand_yaml(yaml).await?;
+        let def = pl::parse(&expanded.yaml).map_err(|e| errors_text(&e))?;
         let errs = pl::validate(&def, &pl::ValidateOptions { machine_labels: self.cfg.machine_labels.clone() });
-        if errs.is_empty() { Ok(def) } else { Err(errors_text(&errs)) }
+        if errs.is_empty() { Ok((def, expanded)) } else { Err(errors_text(&errs)) }
     }
 
     fn pipeline_proto(def: Option<&pl::PipelineDef>, base: pb::Pipeline) -> pb::Pipeline {
@@ -243,21 +246,22 @@ impl Engine {
         }
     }
 
-    pub fn validate_pipeline(&self, yaml: &str) -> pb::ValidateResponse {
-        match self.validate_yaml(yaml) {
-            Ok(def) => pb::ValidateResponse {
+    pub async fn validate_pipeline(&self, yaml: &str) -> pb::ValidateResponse {
+        match self.validate_yaml(yaml).await {
+            Ok((def, expanded)) => pb::ValidateResponse {
                 ok: true,
                 errors: Vec::new(),
                 parsed: Some(Self::pipeline_proto(Some(&def), pb::Pipeline { name: def.name.clone(), yaml: yaml.into(), ..Default::default() })),
+                warnings: expanded.warnings,
             },
-            Err(errors) => pb::ValidateResponse { ok: false, errors, parsed: None },
+            Err(errors) => pb::ValidateResponse { ok: false, errors, parsed: None, warnings: Vec::new() },
         }
     }
 
     /// Saves a pipeline (its YAML is checked first). A repo pipeline's online edit is committed to the repo by the
     /// server before this is called, with the new commit's sha.
     pub async fn put_pipeline(self: &Arc<Self>, req: pb::PutPipelineRequest, actor: &str) -> Result<pb::Pipeline> {
-        let def = self.validate_yaml(&req.yaml).map_err(|e| Error::Invalid(e.join("; ")))?;
+        let (def, _) = self.validate_yaml(&req.yaml).await.map_err(|e| Error::Invalid(e.join("; ")))?;
         let source = if req.source == PipelineSource::Repo as i32 { PipelineSource::Repo } else { PipelineSource::Flow };
         if source == PipelineSource::Repo && (req.repo.is_empty() || req.path.is_empty()) {
             return Err(Error::Invalid("a repo pipeline needs its repo and path".into()));
@@ -427,8 +431,8 @@ impl Engine {
         changed: Option<&[String]>,
         body: &serde_json::Value,
     ) -> SyncOutcome {
-        let def = match self.validate_yaml(yaml) {
-            Ok(d) => d,
+        let def = match self.validate_yaml(yaml).await {
+            Ok((d, _)) => d,
             Err(e) => return SyncOutcome::Failed(e.join("; ")),
         };
         if !def.on.matches_push(git_ref) {
@@ -482,8 +486,8 @@ impl Engine {
         let src_ref = format!("refs/pull/{}/head", pr.number);
         let mut out = Vec::new();
         for (path, yaml) in files {
-            let def = match self.validate_yaml(&yaml) {
-                Ok(d) => d,
+            let def = match self.validate_yaml(&yaml).await {
+                Ok((d, _)) => d,
                 Err(e) => {
                     out.push((path, SyncOutcome::Failed(e.join("; "))));
                     continue;
@@ -562,7 +566,9 @@ impl Engine {
         let RunSeed { name, yaml, sha, src_repo, src_ref, snapshot } = seed;
         let name = name.as_str();
         let pull_request = trigger == PR_TRIGGER;
-        let def = self.validate_yaml(&yaml).map_err(|e| Error::Invalid(e.join("; ")))?;
+        // the run keeps the expanded YAML: a template is read once, when the run starts
+        let (def, expanded) = self.validate_yaml(&yaml).await.map_err(|e| Error::Invalid(e.join("; ")))?;
+        let yaml = expanded.yaml;
         let params = pl::resolve_params(&def, &given).map_err(|e| Error::Invalid(errors_text(&e).join("; ")))?;
         let hash = pl::params_hash(&params);
         let now = self.now();
@@ -1178,6 +1184,7 @@ fn run_proto(id: Id, row: &RunRow, steps: &[StepRow], def: Option<&pl::PipelineD
                     needs: d.map_or_else(|| s.needs.clone(), |d| d.needs.clone()),
                     approved_by: s.approved_by.clone(),
                     runner: s.runner.clone(),
+                    template: d.and_then(|d| d.from_template.clone()).unwrap_or_default(),
                 }
             })
             .collect(),

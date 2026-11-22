@@ -401,6 +401,8 @@ pub struct Engine {
     pub(crate) status_gate: tokio::sync::Mutex<()>,
     /// The GitHub App's check runs and installation tokens (set by the server).
     pub(crate) gh: crate::github::Wiring,
+    /// Pipeline templates fetched so far (docs/STEPS.md, Templates).
+    pub(crate) tpl: crate::templates::Templates,
     pub started_ms: i64,
     pub(crate) stopping: std::sync::atomic::AtomicBool,
 }
@@ -436,6 +438,7 @@ impl Engine {
             status_poster: Mutex::new(None),
             status_gate: tokio::sync::Mutex::new(()),
             gh: Default::default(),
+            tpl: Default::default(),
             started_ms: now,
             stopping: std::sync::atomic::AtomicBool::new(false),
         });

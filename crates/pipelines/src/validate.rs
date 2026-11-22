@@ -104,6 +104,11 @@ pub fn validate(def: &PipelineDef, opts: &ValidateOptions) -> Vec<Error> {
     }
 
     for (id, sd) in &def.steps {
+        if let Some(t) = &sd.template {
+            v.err(def.step_line(id), format!("step `{id}` uses template `{t}`, which was not expanded (templates are expanded before validation; see docs/STEPS.md, Templates)"));
+        } else if sd.parameters.is_some() {
+            v.err(def.step_line(id), format!("step `{id}`: `parameters` only goes with `template`"));
+        }
         if !valid_step_id(id) {
             v.err(def.step_line(id), format!("step id `{id}` must match ^[a-z0-9_-]{{1,64}}$"));
         }

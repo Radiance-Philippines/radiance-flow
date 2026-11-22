@@ -79,12 +79,29 @@ enum Cmd {
         #[command(subcommand)]
         cmd: SecretsCmd,
     },
+    /// Pipeline checks that need no running Flow.
+    Pipeline {
+        #[command(subcommand)]
+        cmd: PipelineCmd,
+    },
     /// Pipelines from YAML files (each one checked first).
     Import {
         #[arg(long, default_value = "/etc/radiance-flow/flow.toml")]
         config: PathBuf,
         #[arg(long)]
         dir: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum PipelineCmd {
+    /// Prints a pipeline with its `template:` entries expanded and checks it like Flow does. Template repositories are
+    /// read from local folders: `--templates devops-utilities=../devops-utilities` (the commit is not looked up).
+    Expand {
+        file: PathBuf,
+        /// `<repository name>=<folder>`, repeatable; the name is the repository's name without the owner.
+        #[arg(long = "templates", value_name = "NAME=DIR")]
+        templates: Vec<String>,
     },
 }
 
@@ -231,6 +248,7 @@ fn main() -> ExitCode {
             Cmd::Doctor { config } => ops::doctor(&config),
             Cmd::Backup { config, to, keep } => ops::backup(&config, &to, keep),
             Cmd::Export { config, out } => ops::export(&config, &out),
+            Cmd::Pipeline { cmd: PipelineCmd::Expand { file, templates } } => ops::pipeline_expand(&file, &templates),
             Cmd::Import { config, dir } => ops::import(&config, &dir),
             Cmd::Web { cmd: WebCmd::Handoff { config, name, role, user } } => ops::web_handoff(&config, &name, &role, &user),
         }
