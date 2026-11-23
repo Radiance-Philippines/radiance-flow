@@ -313,6 +313,14 @@ pub async fn run(ctx: &Ctx) -> Result<(), String> {
         totals.branches_total += f.br_total;
         totals.branches_hit += f.br_hit;
     }
+    // `diff_min` (percent): on a pull request the step fails, after reporting, when the changed lines are covered less
+    // than that. Off a pull request nothing is gated. A diff that cannot be read fails it too: a gate that cannot
+    // look must not pass.
+    let diff_min: Option<f64> = match ctx.with("diff_min") {
+        None => None,
+        Some(t) => Some(t.trim().parse::<f64>().ok().filter(|v| (0.0..=100.0).contains(v)).ok_or_else(|| format!("diff_min `{t}` must be a number from 0 to 100"))?),
+    };
+    let mut diff_err = None;
     let mut extra = Vec::new();
     match diff::changed_lines(ctx).await {
         Ok(Some(changed)) => {
@@ -325,7 +333,10 @@ pub async fn run(ctx: &Ctx) -> Result<(), String> {
         }
         Ok(None) => {}
         // the numbers are still good: say why the diff is missing, never fail the step for it
-        Err(e) => eprintln!("coverage: diff coverage skipped: {e}"),
+        Err(e) => {
+            eprintln!("coverage: diff coverage skipped: {e}");
+            diff_err = Some(e);
+        }
     }
     let pct = |h: i64, t: i64| if t > 0 { format!("{:.2}", h as f64 * 100.0 / t as f64) } else { String::new() };
     extra.push(("lines_pct", pct(totals.lines_hit, totals.lines_total)));
@@ -334,7 +345,18 @@ pub async fn run(ctx: &Ctx) -> Result<(), String> {
         .iter()
         .map(|f| FileCoverage { path: f.path.clone(), lines_total: f.lines_total(), lines_hit: f.lines_hit(), branches_total: f.br_total, branches_hit: f.br_hit })
         .collect();
-    emit(ctx, QualityPart { kind: "coverage".into(), tool: seen.into(), coverage: Some(totals), files: per_file, ..Default::default() }, &extra)
+    let verdict = diff_min.map(|min| {
+        if let Some(e) = &diff_err {
+            return Err(format!("diff coverage could not be read, so the minimum {min}% cannot be checked: {e}"));
+        }
+        if totals.has_diff && totals.diff_total > 0 && (totals.diff_hit as f64) * 100.0 < min * (totals.diff_total as f64) {
+            let got = totals.diff_hit as f64 * 100.0 / totals.diff_total as f64;
+            return Err(format!("diff coverage {got:.1}% ({} of {} changed lines) is below the minimum {min}%", totals.diff_hit, totals.diff_total));
+        }
+        Ok(())
+    });
+    emit(ctx, QualityPart { kind: "coverage".into(), tool: seen.into(), coverage: Some(totals), files: per_file, ..Default::default() }, &extra)?;
+    verdict.unwrap_or(Ok(()))
 }
 
 #[cfg(test)]

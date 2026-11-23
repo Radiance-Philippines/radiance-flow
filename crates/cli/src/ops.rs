@@ -268,6 +268,41 @@ pub fn import(config: &Path, dir: &Path) -> Result<(), String> {
     if bad.is_empty() { Ok(()) } else { Err(format!("{} file(s) refused", bad.len())) }
 }
 
+/// `radiance-flow pipeline expand <file> --templates name=dir`: the expanded YAML on stdout, warnings and errors on stderr.
+pub fn pipeline_expand(file: &Path, templates: &[String]) -> Result<(), String> {
+    use radiance_flow_pipelines as pl;
+    let yaml = std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let mut dirs: Vec<(String, std::path::PathBuf)> = Vec::new();
+    for t in templates {
+        let (name, dir) = t.split_once('=').ok_or_else(|| format!("--templates {t}: expected NAME=DIR"))?;
+        dirs.push((name.to_ascii_lowercase(), dir.into()));
+    }
+    let mut fetch = |need: &pl::Need| -> Result<pl::Fetched, String> {
+        match need {
+            // locally there is no commit to look up; the files come from the folder as they are
+            pl::Need::Ref { .. } => Ok(pl::Fetched::Sha("0".repeat(40))),
+            pl::Need::File { repo, path, .. } => {
+                let short = repo.rsplit('/').next().unwrap_or(repo).to_ascii_lowercase();
+                let dir = dirs.iter().find(|(n, _)| *n == short).map(|(_, d)| d).ok_or_else(|| format!("no --templates {short}=DIR given"))?;
+                std::fs::read_to_string(dir.join(path)).map(pl::Fetched::File).map_err(|e| format!("{}: {e}", dir.join(path).display()))
+            }
+        }
+    };
+    let join = |e: &[pl::Error]| e.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n");
+    let out = pl::expand_with(&yaml, &pl::ExpandOptions::default(), &mut fetch).map_err(|e| join(&e))?;
+    let def = pl::parse(&out.yaml).map_err(|e| join(&e))?;
+    let errs = pl::validate(&def, &pl::ValidateOptions { machine_labels: vec!["ribs02".into(), "store-vps".into()] });
+    for w in &out.warnings {
+        eprintln!("warning: {w}");
+    }
+    if !errs.is_empty() {
+        return Err(join(&errs));
+    }
+    print!("{}", out.yaml);
+    eprintln!("ok: {} steps", def.steps.len());
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

@@ -46,6 +46,8 @@ pub struct Config {
     pub timezone: String,
     /// Runner labels that mean "a machine" (ribs02, store-vps): pipeline steps for them never take trigger values.
     pub machine_labels: Vec<String>,
+    /// The repositories pipeline templates may be read from (`owner/name`, no case). Nothing else is ever fetched.
+    pub template_repos: Vec<String>,
     /// Pipeline `${{ secrets.x }}` values (masked in logs and outputs).
     pub secrets: BTreeMap<String, String>,
     /// The key that encrypts the secrets saved in the database (none: they cannot be saved or read).
@@ -83,6 +85,7 @@ impl Default for Config {
             silenced_jobs: Vec::new(),
             timezone: "Asia/Manila".into(),
             machine_labels: vec!["machine".into(), "ribs02".into(), "store-vps".into()],
+            template_repos: vec!["Radiance-Philippines/devops-utilities".into()],
             secrets: BTreeMap::new(),
             secret_key: None,
             version: env!("CARGO_PKG_VERSION").into(),
@@ -401,6 +404,8 @@ pub struct Engine {
     pub(crate) status_gate: tokio::sync::Mutex<()>,
     /// The GitHub App's check runs and installation tokens (set by the server).
     pub(crate) gh: crate::github::Wiring,
+    /// Pipeline templates fetched so far (docs/STEPS.md, Templates).
+    pub(crate) tpl: crate::templates::Templates,
     pub started_ms: i64,
     pub(crate) stopping: std::sync::atomic::AtomicBool,
 }
@@ -436,6 +441,7 @@ impl Engine {
             status_poster: Mutex::new(None),
             status_gate: tokio::sync::Mutex::new(()),
             gh: Default::default(),
+            tpl: Default::default(),
             started_ms: now,
             stopping: std::sync::atomic::AtomicBool::new(false),
         });

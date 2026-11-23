@@ -71,6 +71,7 @@ message ValidateResponse {
   bool ok = 1;
   repeated string errors = 2;   // "line 12: step deploy needs unknown step bild"
   Pipeline parsed = 3;
+  repeated string warnings = 4; // e.g. a template read from a moving branch
 }
 
 message PipelineRef {
@@ -122,6 +123,7 @@ message StepRun {
   repeated string needs = 11;
   string approved_by = 12;
   string runner = 13;              // the runner of the job's current or last attempt ("" = none yet)
+  string template = 14;            // the template file this step came from ("" = written in the pipeline itself)
 }
 
 message PipelineRun {

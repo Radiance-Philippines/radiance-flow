@@ -67,6 +67,8 @@ pub async fn build(flow: FlowToml, apps: &AppsToml, engine: Arc<Engine>) -> Resu
         engine.set_status_poster(Arc::new(g.clone()));
         engine.set_check_poster(Arc::new(g.clone()));
         engine.set_repo_tokens(Arc::new(g.clone()));
+        // pipeline templates (devops-utilities and other repositories of the organisation)
+        engine.set_template_fetcher(Arc::new(g.clone()));
     }
     let api = Arc::new(api::Api {
         engine: Arc::clone(&engine),

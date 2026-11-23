@@ -11,6 +11,7 @@
 
 mod def;
 mod error;
+mod expand;
 mod params;
 mod plan;
 mod template;
@@ -23,6 +24,9 @@ pub use def::{
     MAX_MATRIX, MatrixSource, OnDef, ParamDef, ParamType, PathVerdict, PipelineDef, PullRequestDef, PushDef, StepDef, When, glob_match, parse,
 };
 pub use error::Error;
+pub use expand::{
+    ExpandError, ExpandOptions, Expanded, Fetched, Library, MAX_DEPTH, MAX_EXPANDED_BYTES, MAX_INCLUDES, MAX_STEPS, MAX_TEMPLATE_BYTES, Need, UsedTemplate, expand, expand_with,
+};
 pub use params::{params_hash, resolve_params};
 pub use plan::{Action, GithubTokenRequest, RenderedJob, RunState, Source, StepRun, StepState, apply_action, plan, rerun_failed};
 pub use validate::{MAX_GROUPS, ValidateOptions, valid_group_name, validate};

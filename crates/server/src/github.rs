@@ -12,7 +12,7 @@
 use std::sync::Arc;
 
 use base64::Engine as _;
-use radiance_flow_core::{CheckFuture, CheckPoster, CheckRun, CommitStatus, Error, PostFuture, RepoTokens, Result, ScopedError, ScopedFuture, StatusPoster, TokenFuture};
+use radiance_flow_core::{CheckFuture, CheckPoster, CheckRun, CommitStatus, Error, PostFuture, RepoTokens, Result, ScopedError, ScopedFuture, StatusPoster, TemplateFetcher, TemplateFuture, TokenFuture};
 use radiance_flow_ghclient::{Cred, GhClient, Pacing, RateLimit, Req, Resp};
 use serde::Deserialize;
 
@@ -82,6 +82,57 @@ fn valid_path(path: &str) -> bool {
         && (path.ends_with(".yml") || path.ends_with(".yaml"))
         && !path.contains("..")
         && path.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_./".contains(&b))
+}
+
+const SHA_ACCEPT: &str = "application/vnd.github.sha";
+
+impl GitHub {
+    /// The commit a tag or branch of a template repository points at (40 hex digits).
+    async fn template_sha(&self, repo: &str, git_ref: &str) -> Result<String> {
+        if !valid_repo(repo) || git_ref.is_empty() || git_ref.len() > 100 || !git_ref.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_./".contains(&b)) || git_ref.contains("..") {
+            return Err(Error::Invalid("template repo or ref".into()));
+        }
+        let cred = self.cred_for(repo).await?;
+        let url = format!("{}/repos/{repo}/commits/{git_ref}", self.api);
+        let res = self.call(&cred, Req::get(url).accept(SHA_ACCEPT)).await?;
+        if !res.ok() {
+            return Err(Error::Unavailable(format!("GitHub {}: no commit for {git_ref}", res.status)));
+        }
+        let sha = res.text().trim().to_ascii_lowercase();
+        if sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()) { Ok(sha) } else { Err(Error::Unavailable("GitHub gave no commit sha".into())) }
+    }
+
+    /// One template file at a commit.
+    async fn template_file(&self, repo: &str, sha: &str, path: &str) -> Result<String> {
+        let path_ok = !path.is_empty() && !path.contains("..") && path.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_./".contains(&b));
+        if !valid_repo(repo) || sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) || !path_ok {
+            return Err(Error::Invalid("template repo, sha or path".into()));
+        }
+        let cred = self.cred_for(repo).await?;
+        let url = format!("{}/repos/{repo}/contents/{path}", self.api);
+        let res = self.call(&cred, Req::get(url).query("ref", sha).accept(RAW)).await?;
+        if res.status == 404 {
+            return Err(Error::Unavailable(format!("{path} is not in {repo} at {}", &sha[..7])));
+        }
+        if !res.ok() {
+            return Err(Error::Unavailable(format!("GitHub {}: {path}", res.status)));
+        }
+        let text = res.text();
+        if text.len() > MAX_FILE {
+            return Err(Error::Invalid(format!("{path} is over {} KiB", MAX_FILE / 1024)));
+        }
+        Ok(text)
+    }
+}
+
+impl TemplateFetcher for GitHub {
+    fn resolve<'a>(&'a self, repo: &'a str, git_ref: &'a str) -> TemplateFuture<'a> {
+        Box::pin(async move { self.template_sha(repo, git_ref).await.map_err(|e| e.to_string()) })
+    }
+
+    fn file<'a>(&'a self, repo: &'a str, sha: &'a str, path: &'a str) -> TemplateFuture<'a> {
+        Box::pin(async move { self.template_file(repo, sha, path).await.map_err(|e| e.to_string()) })
+    }
 }
 
 fn gh(e: radiance_flow_ghclient::Error) -> Error {

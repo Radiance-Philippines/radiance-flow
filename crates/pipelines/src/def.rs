@@ -26,6 +26,9 @@ pub struct PipelineDef {
     /// `${{ vars.X }}` from. Earlier groups win over later ones; the pipeline's and repository's own values win over all.
     #[serde(default, deserialize_with = "text_list", skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<String>,
+    /// Template repositories (`resources.repositories`), checked and used by [`crate::expand`] before validation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<serde_json::Value>,
     pub steps: IndexMap<String, StepDef>,
     #[serde(default, deserialize_with = "text_map")]
     pub outputs: IndexMap<String, String>,
@@ -281,6 +284,15 @@ pub struct StepDef {
     /// the job as a private file. Only on `job:` steps (docs/STEPS.md §8); absent means none.
     #[serde(default)]
     pub github_token: Option<String>,
+    /// A template entry (`laravel/test.yml@devops-utilities`): expanded before validation, never left in a valid pipeline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<String>,
+    /// The values of a template entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parameters: Option<serde_json::Value>,
+    /// Set by the expansion: the template file (and commit) this step came from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_template: Option<String>,
 }
 
 fn yes() -> bool {
