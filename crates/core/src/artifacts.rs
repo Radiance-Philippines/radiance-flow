@@ -62,6 +62,13 @@ impl Engine {
         let mut rows = Vec::new();
         for e in entries {
             let name = aw::clean_name(&e.name)?;
+            // only a list the worker rewrote counts: its key is exactly ours and no workspace path is left
+            if e.key.is_empty() || !e.path.is_empty() {
+                return Err(format!("artifact '{}' was not stored by a runner", e.name));
+            }
+            if e.key != aw::key(pipeline, number, &name) {
+                return Err(format!("artifact '{}' has a key that is not this run's", e.name));
+            }
             if name != e.name || e.size > aw::MAX_FILE_BYTES || e.sha256.len() != 64 || !e.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Err(format!("artifact '{}' is not valid", e.name));
             }

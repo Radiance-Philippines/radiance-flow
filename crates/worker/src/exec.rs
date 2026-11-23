@@ -201,6 +201,17 @@ impl Drop for TokenDir {
     }
 }
 
+/// `flow.artifacts` is the answer of an `upload-artifact` step after THIS worker stored its files (it holds the keys Flow
+/// trusts). Any other job, script or allow-listed, could print the same line, so it is taken out of every other result.
+pub fn strip_artifacts(job_name: &str, payload: &[u8], result: JobResult) -> JobResult {
+    let JobResult::Ok(mut map) = result else { return result };
+    let upload = job_name == crate::scripts::USES_JOB && matches!(Payload::parse(payload), Ok(Payload::Uses { step, .. }) if step == "upload-artifact");
+    if !upload {
+        map.remove(radiance_flow_proto::artifact_wire::OUTPUT_KEY);
+    }
+    JobResult::Ok(map)
+}
+
 /// Reads a file the job user controls: no symlinks, no FIFOs, at most `max` bytes (`None` when larger).
 fn read_untrusted(path: &Path, max: usize) -> std::io::Result<Option<Vec<u8>>> {
     let f = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)?;
@@ -298,6 +309,14 @@ impl Worker {
 
     /// Runs one attempt to its result.
     pub async fn run_job(&self, ctx: &JobCtx) -> JobResult {
+        let result = self.run_job_inner(ctx).await;
+        match ctx.job().spec.as_ref() {
+            Some(spec) => strip_artifacts(&spec.name, &spec.payload, result),
+            None => result,
+        }
+    }
+
+    async fn run_job_inner(&self, ctx: &JobCtx) -> JobResult {
         let Some(spec) = ctx.job().spec.as_ref() else {
             return refused("the job has no spec");
         };
@@ -824,6 +843,31 @@ fn collect_outputs(path: &Path) -> JobResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_upload_artifact_step_keeps_flow_artifacts() {
+        let out = || JobResult::Ok(HashMap::from([("flow.artifacts".to_string(), "[]".to_string()), ("x".to_string(), "1".to_string())]));
+        let keys = |r: JobResult| match r {
+            JobResult::Ok(m) => {
+                let mut k: Vec<String> = m.into_keys().collect();
+                k.sort();
+                k
+            }
+            _ => panic!("not ok"),
+        };
+        let up = br#"{"kind":"uses","step":"upload-artifact","run_id":"r"}"#;
+        let other = br#"{"kind":"uses","step":"tar","run_id":"r"}"#;
+        let run = br#"{"kind":"run","script":"echo","run_id":"r"}"#;
+        assert_eq!(keys(strip_artifacts("flow.uses", up, out())), ["flow.artifacts", "x"]);
+        assert_eq!(keys(strip_artifacts("flow.uses", other, out())), ["x"]);
+        assert_eq!(keys(strip_artifacts("flow.run", run, out())), ["x"]);
+        // a run step cannot pass as an upload step by naming its job flow.uses with a run payload
+        assert_eq!(keys(strip_artifacts("flow.uses", run, out())), ["x"]);
+        // an allow-listed job and a garbled payload
+        assert_eq!(keys(strip_artifacts("ribs.backup", b"{}", out())), ["x"]);
+        assert_eq!(keys(strip_artifacts("flow.uses", b"nope", out())), ["x"]);
+        assert!(matches!(strip_artifacts("flow.run", run, JobResult::Fail("x".into(), true)), JobResult::Fail(..)));
+    }
 
     fn cfg() -> (JobConfig, User) {
         let c = Config::parse(

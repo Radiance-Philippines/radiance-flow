@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime};
 
 use radiance_flow_proto::artifact_wire::{self as aw, Entry};
 use radiance_flow_worker::ArtifactsConfig;
-use radiance_flow_worker::artifacts::{cleanup, parse_request, select_expired, serve_on, store};
+use radiance_flow_worker::artifacts::{cleanup, open_beneath, parse_request, select_expired, serve_on, store};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 fn cfg(root: &Path) -> ArtifactsConfig {
@@ -39,14 +39,14 @@ fn stores_under_pipeline_and_run_number_with_mode_0640() {
     store(&cfg(&root), "826 ci/../x", 7, &ws, &mut out).unwrap();
     let got = aw::decode(&out[aw::OUTPUT_KEY]).unwrap();
     assert_eq!(got.len(), 1);
-    assert_eq!(got[0].key, "826_ci_.._x/7/evidence.html");
+    assert_eq!(got[0].key, aw::key("826 ci/../x", 7, "evidence"));
     assert!(got[0].path.is_empty());
     let file = root.join(&got[0].key);
     assert_eq!(std::fs::read(&file).unwrap(), b"<html>ok</html>");
     assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o640);
     // nothing escaped the root
     assert!(!d.path().join("x").exists());
-    assert!(root.join("826_ci_.._x/7").is_dir());
+    assert!(root.join(&got[0].key).is_file());
 }
 
 #[test]
@@ -61,7 +61,7 @@ fn checks_again_what_the_step_said() {
     let mut o = step(&ws, &[("a.html", b"one")]);
     std::fs::write(ws.join("a.html"), b"two").unwrap();
     assert!(store(&c, "p", 1, &ws, &mut o).unwrap_err().contains("changed after"));
-    assert!(!root.join("p/1/a.html").exists());
+    assert!(!root.join(aw::key("p", 1, "a")).exists());
     // a path that climbs out, an absolute one, an unclean name
     for path in ["../secret.html", "/etc/passwd.html"] {
         let e = Entry { name: "x".into(), path: path.into(), size: 1, sha256: sha(b"x"), key: String::new() };
@@ -76,7 +76,7 @@ fn checks_again_what_the_step_said() {
     std::os::unix::fs::symlink(d.path().join("secret.html"), ws.join("link.html")).unwrap();
     let e = Entry { name: "link".into(), path: "link.html".into(), size: 1, sha256: sha(b"s"), key: String::new() };
     let mut o = HashMap::from([(aw::OUTPUT_KEY.to_string(), aw::encode(&[e]).unwrap())]);
-    assert!(store(&c, "p", 1, &ws, &mut o).unwrap_err().contains("outside the workspace"));
+    assert!(store(&c, "p", 1, &ws, &mut o).unwrap_err().contains("plain file"));
     // no run number, no output
     assert!(store(&c, "p", 0, &ws, &mut HashMap::new()).is_err());
 }
@@ -95,7 +95,7 @@ fn ten_per_run_across_steps_and_a_same_name_is_replaced() {
     // replacing a0 and adding one is 9
     let again = [("a0.html", &b"new"[..]), ("b0.html", b"1")];
     store(&c, "p", 3, &ws, &mut step(&ws, &again)).unwrap();
-    assert_eq!(std::fs::read(root.join("p/3/a0.html")).unwrap(), b"new");
+    assert_eq!(std::fs::read(root.join(aw::key("p", 3, "a0"))).unwrap(), b"new");
     // another run has its own count
     store(&c, "p", 4, &ws, &mut step(&ws, &more)).unwrap();
 }
@@ -106,7 +106,7 @@ fn a_non_text_file_is_refused_even_if_the_step_missed_it() {
     let (ws, root) = (d.path().join("ws"), d.path().join("art"));
     let mut o = step(&ws, &[("a.html", &[0x7f, b'E', b'L', b'F', 0, 0])]);
     assert!(store(&cfg(&root), "p", 1, &ws, &mut o).unwrap_err().contains("HTML text"));
-    assert!(std::fs::read_dir(root.join("p/1")).unwrap().next().is_none(), "no partial file is left");
+    assert!(std::fs::read_dir(root.join(aw::clean_pipeline("p")).join("1")).unwrap().next().is_none(), "no partial file is left");
 }
 
 #[test]
@@ -137,7 +137,7 @@ fn cleanup_removes_old_runs_counts_them_and_keeps_the_rest() {
     let later = SystemTime::now() + 31 * Duration::from_secs(86_400);
     let got = cleanup(&root, later, 30);
     assert_eq!((got.runs, got.files, got.bytes), (3, 4, 8));
-    assert!(!root.join("p").exists() && !root.join("q").exists());
+    assert!(!root.join(aw::clean_pipeline("p")).exists() && !root.join(aw::clean_pipeline("q")).exists());
     assert!(root.exists());
 }
 
@@ -170,17 +170,66 @@ async fn the_listener_serves_one_file_and_nothing_else() {
     let (ws, root) = (d.path().join("ws"), d.path().join("art"));
     store(&cfg(&root), "p", 1, &ws, &mut step(&ws, &[("e.html", b"<b>hi</b>")])).unwrap();
     std::fs::write(d.path().join("outside.html"), "secret").unwrap();
-    std::os::unix::fs::symlink(d.path().join("outside.html"), root.join("p/1/evil.html")).unwrap();
+    std::os::unix::fs::symlink(d.path().join("outside.html"), root.join(aw::clean_pipeline("p")).join("1/evil.html")).unwrap();
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
     tokio::spawn(serve_on(l, root, "s3".into()));
-    let (status, body) = fetch(addr, "/a/p/1/e.html", Some("s3")).await;
+    let k = aw::key("p", 1, "e");
+    let pd = aw::clean_pipeline("p");
+    let (status, body) = fetch(addr, &format!("/a/{k}"), Some("s3")).await;
     assert_eq!((status.as_str(), body.as_slice()), ("HTTP/1.1 200 OK", &b"<b>hi</b>"[..]));
-    assert!(fetch(addr, "/a/p/1/e.html", None).await.0.contains("401"));
-    assert!(fetch(addr, "/a/p/1/e.html", Some("wrong")).await.0.contains("401"));
-    assert!(fetch(addr, "/a/p/1/none.html", Some("s3")).await.0.contains("404"));
+    assert!(fetch(addr, &format!("/a/{k}"), None).await.0.contains("401"));
+    assert!(fetch(addr, &format!("/a/{k}"), Some("wrong")).await.0.contains("401"));
+    assert!(fetch(addr, &format!("/a/{pd}/1/none.html"), Some("s3")).await.0.contains("404"));
     assert!(fetch(addr, "/a/p/1/../../x.html", Some("s3")).await.0.contains("400"));
     // a symlink inside the folder is not followed
-    let (status, body) = fetch(addr, "/a/p/1/evil.html", Some("s3")).await;
+    let (status, body) = fetch(addr, &format!("/a/{pd}/1/evil.html"), Some("s3")).await;
     assert!(status.contains("404") && body.is_empty());
+}
+
+#[test]
+fn a_file_swapped_for_a_link_after_the_check_is_not_followed() {
+    let d = tempfile::tempdir().unwrap();
+    let (ws, root) = (d.path().join("ws"), d.path().join("art"));
+    let secret = d.path().join("shadow");
+    std::fs::write(&secret, "root:x:secret").unwrap();
+    // the step checked a plain file and hashed it ...
+    let mut out = step(&ws, &[("out/a.html", b"<b>fine</b>")]);
+    // ... and before the worker copies it, the file is replaced by a link to a file only the worker may read
+    std::fs::remove_file(ws.join("out/a.html")).unwrap();
+    std::os::unix::fs::symlink(&secret, ws.join("out/a.html")).unwrap();
+    let e = store(&cfg(&root), "p", 1, &ws, &mut out).unwrap_err();
+    assert!(e.contains("plain file"), "{e}");
+    assert!(!root.join(aw::key("p", 1, "a")).exists(), "nothing was copied");
+    // the same with a folder on the way: out/ becomes a link to a folder that holds the secret under the same name
+    let mut out = step(&ws, &[("sub/b.html", b"<b>fine</b>")]);
+    let elsewhere = d.path().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::write(elsewhere.join("b.html"), "root:x:secret").unwrap();
+    std::fs::remove_dir_all(ws.join("sub")).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, ws.join("sub")).unwrap();
+    let e = store(&cfg(&root), "p", 1, &ws, &mut out).unwrap_err();
+    assert!(e.contains("plain file"), "{e}");
+    assert!(!root.join(aw::key("p", 1, "b")).exists());
+}
+
+#[test]
+fn open_beneath_refuses_links_anywhere_and_reads_plain_files() {
+    let d = tempfile::tempdir().unwrap();
+    let ws = d.path().join("ws");
+    std::fs::create_dir_all(ws.join("a/b")).unwrap();
+    std::fs::write(ws.join("a/b/c.html"), "ok").unwrap();
+    std::fs::write(d.path().join("outside.html"), "no").unwrap();
+    std::os::unix::fs::symlink(d.path().join("outside.html"), ws.join("a/l.html")).unwrap();
+    std::os::unix::fs::symlink(d.path(), ws.join("up")).unwrap();
+    std::os::unix::fs::symlink("b", ws.join("a/bb")).unwrap();
+    let read = |rel: &str| -> Result<String, String> {
+        let mut s = String::new();
+        std::io::Read::read_to_string(&mut open_beneath(&ws, Path::new(rel))?, &mut s).map_err(|e| e.to_string())?;
+        Ok(s)
+    };
+    assert_eq!(read("a/b/c.html").unwrap(), "ok");
+    for bad in ["a/l.html", "up/outside.html", "a/bb/c.html", "../outside.html", "/etc/hosts", "a/b", ""] {
+        assert!(read(bad).is_err(), "{bad}");
+    }
 }

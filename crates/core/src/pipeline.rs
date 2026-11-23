@@ -939,7 +939,11 @@ impl Engine {
                 reports.push((s.key.clone(), report));
             }
             // the same for the `.html` artifacts a step kept on its runner: only metadata is stored
-            if let Some(list) = crate::artifacts::take(&mut kept_outputs) {
+            // (any step may print the key, so it is always taken out; only an `uses: upload-artifact` step's list is kept)
+            let upload = def.steps.get(&s.step).is_some_and(|d| d.uses.as_deref() == Some("upload-artifact"));
+            if let Some(list) = crate::artifacts::take(&mut kept_outputs)
+                && upload
+            {
                 kept_files.push((s.key.clone(), list));
             }
             let job = job_of.get(&s.key).copied().or(base.job_id);

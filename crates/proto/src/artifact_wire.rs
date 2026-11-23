@@ -48,11 +48,21 @@ pub fn clean_name(raw: &str) -> Result<String, String> {
     Ok(s)
 }
 
-/// A pipeline name as one folder name (same alphabet, never empty, never starts with a dot).
+/// A pipeline name as one folder name: a readable prefix (cleaned, at most 40 characters) and `-` and 16 hex digits of
+/// the SHA-256 of the EXACT name. The cleaning loses information (`a b` and `a_b` look alike, a long name is cut), so the
+/// hash is what keeps two pipelines apart; the prefix is only for people reading the folder.
 pub fn clean_pipeline(raw: &str) -> String {
     let s: String = raw.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '_' }).collect();
-    let s: String = s.trim_start_matches('.').chars().take(MAX_PART).collect();
-    if s.is_empty() { "pipeline".into() } else { s }
+    let s: String = s.trim_start_matches('.').chars().take(40).collect();
+    let s = if s.is_empty() { "pipeline".to_owned() } else { s };
+    let h = ring::digest::digest(&ring::digest::SHA256, raw.as_bytes());
+    let hex: String = h.as_ref().iter().take(8).map(|b| format!("{b:02x}")).collect();
+    format!("{s}-{hex}")
+}
+
+/// Is this a folder name [`clean_pipeline`] could have made (the shape only: the alphabet, no leading dot)?
+fn pipeline_segment(p: &str) -> bool {
+    !p.is_empty() && p.len() <= MAX_PART && !p.starts_with('.') && p.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 /// `<pipeline>/<run number>/<name>.html`: where a file lives under the artifact root.
@@ -64,8 +74,7 @@ pub fn key(pipeline: &str, number: i64, name: &str) -> String {
 pub fn valid_key(key: &str) -> bool {
     let parts: Vec<&str> = key.split('/').collect();
     let [p, n, f] = parts.as_slice() else { return false };
-    !p.is_empty()
-        && clean_pipeline(p) == *p
+    pipeline_segment(p)
         && !n.is_empty()
         && n.len() <= 12
         && n.bytes().all(|b| b.is_ascii_digit())
@@ -122,18 +131,36 @@ mod tests {
         assert!(clean_name("...").is_err());
         assert!(clean_name("").is_err());
         assert_eq!(clean_name(&"a".repeat(300)).unwrap().len(), MAX_PART);
-        assert_eq!(clean_pipeline("../x y"), "_x_y");
-        assert_eq!(clean_pipeline("..."), "pipeline");
-        assert_eq!(clean_pipeline("826 ci/prod"), "826_ci_prod");
+        assert!(clean_pipeline("../x y").starts_with("_x_y-"));
+        assert!(clean_pipeline("...").starts_with("pipeline-"));
+        assert!(clean_pipeline("826 ci/prod").starts_with("826_ci_prod-"));
+        assert!(pipeline_segment(&clean_pipeline("../../etc")) && !clean_pipeline("../../etc").contains('/'));
     }
 
     #[test]
     fn keys() {
-        assert_eq!(key("826 ci", 12, "evidence"), "826_ci/12/evidence.html");
-        assert!(valid_key("826_ci/12/evidence.html"));
+        let k = key("826 ci", 12, "evidence");
+        assert!(k.starts_with("826_ci-") && k.ends_with("/12/evidence.html"), "{k}");
+        assert!(valid_key(&k));
+        assert!(valid_key("826_ci-0123456789abcdef/12/evidence.html"));
         for bad in ["../12/a.html", "p/../a.html", "p/1/a.txt", "p/x/a.html", "p/1/../a.html", "p//a.html", "/p/1/a.html", "p/1/a/b.html", "p/1/.a.html", "p/1/a b.html"] {
             assert!(!valid_key(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn two_pipelines_never_share_a_folder() {
+        // names that clean to the same text, a name cut at 40 characters, dots and slashes
+        let names = ["a b", "a_b", "a/b", "a.b", &"x".repeat(60), &format!("{}y", "x".repeat(60)), "..", "...", "", "pipeline", "CI", "ci"];
+        let mut seen = std::collections::HashSet::new();
+        for n in names {
+            let c = clean_pipeline(n);
+            assert!(pipeline_segment(&c), "{n:?} -> {c}");
+            assert!(seen.insert(c.clone()), "{n:?} collides: {c}");
+        }
+        assert_eq!(clean_pipeline("a b"), clean_pipeline("a b"), "the same name is always the same folder");
+        // two names that differ only in case are different folders too (a case-insensitive disk is not assumed)
+        assert_ne!(key("CI", 1, "n"), key("ci", 1, "n"));
     }
 
     #[test]

@@ -28,7 +28,7 @@ async fn runner_file(State(r): State<Runner>, headers: HeaderMap, Path((p, n, f)
         return StatusCode::UNAUTHORIZED.into_response();
     }
     r.hits.fetch_add(1, Ordering::SeqCst);
-    if (p.as_str(), n.as_str(), f.as_str()) == ("826_ci", "5", "evidence.html") { HTML.into_response() } else { StatusCode::NOT_FOUND.into_response() }
+    if format!("{p}/{n}/{f}") == aw::key("826 ci", 5, "evidence") { HTML.into_response() } else { StatusCode::NOT_FOUND.into_response() }
 }
 
 struct Fx {
@@ -61,7 +61,7 @@ async fn fx(with_source: bool) -> Fx {
         artifacts: with_source.then(|| ArtifactSource::new(&format!("http://{addr}/"), "s3cret".into()).unwrap()),
     };
     let (owner, staff) = (session(&engine, "owner").await, session(&engine, "staff").await);
-    let e = Entry { name: "evidence".into(), path: String::new(), size: HTML.len() as u64, sha256: "a".repeat(64), key: String::new() };
+    let e = Entry { name: "evidence".into(), path: String::new(), size: HTML.len() as u64, sha256: "a".repeat(64), key: aw::key("826 ci", 5, "evidence") };
     engine.artifacts_ingest(Id::parse(RUN).unwrap(), "826 ci", 5, "evidence_upload", &aw::encode(&[e]).unwrap()).await.unwrap();
     Fx { w, engine, clock, hits, owner, staff, _dir: dir }
 }
@@ -152,23 +152,38 @@ async fn odd_requests_and_a_missing_runner() {
     let none = fx(false).await;
     assert_eq!(file(&none.w, &none.owner, "ip", RUN, "evidence", false).await.status(), StatusCode::SERVICE_UNAVAILABLE);
     // the runner lost the file (its own cleanup): the same "expired" answer
-    let e = Entry { name: "gone".into(), path: String::new(), size: 1, sha256: "b".repeat(64), key: String::new() };
+    let e = Entry { name: "gone".into(), path: String::new(), size: 1, sha256: "b".repeat(64), key: aw::key("826 ci", 5, "gone") };
     f.engine.artifacts_ingest(Id::parse(RUN).unwrap(), "826 ci", 5, "s", &aw::encode(&[e]).unwrap()).await.unwrap();
     assert_eq!(file(&f.w, &f.owner, "ip", RUN, "gone", false).await.status(), StatusCode::GONE);
 }
 
 #[tokio::test]
-async fn what_a_step_reports_is_checked_and_the_key_is_ours() {
+async fn only_what_the_worker_rewrote_is_ingested() {
     let f = fx(true).await;
     let run = Id::parse(RUN).unwrap();
-    let ok = Entry { name: "a".into(), path: String::new(), size: 1, sha256: "c".repeat(64), key: "../../etc/passwd".into() };
-    f.engine.artifacts_ingest(run, "826 ci", 5, "s", &aw::encode(&[ok]).unwrap()).await.unwrap();
-    let a = f.engine.artifact_of(run, "a").await.unwrap().unwrap();
-    assert_eq!(a.key, "826_ci/5/a.html", "the key comes from the pipeline and run number, not from the step");
-    for (name, size, sha) in [("../x", 1u64, "c".repeat(64)), ("b", aw::MAX_FILE_BYTES + 1, "c".repeat(64)), ("b", 1, "zz".into())] {
-        let e = Entry { name: name.into(), path: String::new(), size, sha256: sha, key: String::new() };
-        assert!(f.engine.artifacts_ingest(run, "p", 1, "s", &aw::encode(&[e]).unwrap()).await.is_err(), "{name} {size}");
+    let sha = "c".repeat(64);
+    let entry = |name: &str, path: &str, key: &str| Entry { name: name.into(), path: path.into(), size: 1, sha256: sha.clone(), key: key.into() };
+    let ingest = |e: Entry| {
+        let engine = f.engine.clone();
+        async move { engine.artifacts_ingest(run, "826 ci", 5, "s", &aw::encode(&[e]).unwrap()).await }
+    };
+    // what the step itself printed (a workspace path, no key) is refused: the worker did not rewrite it
+    assert!(ingest(entry("a", "out/a.html", "")).await.unwrap_err().contains("not stored by a runner"));
+    // a key but still a path
+    assert!(ingest(entry("a", "out/a.html", &aw::key("826 ci", 5, "a"))).await.is_err());
+    // a key of another pipeline, another run, another name, or a traversal
+    for bad in [aw::key("other", 5, "a"), aw::key("826 ci", 6, "a"), aw::key("826 ci", 5, "b"), "../../etc/passwd".to_owned(), String::new()] {
+        assert!(ingest(entry("a", "", &bad)).await.is_err(), "{bad}");
     }
-    let too_many: Vec<Entry> = (0..11).map(|i| Entry { name: format!("n{i}"), path: String::new(), size: 1, sha256: "c".repeat(64), key: String::new() }).collect();
-    assert!(f.engine.artifacts_ingest(run, "p", 1, "s", &serde_json::to_string(&too_many).unwrap()).await.is_err());
+    assert!(f.engine.artifact_of(run, "a").await.unwrap().is_none());
+    // the exact key is accepted, and it is the one stored
+    ingest(entry("a", "", &aw::key("826 ci", 5, "a"))).await.unwrap();
+    assert_eq!(f.engine.artifact_of(run, "a").await.unwrap().unwrap().key, aw::key("826 ci", 5, "a"));
+    // limits still hold
+    for (name, size, hash) in [("../x", 1u64, sha.clone()), ("b", aw::MAX_FILE_BYTES + 1, sha.clone()), ("b", 1, "zz".to_owned())] {
+        let e = Entry { name: name.into(), path: String::new(), size, sha256: hash, key: aw::key("826 ci", 5, "b") };
+        assert!(f.engine.artifacts_ingest(run, "826 ci", 5, "s", &aw::encode(&[e]).unwrap()).await.is_err(), "{name} {size}");
+    }
+    let too_many: Vec<Entry> = (0..11).map(|i| entry(&format!("n{i}"), "", &aw::key("826 ci", 5, &format!("n{i}")))).collect();
+    assert!(f.engine.artifacts_ingest(run, "826 ci", 5, "s", &serde_json::to_string(&too_many).unwrap()).await.is_err());
 }

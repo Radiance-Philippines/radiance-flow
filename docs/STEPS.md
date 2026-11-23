@@ -618,13 +618,20 @@ dashboard yet), **"tapos .html file lang ang artifact"**, kept on **ribs02 `/srv
 - **Where it goes.** The step runs in the sandbox and only checks and lists (`flow.artifacts` output: name, workspace
   path, size, sha256; hash and size are also in the step's `count` and `bytes` outputs). The **worker** then copies the files
   (`[artifacts]` in `worker.toml`, below) to `<root>/<pipeline>/<run number>/<name>.html`, owned by the worker's user, mode
-  0640, folders 0750; pipeline and name are cleaned to `[A-Za-z0-9._-]`, so no `..` and no slash can get in. The worker
-  checks everything again (the step is untrusted): `.html`, size, the sha256 against the step's, symlinks (opened
-  `O_NOFOLLOW`, and the real path must stay inside the workspace), the NUL sniff, the count. A refused file fails the step.
+  0640, folders 0750. The artifact name is cleaned to `[A-Za-z0-9._-]`. The folder of the pipeline is `<readable prefix, at most
+  40 characters>-<16 hex of the SHA-256 of the exact pipeline name>`, so two pipelines never share a folder even when their
+  names clean to the same text; no `..` and no slash can get in. The worker checks everything again (the step is untrusted):
+  `.html`, size, the sha256 against the step's, the NUL sniff, the count. The workspace belongs to an unprivileged user who may
+  swap a file for a link at any moment, so the worker opens each file **beneath the workspace without following any symlink and
+  without a check-then-open gap** (the workspace directory is opened `O_NOFOLLOW|O_DIRECTORY`, then every name relative to the
+  directory it already holds, `O_NOFOLLOW`; no unsafe code). A refused file fails the step.
   A runner without `[artifacts]` fails the step too.
 - **What Flow keeps.** Only metadata, per run: name, step, size, sha256 and the key (rebuilt by Flow from the pipeline name and
   run number, never taken from the step); table `artifacts` (`IF NOT EXISTS`, rows dropped after 90 days). `flow.artifacts`
-  is removed from the step's outputs, like `flow.quality`. **The bytes never go through cloud01 on upload.**
+  is removed from every step's outputs, like `flow.quality`, but **only a step whose definition is `uses: upload-artifact` is
+  ingested, and only a list the worker rewrote** (every entry has a key that is exactly this run's and no workspace path; else
+  the list is refused and logged). The worker also drops `flow.artifacts` from every other job's result, so a `run:` step cannot
+  print a list. **The bytes never go through cloud01 on upload.**
 - **Retention.** The worker deletes run folders whose newest change is older than `keep_days` (30), at start and every 6
   hours, and logs `artifact cleanup removed runs=… files=… bytes=…`. Empty pipeline folders go too. The web app shows
   "expired after 30 days" from the upload time even before the runner's cleanup ran.
@@ -633,11 +640,11 @@ dashboard yet), **"tapos .html file lang ang artifact"**, kept on **ribs02 `/srv
 ```toml
 [artifacts]
 root = "/srv/data/flow-artifacts"      # <root>/<pipeline>/<run number>/<name>.html
-listen = "100.115.18.2:7421"           # the mesh address; without it nothing is served
+listen = "100.73.89.34:7421"           # the mesh address; without it nothing is served
 secret_file = "/etc/radiance-flow/artifacts.secret"   # 0600; the bearer secret Flow sends
 keep_days = 30
 ```
-`flow.toml` on cloud01: `[artifacts] url = "http://100.115.18.2:7421"` and `secret_file` (the same secret).
+`flow.toml` on cloud01: `[artifacts] url = "http://100.73.89.34:7421"` and `secret_file` (the same secret).
 
 ### The run page
 **Run -> Artifacts** (tab next to Steps, with the count): name, size, step, uploaded; **Open** (new tab) and **Download**.

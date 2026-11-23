@@ -8,6 +8,7 @@
 //!   bearer secret; the bytes never stay on Flow's machine.
 use std::collections::HashMap;
 use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -47,6 +48,37 @@ fn open_untrusted(p: &Path) -> Result<std::fs::File, String> {
     Ok(f)
 }
 
+/// Opens `rel` under the workspace `ws` without ever following a symlink, in any component, and without a window between
+/// a check and the open: the workspace belongs to an unprivileged user who can swap a file for a link at any moment, and
+/// this process may read more than that user may. The directory is opened first (`O_NOFOLLOW | O_DIRECTORY`), then each
+/// name is opened relative to the directory already held, as `/proc/self/fd/<held>/<name>` (the held directory is the
+/// one magic link that is followed; the name never is: `O_NOFOLLOW`, and `O_DIRECTORY` for every part but the last).
+/// That is `openat` with no unsafe code. A link anywhere under `ws` fails the open (ELOOP / ENOTDIR).
+pub fn open_beneath(ws: &Path, rel: &Path) -> Result<std::fs::File, String> {
+    let mut names = Vec::new();
+    for c in rel.components() {
+        match c {
+            Component::Normal(n) => names.push(n),
+            _ => return Err("the path must be plain names".into()),
+        }
+    }
+    if names.is_empty() {
+        return Err("empty path".into());
+    }
+    let open = |p: &Path, flags: i32| std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | flags).open(p);
+    let mut held = open(ws, libc::O_DIRECTORY).map_err(|e| format!("workspace: {e}"))?;
+    let last = names.len() - 1;
+    for (i, name) in names.iter().enumerate() {
+        let via = PathBuf::from(format!("/proc/self/fd/{}", held.as_raw_fd())).join(name);
+        let next = open(&via, if i == last { libc::O_NONBLOCK } else { libc::O_DIRECTORY }).map_err(|e| format!("{}: {e}", name.to_string_lossy()))?;
+        held = next;
+    }
+    if !held.metadata().map_err(|e| e.to_string())?.is_file() {
+        return Err("not a regular file".into());
+    }
+    Ok(held)
+}
+
 /// Copies the artifacts named in `outputs[flow.artifacts]` (paths are relative to `ws`) and replaces that output with
 /// the final list (`key`, no `path`). An error fails the step.
 #[allow(clippy::implicit_hasher)]
@@ -59,7 +91,6 @@ pub fn store(cfg: &ArtifactsConfig, pipeline: &str, number: i64, ws: &Path, outp
     if number < 1 {
         return Err("this step has no run number to file its artifacts under".into());
     }
-    let ws_real = std::fs::canonicalize(ws).map_err(|e| format!("cannot read the workspace: {e}"))?;
     // the artifact root is the operator's folder; the two folders below it are ours
     std::fs::create_dir_all(&cfg.root).map_err(|e| format!("cannot create {}: {e}", cfg.root.display()))?;
     let pdir = cfg.root.join(aw::clean_pipeline(pipeline));
@@ -91,12 +122,8 @@ pub fn store(cfg: &ArtifactsConfig, pipeline: &str, number: i64, ws: &Path, outp
         if e.path.is_empty() || rel.is_absolute() || rel.components().any(|c| !matches!(c, Component::Normal(_))) {
             return Err(format!("artifact '{}' has a bad path", e.name));
         }
-        let real = std::fs::canonicalize(ws.join(rel)).map_err(|err| format!("cannot read artifact '{}': {err}", e.name))?;
-        if !real.starts_with(&ws_real) {
-            return Err(format!("artifact '{}' is outside the workspace", e.name));
-        }
-        let file_name = real.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let mut src = open_untrusted(&real)?;
+        let file_name = rel.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let mut src = open_beneath(ws, rel).map_err(|err| format!("artifact '{}' is not a plain file inside the workspace ({err})", e.name))?;
         let len = src.metadata().map_err(|e| e.to_string())?.len();
         aw::check_file(&file_name, len)?;
         let tmp = dir.join(format!(".{}.tmp", e.name));

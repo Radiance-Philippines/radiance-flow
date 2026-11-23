@@ -74,7 +74,7 @@ impl ArtifactsConfig {
         if let Some(l) = &self.listen
             && l.parse::<std::net::SocketAddr>().is_err()
         {
-            return Err(err(format!("[artifacts] listen {l:?} must look like 100.115.18.3:7421")));
+            return Err(err(format!("[artifacts] listen {l:?} must look like 100.73.89.34:7421")));
         }
         if let Some(f) = &self.secret_file
             && !f.is_absolute()
