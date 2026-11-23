@@ -538,6 +538,10 @@ async fn the_web_app_signs_in_through_the_admins_link_and_guards_its_api() {
     assert_eq!(r.headers()["cache-control"], "no-store");
     let me: serde_json::Value = http.get(format!("{base}/auth/me")).header("cookie", &cookie).send().await.unwrap().json().await.unwrap();
     assert_eq!((me["name"].as_str(), me["role"].as_str()), (Some("Juan"), Some("owner")));
+    // the run page's Artifacts tab is answered by the API on the app's host, not by the app's index.html
+    let r = http.get(format!("{base}/_flow/artifacts/01M83ZK5F66R6RKBFADJTW3252")).header("cookie", &cookie).send().await.unwrap();
+    let ct = r.headers().get("content-type").map(|v| v.to_str().unwrap().to_string()).unwrap_or_default();
+    assert!(ct.starts_with("application/json"), "artifacts list on the web host is JSON, got {} {ct}", r.status());
     // the API: the cookie needs X-Flow-CSRF; then the owner may change things
     let call = |m: &str, csrf: bool, c: &str| {
         let mut b = http.post(format!("{base}/radiance.flow.v1.{m}")).header("cookie", c.to_string()).header("Content-Type", "application/json");
