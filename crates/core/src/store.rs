@@ -264,6 +264,7 @@ fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
     // the GitHub App's tables are not numbered (IF NOT EXISTS), see github.rs
     conn.execute_batch(crate::github::TABLES)?;
     conn.execute_batch(crate::quality::TABLES)?;
+    conn.execute_batch(crate::artifacts::TABLES)?;
     let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if v >= SCHEMA_VERSION {
         return Ok(());

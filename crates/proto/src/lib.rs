@@ -12,4 +12,5 @@ pub const DESCRIPTOR: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/flow_des
 
 pub use v1::*;
 
+pub mod artifact_wire;
 pub mod quality_wire;

@@ -424,6 +424,9 @@ fn build_job(
             "network": sd.network.unwrap_or(false),
             "env": env,
             "run_id": st.run_id,
+            // where `upload-artifact` files go: <pipeline>/<run number>/ (the worker cleans the name)
+            "pipeline": def.name,
+            "run_number": st.number,
         }))
     } else {
         for (k, t) in &sd.with {
@@ -1160,7 +1163,7 @@ mod tests {
             job.payload,
             Some(json!({
                 "kind": "uses", "step": "checkout", "with": {"repo": "o/r", "sha": "a".repeat(40)},
-                "network": true, "env": {"GITHUB_TOKEN": "ghp_x"}, "run_id": "01RUN"
+                "network": true, "env": {"GITHUB_TOKEN": "ghp_x"}, "run_id": "01RUN", "pipeline": "p", "run_number": s.number
             }))
         );
         assert_eq!(job.secrets_used, ["ghp_x"]);

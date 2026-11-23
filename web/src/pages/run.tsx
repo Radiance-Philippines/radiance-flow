@@ -7,6 +7,8 @@ import {
     ChevronsDown,
     ChevronsUp,
     ExternalLink,
+    FileText,
+    ListChecks,
     RotateCcw,
     ServerCog,
     ThumbsDown,
@@ -15,6 +17,7 @@ import {
 import { useEffect, useMemo, useState } from 'react';
 import { RunCanvas, RunHistory } from '@/components/flow/canvas/lazy';
 import { runNodes } from '@/lib/canvas/run-graph';
+import { ArtifactsTab, useArtifactCount } from '@/components/flow/artifacts';
 import {
     Boundary,
     ConfirmDialog,
@@ -181,6 +184,8 @@ function View({ run }: { run: Run }) {
         attention?.key ?? steps[0]?.key ?? null,
     );
     const [cancel, setCancel] = useState(false);
+    const [tab, setTab] = useState<'steps' | 'artifacts'>('steps');
+    const artifactCount = useArtifactCount(run.id);
     const step = steps.find((s) => s.key === picked) ?? null;
     const reason = owner ? undefined : OWNER_ONLY_REASON;
     const group = useMemo(
@@ -270,6 +275,45 @@ function View({ run }: { run: Run }) {
                 started won’t.
             </ConfirmDialog>
 
+            <div
+                role="tablist"
+                aria-label="Run"
+                className="flex gap-1 border-b"
+                data-test="run-tabs"
+            >
+                {(
+                    [
+                        ['steps', 'Steps', ListChecks, null],
+                        ['artifacts', 'Artifacts', FileText, artifactCount],
+                    ] as const
+                ).map(([id, label, Icon, count]) => (
+                    <button
+                        key={id}
+                        type="button"
+                        role="tab"
+                        id={`run-tab-${id}`}
+                        aria-selected={tab === id}
+                        onClick={() => setTab(id)}
+                        data-test={`run-tab-${id}`}
+                        className={cn(
+                            'inline-flex items-center gap-1.5 border-b-2 border-transparent px-3 py-2 text-sm',
+                            tab === id
+                                ? 'border-[#f38a35] font-medium'
+                                : 'text-muted-foreground',
+                        )}
+                    >
+                        <Icon className="size-4" /> {label}
+                        {count !== null && count > 0 && (
+                            <span className="rounded-full bg-muted px-1.5 text-xs">
+                                {count}
+                            </span>
+                        )}
+                    </button>
+                ))}
+            </div>
+            {tab === 'artifacts' && <ArtifactsTab run={run.id} />}
+            {tab === 'steps' && (
+                <>
             {run.params && Object.keys(run.params).length > 0 && (
                 <p className="flex flex-wrap gap-x-4 gap-y-1 text-sm">
                     {Object.entries(run.params).map(([k, v]) => (
@@ -384,6 +428,8 @@ function View({ run }: { run: Run }) {
                         </p>
                     ))}
                 </Callout>
+            )}
+                </>
             )}
         </>
     );

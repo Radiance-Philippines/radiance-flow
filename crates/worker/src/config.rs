@@ -36,6 +36,56 @@ pub struct Config {
     /// The script runner (`flow.run` and `flow.uses` jobs); see `docs/STEPS.md` §2.
     #[serde(default)]
     pub scripts: Option<ScriptsConfig>,
+    /// Where `upload-artifact` files are kept and served from; see `docs/STEPS.md` §10.
+    #[serde(default)]
+    pub artifacts: Option<ArtifactsConfig>,
+}
+
+fn default_keep_days() -> i64 {
+    30
+}
+
+/// `[artifacts]`: the folder the `upload-artifact` step's `.html` files go to, and the read-only listener Flow fetches
+/// them from when someone opens one (the bytes stay on this machine).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArtifactsConfig {
+    /// `/srv/data/flow-artifacts`: `<root>/<pipeline>/<run number>/<name>.html`.
+    pub root: PathBuf,
+    /// `ip:port` to listen on (the mesh address). Without it nothing is served and Flow cannot show the files.
+    #[serde(default)]
+    pub listen: Option<String>,
+    /// The shared secret Flow sends as `Authorization: Bearer`; 0600 like `token_file`. Required with `listen`.
+    #[serde(default)]
+    pub secret_file: Option<PathBuf>,
+    /// Folders older than this many days are deleted (default 30).
+    #[serde(default = "default_keep_days")]
+    pub keep_days: i64,
+}
+
+impl ArtifactsConfig {
+    fn validate(&self) -> Result<()> {
+        if !plain_path(&self.root) || self.root == Path::new("/") {
+            return Err(err("[artifacts] root must be an absolute path of letters, digits and / . _ - (not /)"));
+        }
+        if self.listen.is_some() && self.secret_file.is_none() {
+            return Err(err("[artifacts] listen needs secret_file"));
+        }
+        if let Some(l) = &self.listen
+            && l.parse::<std::net::SocketAddr>().is_err()
+        {
+            return Err(err(format!("[artifacts] listen {l:?} must look like 100.73.89.34:7421")));
+        }
+        if let Some(f) = &self.secret_file
+            && !f.is_absolute()
+        {
+            return Err(err("[artifacts] secret_file must be an absolute path"));
+        }
+        if !(1..=3650).contains(&self.keep_days) {
+            return Err(err("[artifacts] keep_days must be 1..=3650"));
+        }
+        Ok(())
+    }
 }
 
 fn default_memory_max() -> String {
@@ -275,6 +325,9 @@ impl Config {
             && !d.is_absolute()
         {
             return Err(err("state_dir must be an absolute path"));
+        }
+        if let Some(a) = &self.artifacts {
+            a.validate()?;
         }
         if let Some(scripts) = &self.scripts {
             scripts.validate()?;

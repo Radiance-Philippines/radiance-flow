@@ -57,6 +57,20 @@ pub struct FlowToml {
     /// Flow's own web app (flow.radianceph.com): off when absent.
     #[serde(default)]
     pub web: Option<WebToml>,
+    /// Where the runner keeps pipeline artifacts (`upload-artifact`): the run page fetches a file from there when someone
+    /// opens it. Off when absent (the Artifacts tab then lists files but cannot show them).
+    #[serde(default)]
+    pub artifacts: Option<ArtifactsToml>,
+}
+
+/// `[artifacts]`: the runner's artifact listener (its `[artifacts] listen`) and the secret it expects.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArtifactsToml {
+    /// `http://100.73.89.34:7421`: ribs02 on the mesh.
+    pub url: String,
+    /// The shared secret, sent as `Authorization: Bearer`.
+    pub secret_file: PathBuf,
 }
 
 /// `[secrets_store]`: the 32-byte key (64 hex digits) for secrets at rest. Create it with `radiance-flow secrets-key new`.

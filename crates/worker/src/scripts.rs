@@ -81,6 +81,11 @@ pub enum Payload {
         #[serde(default)]
         env: BTreeMap<String, String>,
         run_id: String,
+        /// The pipeline's name and the run's number: the folder an `upload-artifact` step's files go to.
+        #[serde(default)]
+        pipeline: String,
+        #[serde(default)]
+        run_number: i64,
     },
 }
 

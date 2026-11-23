@@ -89,6 +89,7 @@ GitHub base URL from `FLOW_GITHUB_API` (default https://api.github.com) so tests
 | `scan-secrets` | path, mode, config | gitleaks (§7) | findings |
 | `scan-deps` | lockfiles | osv-scanner (§7) | findings, lockfiles |
 | `sast` | sarif or config, kind, path | Opengrep, or import a SARIF file (§7) | findings |
+| `upload-artifact` | files (globs), name | keeps `.html` files on the runner for 30 days (§10) | count, bytes |
 
 ## 4. The canvas (web/, #13)
 - Pipelines → a pipeline → tabs **Canvas** (default) | **YAML**. Built with React Flow (`@xyflow/react`) and dagre
@@ -593,3 +594,78 @@ steps:
   prints the expanded YAML and validates it like Flow does (machine labels `ribs02`, `store-vps`); the commit is not
   looked up locally, files come from the folder.
 - **Not supported (yet).** Conditional insertion (`${{ if }}`), `${{ each }}`, templates for `on:` or `params:`.
+
+## 10. Artifacts: one `.html` file per test run (`upload-artifact`)
+Owner, 2026-11-23: "saan na pupunta ang evidence? ... walang artifacts page sa flow" -> artifacts only for now (no
+dashboard yet), **"tapos .html file lang ang artifact"**, kept on **ribs02 `/srv/data`, 30 days**.
+
+```yaml
+  evidence:
+    needs: [tests]
+    uses: upload-artifact
+    queue: ribs
+    runs_on: [ribs02]
+    with: { files: "evidence.html", name: evidence }
+```
+| with | |
+|---|---|
+| `files` | space-separated globs (same rules as `sha256`: inside the workspace, `*` and `?` in one path part). Every match must be a regular file ending in `.html`. |
+| `name` | optional; the artifact's name (default: the file name without `.html`). Only with one file. Cleaned to `[A-Za-z0-9._-]`, at most 80 characters. |
+
+- **Only `.html`.** Anything else (`.htm`, `.png`, `.html.txt`, no extension, a file with a NUL byte in its first 4 KB) fails the
+  step with a readable error. At most **50 MB per file** and **10 artifacts per run** (counting earlier steps of the same
+  run; a name that is uploaded again replaces the old file).
+- **Where it goes.** The step runs in the sandbox and only checks and lists (`flow.artifacts` output: name, workspace
+  path, size, sha256; hash and size are also in the step's `count` and `bytes` outputs). The **worker** then copies the files
+  (`[artifacts]` in `worker.toml`, below) to `<root>/<pipeline>/<run number>/<name>.html`, owned by the worker's user, mode
+  0640, folders 0750. The artifact name is cleaned to `[A-Za-z0-9._-]`. The folder of the pipeline is `<readable prefix, at most
+  40 characters>-<16 hex of the SHA-256 of the exact pipeline name>`, so two pipelines never share a folder even when their
+  names clean to the same text; no `..` and no slash can get in. The worker checks everything again (the step is untrusted):
+  `.html`, size, the sha256 against the step's, the NUL sniff, the count. The workspace belongs to an unprivileged user who may
+  swap a file for a link at any moment, so the worker opens each file **beneath the workspace without following any symlink and
+  without a check-then-open gap** (the workspace directory is opened `O_NOFOLLOW|O_DIRECTORY`, then every name relative to the
+  directory it already holds, `O_NOFOLLOW`; no unsafe code). A refused file fails the step.
+  A runner without `[artifacts]` fails the step too.
+- **What Flow keeps.** Only metadata, per run: name, step, size, sha256 and the key (rebuilt by Flow from the pipeline name and
+  run number, never taken from the step); table `artifacts` (`IF NOT EXISTS`, rows dropped after 90 days). `flow.artifacts`
+  is removed from every step's outputs, like `flow.quality`, but **only a step whose definition is `uses: upload-artifact` is
+  ingested, and only a list the worker rewrote** (every entry has a key that is exactly this run's and no workspace path; else
+  the list is refused and logged). The worker also drops `flow.artifacts` from every other job's result, so a `run:` step cannot
+  print a list. **The bytes never go through cloud01 on upload.**
+- **Retention.** The worker deletes run folders whose newest change is older than `keep_days` (30), at start and every 6
+  hours, and logs `artifact cleanup removed runs=… files=… bytes=…`. Empty pipeline folders go too. The web app shows
+  "expired after 30 days" from the upload time even before the runner's cleanup ran.
+
+`worker.toml` on ribs02:
+```toml
+[artifacts]
+root = "/srv/data/flow-artifacts"      # <root>/<pipeline>/<run number>/<name>.html
+listen = "100.73.89.34:7421"           # the mesh address; without it nothing is served
+secret_file = "/etc/radiance-flow/artifacts.secret"   # 0600; the bearer secret Flow sends
+keep_days = 30
+```
+`flow.toml` on cloud01: `[artifacts] url = "http://100.73.89.34:7421"` and `secret_file` (the same secret).
+
+### The run page
+**Run -> Artifacts** (tab next to Steps, with the count): name, size, step, uploaded; **Open** (new tab) and **Download**.
+Who may: the same as viewing the run (any signed-in session, owner or staff). Endpoints on the web host, session cookie
+required (a missing or bad cookie is 401, a principal without the monitor scope 403):
+- `GET /_flow/artifacts/<run id>` -> `{"artifacts":[{name, step, size, sha256, createdAt, expiresAt, expired, keepDays}]}`
+- `GET /_flow/artifact/<run id>/<name>[?download=1]` -> the file, fetched from the runner on demand over the mesh
+  (`GET <url>/a/<key>` with `Authorization: Bearer <secret>`; the runner's listener is read-only, serves only keys of the
+  form `<pipeline>/<number>/<name>.html` and opens files `O_NOFOLLOW`) and streamed; nothing is stored on cloud01.
+  410 `expired after 30 days` when the time is up or the runner no longer has the file; 503 when `[artifacts]` is not set
+  on Flow; 502 when the runner cannot be reached.
+
+The file is somebody's HTML, so it is **sandboxed** and cannot touch Flow:
+`Content-Security-Policy: sandbox allow-scripts; default-src 'none'; img-src data:; font-src data:; media-src data:;
+style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`
+(no `allow-same-origin`: the page gets an opaque origin, so its scripts cannot read Flow's cookies or storage or call Flow;
+`default-src 'none'` leaves them no network), plus `X-Content-Type-Options: nosniff`, `Cache-Control: private, no-store`,
+`Referrer-Policy: no-referrer`, `Cross-Origin-Resource-Policy: same-origin`, `Content-Disposition: inline` (or
+`attachment` for Download).
+
+### Evidence: one self-contained HTML per test run
+`report/evidence.yml@devops-utilities` (v1.1.0) builds `evidence.html` from the run's outputs (Playwright JUnit and
+screenshots inlined as `data:` URIs and scaled with ffmpeg, PHPUnit JUnit, Clover coverage with a per-file table; failed
+tests first) and uploads it with this step. See that repository's README.

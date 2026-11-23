@@ -924,6 +924,7 @@ impl Engine {
         }
         let mut writes: Vec<(String, String, i64, String, i32, Option<[u8; 16]>, String, bool, bool, String, bool, i64, i64, i64, bool)> = Vec::new();
         let mut reports: Vec<(String, String)> = Vec::new();
+        let mut kept_files: Vec<(String, String)> = Vec::new();
         for s in &state.steps {
             let old = steps.iter().find(|o| o.run.key == s.key);
             let fresh = new_rows.iter().find(|o| o.run.key == s.key);
@@ -936,6 +937,14 @@ impl Engine {
             let mut kept_outputs = s.outputs.clone();
             if let Some(report) = crate::quality::take_report(&mut kept_outputs) {
                 reports.push((s.key.clone(), report));
+            }
+            // the same for the `.html` artifacts a step kept on its runner: only metadata is stored
+            // (any step may print the key, so it is always taken out; only an `uses: upload-artifact` step's list is kept)
+            let upload = def.steps.get(&s.step).is_some_and(|d| d.uses.as_deref() == Some("upload-artifact"));
+            if let Some(list) = crate::artifacts::take(&mut kept_outputs)
+                && upload
+            {
+                kept_files.push((s.key.clone(), list));
             }
             let job = job_of.get(&s.key).copied().or(base.job_id);
             let started = if s.state == StepState::Running && base.started_at == 0 { now } else { base.started_at };
@@ -957,6 +966,12 @@ impl Engine {
                 base.generation,
                 is_new,
             ));
+        }
+        for (key, list) in kept_files {
+            match self.artifacts_ingest(run, &row.pipeline, row.number, &key, &list).await {
+                Ok(n) => tracing::info!("run {run} step {key}: {n} artifact(s) kept"),
+                Err(e) => tracing::warn!("run {run} step {key}: artifacts refused: {e}"),
+            }
         }
         for (key, report) in reports {
             if row.src_repo.is_empty() {
