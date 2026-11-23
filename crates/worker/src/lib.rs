@@ -9,6 +9,7 @@
 //! * [`run`]: the loop (reconnects forever, stops cleanly on SIGTERM).
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+pub mod artifacts;
 pub mod config;
 pub mod exec;
 pub mod outputs;
@@ -19,7 +20,7 @@ pub mod scripts;
 mod setup;
 pub mod stats;
 
-pub use config::{Config, JobConfig, ParamConfig, ParamType, ScriptsConfig, ShellsConfig, TokenLevel};
+pub use config::{ArtifactsConfig, Config, JobConfig, ParamConfig, ParamType, ScriptsConfig, ShellsConfig, TokenLevel};
 pub use exec::Worker;
 pub use passwd::{Passwd, User};
 pub use run::{run, run_config, run_worker};

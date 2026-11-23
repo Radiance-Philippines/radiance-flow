@@ -107,6 +107,8 @@ pub fn http_router(app: App, compat: Option<Router>) -> Router {
         .route("/hooks/github-app", post(github_app_hook))
         .route("/hooks/{id}", post(hook_route))
         .route("/_flow/health", get(health))
+        .route("/_flow/artifacts/{run}", get(artifacts_list))
+        .route("/_flow/artifact/{run}/{name}", get(artifact_file))
         .route("/v1/secrets/{*path}", get(secret_get_route))
         .route("/{service}/{method}", post(connect_route))
         .layer(DefaultBodyLimit::max(crate::connect::MAX_BODY))
@@ -179,6 +181,31 @@ async fn web_connect(State(app): State<App>, uri: Uri, headers: HeaderMap, Peer(
         }
     };
     crate::web::secure(resp, &headers)
+}
+
+/// The run page's Artifacts tab: the list (JSON).
+async fn artifacts_list(State(app): State<App>, headers: HeaderMap, Peer(peer): Peer, axum::extract::Path(run): axum::extract::Path<String>) -> Response {
+    let Some(w) = web_of(&app) else { return StatusCode::NOT_FOUND.into_response() };
+    let ip = peer.map_or_else(|| "local".to_string(), |p| p.ip().to_string());
+    crate::web::secure(crate::artifacts_web::list(&w, &headers, &ip, &run).await, &headers)
+}
+
+/// One artifact, sandboxed (its own CSP replaces the app's: `crate::artifacts_web::SANDBOX_CSP`).
+async fn artifact_file(
+    State(app): State<App>,
+    headers: HeaderMap,
+    uri: Uri,
+    Peer(peer): Peer,
+    axum::extract::Path((run, name)): axum::extract::Path<(String, String)>,
+) -> Response {
+    let Some(w) = web_of(&app) else { return StatusCode::NOT_FOUND.into_response() };
+    let ip = peer.map_or_else(|| "local".to_string(), |p| p.ip().to_string());
+    let download = uri.query().is_some_and(|q| q.split('&').any(|kv| kv == "download=1"));
+    let ok = crate::artifacts_web::file(&w, &headers, &ip, &run, &name, download).await;
+    if ok.headers().contains_key(header::CONTENT_SECURITY_POLICY) {
+        return ok;
+    }
+    crate::web::secure(ok, &headers)
 }
 
 /// The app's live view: a signed-in session, same origin only.

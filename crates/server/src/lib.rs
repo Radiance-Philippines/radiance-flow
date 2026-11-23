@@ -1,6 +1,7 @@
 //! The Radiance Flow server: gRPC, Connect unary, the /ws WebSocket, inbound and outbound webhooks, the HTTPS job
 //! caller for Hostinger, and the live hub compat routes, around one engine.
 pub mod api;
+pub mod artifacts_web;
 pub mod auth;
 pub mod config;
 pub mod connect;
@@ -119,6 +120,10 @@ pub async fn build(flow: FlowToml, apps: &AppsToml, engine: Arc<Engine>) -> Resu
             admin_url: w.admin_url.clone(),
             session_hours: w.session_hours,
             loopback_only: w.loopback_only,
+            artifacts: match &flow.artifacts {
+                Some(a) => Some(artifacts_web::ArtifactSource::new(&a.url, read_secret(&a.secret_file).map_err(|e| format!("{}: {e}", a.secret_file.display()))?)?),
+                None => None,
+            },
         })),
         None => None,
     };

@@ -23,6 +23,8 @@ tracing.workspace = true
 parking_lot.workspace = true
 # Only the O_NOFOLLOW / O_NONBLOCK constants (no unsafe, no libc calls).
 libc.workspace = true
+ring.workspace = true
+hex.workspace = true
 
 [dev-dependencies]
 tonic.workspace = true

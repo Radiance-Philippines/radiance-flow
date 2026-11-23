@@ -29,6 +29,8 @@ pub struct WebCtx {
     pub admin_url: String,
     pub session_hours: i64,
     pub loopback_only: bool,
+    /// Where `upload-artifact` files are fetched from (None: not set up).
+    pub artifacts: Option<crate::artifacts_web::ArtifactSource>,
 }
 
 /// The request's host name, lower case, without the port.

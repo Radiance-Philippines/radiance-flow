@@ -10,6 +10,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 mod archive;
+mod artifact;
 mod checkout;
 mod glob;
 mod http;
@@ -19,8 +20,9 @@ mod release;
 pub use glob::expand as expand_glob;
 
 /// The names `radiance-flow step` accepts.
-pub const STEPS: [&str; 11] =
-    ["checkout", "tar", "sha256", "release", "http", "wait-http", "test-report", "coverage", "scan-secrets", "scan-deps", "sast"];
+pub const STEPS: [&str; 12] = [
+    "checkout", "tar", "sha256", "release", "http", "wait-http", "test-report", "coverage", "scan-secrets", "scan-deps", "sast", "upload-artifact",
+];
 
 /// Everything a step reads: its variables, its working directory and where its outputs go.
 pub struct Ctx {
@@ -97,6 +99,7 @@ pub async fn run(ctx: &Ctx, name: &str) -> Result<(), String> {
         "scan-secrets" => quality::tools::scan_secrets(ctx).await,
         "scan-deps" => quality::tools::scan_deps(ctx).await,
         "sast" => quality::tools::sast(ctx).await,
+        "upload-artifact" => artifact::run(ctx).await,
         other => Err(format!("unknown step '{other}' (known: {})", STEPS.join(", "))),
     }
 }

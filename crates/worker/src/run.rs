@@ -97,9 +97,41 @@ where
             }
         })
     });
+    // artifacts: the folder's retention (at start, then every 6 hours: at least nightly) and the read-only listener
+    let mut artifact_tasks = Vec::new();
+    if let Some(a) = cfg.artifacts.clone() {
+        let keep = a.keep_days;
+        let root = a.root.clone();
+        artifact_tasks.push(tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(6 * 3600));
+            loop {
+                tick.tick().await;
+                let root = root.clone();
+                if let Ok(c) = tokio::task::spawn_blocking(move || crate::artifacts::cleanup(&root, std::time::SystemTime::now(), keep)).await {
+                    tracing::info!(runs = c.runs, files = c.files, bytes = c.bytes, keep_days = keep, "artifact cleanup removed");
+                }
+            }
+        }));
+        if a.listen.is_some() {
+            let secret_file = a.secret_file.clone();
+            artifact_tasks.push(tokio::spawn(async move {
+                let secret = match secret_file.as_deref().map(read_token) {
+                    Some(Ok(s)) => s,
+                    Some(Err(e)) => return tracing::error!("[artifacts] secret_file: {e}"),
+                    None => return,
+                };
+                if let Err(e) = crate::artifacts::serve(a, secret).await {
+                    tracing::error!("{e}");
+                }
+            }));
+        }
+    }
     Runner::new(client, opts).run_until(worker.handler(), shutdown, Duration::from_secs(cfg.drain)).await;
     if let Some(s) = sweeper {
         s.abort();
+    }
+    for t in artifact_tasks {
+        t.abort();
     }
     tracing::info!("worker stopped");
     Ok(())

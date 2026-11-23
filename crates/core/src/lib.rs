@@ -12,6 +12,7 @@ pub mod mask;
 pub mod metrics;
 pub mod notices;
 pub mod pipeline;
+pub mod artifacts;
 pub mod quality;
 pub mod recover;
 pub mod runners;

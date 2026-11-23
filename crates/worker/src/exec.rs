@@ -399,8 +399,29 @@ impl Worker {
             runner.launch(&layout, &plan, timeout_s + self.cfg.kill_grace + 5);
         let prepared = Prepared { program, args, env, cwd };
         let result = self.supervise(ctx, timeout_s, prepared, None, &layout.output, Aux { stopper, follower }).await;
+        let result = self.keep_artifacts(&payload, &layout.ws, result).await;
         runner.finish(&layout, &plan);
         result
+    }
+
+    /// After an `upload-artifact` step: copies its `.html` files to the artifact folder (docs/STEPS.md §10).
+    async fn keep_artifacts(&self, payload: &Payload, ws: &Path, result: JobResult) -> JobResult {
+        let Payload::Uses { step, pipeline, run_number, .. } = payload else { return result };
+        if step != "upload-artifact" {
+            return result;
+        }
+        let JobResult::Ok(map) = result else { return result };
+        let Some(cfg) = self.cfg.artifacts.clone() else {
+            return JobResult::Fail("this runner has no [artifacts] folder in worker.toml".into(), true);
+        };
+        let (pipeline, number, ws) = (pipeline.clone(), *run_number, ws.to_path_buf());
+        let mut map: HashMap<String, String> = map;
+        let done = tokio::task::spawn_blocking(move || crate::artifacts::store(&cfg, &pipeline, number, &ws, &mut map).map(|()| map)).await;
+        match done {
+            Ok(Ok(map)) => JobResult::Ok(map),
+            Ok(Err(e)) => JobResult::Fail(e, true),
+            Err(e) => JobResult::Retry(format!("artifact copy failed: {e}")),
+        }
     }
 
     async fn prepare_dir(&self, files: &JobFiles, user: &User, payload: &[u8], checkpoint: &[u8]) -> Result<()> {
