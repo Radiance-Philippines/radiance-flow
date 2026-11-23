@@ -61,7 +61,10 @@ impl WsCtx {
                 "flow" => {
                     if let Some(v) = radiance_flow_events::ticket::verify_ticket_json(ticket, &t.secret, now) {
                         let json: serde_json::Value = serde_json::from_str(&radiance_flow_events::js::stringify(&v)).ok()?;
-                        let topics = json.get("t")?.as_array()?.iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
+                        let topics: Vec<String> = json.get("t")?.as_array()?.iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
+                        if !ticket_topics_ok(&t.app, &topics) {
+                            continue;
+                        }
                         return Some(Grant::Flow { topics });
                     }
                 }
@@ -70,6 +73,16 @@ impl WsCtx {
         }
         None
     }
+}
+
+/// An app's "flow" ticket may only name its own topics (`<app>.…`); only the admin's key may name others
+/// (flow.* and any app's). A secret handed to an outside server can then never open another app's topics.
+fn ticket_topics_ok(app: &str, topics: &[String]) -> bool {
+    if app == "admin" {
+        return true;
+    }
+    let prefix = format!("{app}.");
+    !topics.is_empty() && topics.iter().all(|t| t.starts_with(&prefix) && t.len() > prefix.len())
 }
 
 fn frame(f: pb::server_frame::Frame) -> Message {
@@ -272,5 +285,27 @@ fn subscribe(
                 }))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod ticket_scope_tests {
+    use super::ticket_topics_ok;
+
+    fn v(x: &[&str]) -> Vec<String> {
+        x.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn app_tickets_stay_in_their_own_topics() {
+        assert!(ticket_topics_ok("826", &v(&["826.queue.branch.1", "826.customer.7"])));
+        assert!(ticket_topics_ok("826", &v(&["826.*"])));
+        assert!(!ticket_topics_ok("826", &v(&["826.queue.branch.1", "pos.live"])));
+        assert!(!ticket_topics_ok("826", &v(&["flow.*"])));
+        assert!(!ticket_topics_ok("826", &v(&["*"])));
+        assert!(!ticket_topics_ok("826", &v(&["8260.x"])));
+        assert!(!ticket_topics_ok("826", &v(&["826."])));
+        assert!(!ticket_topics_ok("826", &v(&[])));
+        assert!(ticket_topics_ok("admin", &v(&["flow.*", "pos.live"])));
     }
 }
