@@ -10,6 +10,7 @@ Read the blueprint that matches the work before changing it; it wins over this s
 | Web pages: images, caching, fonts, bundles, scripts | `PERFORMANCE_BLUEPRINT.md` | Budgets §1 (JS ≤ 130 KB gzip first visit), `Picture` lazy by default, cache headers §3, lazy pages; PR table §9 |
 | Second language, copy, language codes | `FILIPINO_BLUEPRINT.md` | It is Filipino (`fil`/`fil-PH`), never Tagalog/Taglish; read old `tl`, write `fil`; the owner's glossary §7; PR table §11 |
 | Input fields on any platform | `FORMS_BLUEPRINT.md` | Every field has its autocomplete/keyboard hint; someone else's data gets `off`; passwords always `current-`/`new-password`; PR list §5 |
+| Web components and panels | `DESIGN_SKILLS.md` § UI SDK | Non-negotiable: UI SDK (`@ui-sdk/*`) for behavior on every web UI; backend/admin panels keep the shadcn look (`--ui-*` → shadcn tokens, shadcn classes on `data-slot`); native apps keep their toolkit |
 | Third-party UI skills | `DESIGN_SKILLS.md` | Which design skills to use and which house rules override them |
 
 Builds and tests run on the ribs02 build server, never on a laptop.
