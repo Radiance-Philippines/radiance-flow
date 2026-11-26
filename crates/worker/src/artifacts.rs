@@ -301,10 +301,26 @@ pub async fn serve_on(l: tokio::net::TcpListener, root: PathBuf, secret: String)
     }
 }
 
-/// Binds `cfg.listen` and serves (the caller spawns this).
+/// Binds `cfg.listen` and serves (the caller spawns this). At boot the mesh address may not exist yet (os error 99,
+/// "Cannot assign requested address"), so a failed bind is retried with a growing pause (5 s up to 60 s) instead of
+/// giving up: on 2026-11-25 the listener never started after a reboot and every artifact link answered "unavailable".
 pub async fn serve(cfg: ArtifactsConfig, secret: String) -> Result<(), String> {
     let Some(addr) = cfg.listen.clone() else { return Ok(()) };
-    let l = tokio::net::TcpListener::bind(&addr).await.map_err(|e| format!("[artifacts] cannot listen on {addr}: {e}"))?;
+    let mut pause = std::time::Duration::from_secs(5);
+    let mut tries: u32 = 0;
+    let l = loop {
+        match tokio::net::TcpListener::bind(&addr).await {
+            Ok(l) => break l,
+            Err(e) => {
+                tries += 1;
+                if tries == 1 || tries % 10 == 0 {
+                    tracing::warn!(%addr, tries, "[artifacts] cannot listen yet: {e}; retrying");
+                }
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(std::time::Duration::from_secs(60));
+            }
+        }
+    };
     tracing::info!(%addr, root = %cfg.root.display(), "artifact listener");
     serve_on(l, cfg.root, secret).await;
     Ok(())
