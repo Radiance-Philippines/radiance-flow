@@ -2,7 +2,9 @@ import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { AppRoutes, Gate, Header } from '@/app';
+import { AppRoutes, Gate } from '@/app';
+import { NavUser } from '@/components/nav-user';
+import { SidebarProvider } from '@/components/ui/sidebar';
 import { MeProvider } from '@/lib/page-data';
 import { resetConnection } from '@/lib/connection';
 import { router } from '@/lib/router';
@@ -173,7 +175,7 @@ describe('the gate', () => {
     });
 });
 
-describe('the header', () => {
+describe('the sidebar user menu', () => {
     beforeEach(() => {
         resetSession();
         vi.spyOn(nav, 'assign').mockImplementation(() => undefined);
@@ -188,10 +190,13 @@ describe('the header', () => {
 
         render(
             <MeProvider value={{ name: 'Dran', role: 'owner' }}>
-                <Header />
+                <SidebarProvider>
+                    <NavUser />
+                </SidebarProvider>
             </MeProvider>,
         );
-        await userEvent.click(screen.getByRole('button', { name: /sign out/i }));
+        await userEvent.click(screen.getByRole('button', { name: /Dran/ }));
+        await userEvent.click(await screen.findByRole('menuitem', { name: /sign out/i }));
 
         await waitFor(() => expect(nav.assign).toHaveBeenCalledWith('https://id.example/logout?x=1'));
     });
@@ -203,10 +208,13 @@ describe('the header', () => {
 
         render(
             <MeProvider value={{ name: 'Dran', role: 'owner' }}>
-                <Header />
+                <SidebarProvider>
+                    <NavUser />
+                </SidebarProvider>
             </MeProvider>,
         );
-        await userEvent.click(screen.getByRole('button', { name: /sign out/i }));
+        await userEvent.click(screen.getByRole('button', { name: /Dran/ }));
+        await userEvent.click(await screen.findByRole('menuitem', { name: /sign out/i }));
 
         await waitFor(() => expect(nav.assign).toHaveBeenCalledWith('/signed-out'));
         const [url, init] = spy.mock.calls[0];

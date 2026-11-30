@@ -52,8 +52,12 @@ const sideClass: Record<Side, string> = {
 function SheetContent({
     className,
     children,
+    showClose = true,
     ...props
-}: WithClass<Omit<React.ComponentProps<typeof DrawerContent>, 'children'>> & { children?: React.ReactNode }) {
+}: WithClass<Omit<React.ComponentProps<typeof DrawerContent>, 'children'>> & {
+    children?: React.ReactNode;
+    showClose?: boolean;
+}) {
     const side = React.useContext(SheetSide);
 
     return (
@@ -68,12 +72,14 @@ function SheetContent({
                 {...props}
             >
                 {children}
+                {showClose && (
                 <DrawerClose
                     aria-label="Close"
                     className="absolute top-4 right-4 rounded-xs opacity-70 ring-offset-background transition-opacity hover:opacity-100 focus:ring-2 focus:ring-ring focus:ring-offset-2 focus:outline-hidden disabled:pointer-events-none"
                 >
                     <XIcon aria-hidden="true" className="size-4" />
                 </DrawerClose>
+                )}
             </DrawerContent>
         </>
     );

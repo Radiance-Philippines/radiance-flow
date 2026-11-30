@@ -16,7 +16,6 @@ import {
 } from 'lucide-react';
 import type { ReactNode } from 'react';
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
-import { FlowNav } from '@/components/flow/flow-nav';
 import type { Answer, FlowError, SecretOnce } from '@/components/flow/types';
 import { isError, num } from '@/components/flow/types';
 import Heading from '@/components/heading';
@@ -78,7 +77,6 @@ export function FlowShell({
                         {actions}
                     </div>
                 </div>
-                <FlowNav />
                 {ownerWhat && <OwnerOnlyNote what={ownerWhat} />}
                 {children}
                 {waiting && <SlowNote />}
