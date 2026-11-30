@@ -26,4 +26,13 @@ globalThis.ResizeObserver ??= NoopObserver as unknown as typeof ResizeObserver;
 Element.prototype.scrollIntoView ??= () => undefined;
 Element.prototype.hasPointerCapture ??= () => false;
 
+// the UI SDK popups (the app drawer in the header) ask for the popover API and animations jsdom lacks
+HTMLElement.prototype.showPopover = function () {};
+HTMLElement.prototype.hidePopover = function () {};
+Element.prototype.getAnimations = () => [];
+Element.prototype.checkVisibility = () => true;
+document.head.append(
+    Object.assign(document.createElement('style'), { textContent: '[popover] { display: block !important }' }),
+);
+
 afterEach(() => cleanup());
