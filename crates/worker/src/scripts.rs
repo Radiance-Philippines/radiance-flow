@@ -71,6 +71,9 @@ pub enum Payload {
         #[serde(default)]
         env: BTreeMap<String, String>,
         run_id: String,
+        /// `owner/name` of the run's repo: whose cache folder `$FLOW_CACHE_DIR` is. Empty for a pipeline without one.
+        #[serde(default)]
+        repo: String,
     },
     Uses {
         step: String,
@@ -86,6 +89,8 @@ pub enum Payload {
         pipeline: String,
         #[serde(default)]
         run_number: i64,
+        #[serde(default)]
+        repo: String,
     },
 }
 
@@ -175,6 +180,13 @@ impl Payload {
         }
     }
 
+    /// `owner/name` of the run's repo (empty when it has none).
+    pub fn repo(&self) -> &str {
+        match self {
+            Self::Run { repo, .. } | Self::Uses { repo, .. } => repo,
+        }
+    }
+
     fn env(&self) -> &BTreeMap<String, String> {
         match self {
             Self::Run { env, .. } | Self::Uses { env, .. } => env,
@@ -211,6 +223,10 @@ pub struct Layout {
     pub envfile: PathBuf,
     /// `<job id>-<fence>`: names this attempt's unit and files.
     pub tag: String,
+    /// The repo's persistent cache folder (`$FLOW_CACHE_DIR`), when `[scripts] cache_root` is set and the run has a repo.
+    pub cache: Option<PathBuf>,
+    /// `[scripts] cache_root`: hidden from the step except for its own repo's folder.
+    pub cache_root: Option<PathBuf>,
 }
 
 /// Where the steps' environment files live: tmpfs, root-only (0700). Not the run folder: on Fedora (systemd 259,
@@ -229,7 +245,17 @@ impl Layout {
             envfile: Path::new(ENV_DIR).join(format!("{run_id}-{tag}.env")),
             run,
             tag: tag.to_owned(),
+            cache: None,
+            cache_root: None,
         }
+    }
+
+    /// The layout with the cache folder of `repo` (when `cfg` has a cache and `repo` is a proper `owner/name`).
+    #[must_use]
+    pub fn with_cache(mut self, cfg: &ScriptsConfig, repo: &str) -> Self {
+        self.cache = cfg.cache_dir(repo);
+        self.cache_root = self.cache.as_ref().and(cfg.cache_root.clone());
+        self
     }
 
     fn script(&self, shell: Shell) -> PathBuf {
@@ -274,6 +300,9 @@ impl Payload {
         env.push(("FLOW_OUTPUT".into(), path_str(&layout.output)));
         env.push(("FLOW_RUN_ID".into(), self.run_id().to_owned()));
         env.push(("FLOW_WORKSPACE".into(), path_str(&layout.ws)));
+        if let Some(c) = &layout.cache {
+            env.push(("FLOW_CACHE_DIR".into(), path_str(c)));
+        }
         match self {
             Self::Run { shell, script, network, env: step_env, .. } => {
                 let file = layout.script(*shell);
@@ -292,13 +321,17 @@ impl Payload {
                         // output file itself is the only thing outside the workspace that may be written
                         let mut names: Vec<&str> = step_env.keys().map(String::as_str).collect();
                         names.extend(["FLOW_OUTPUT", "FLOW_RUN_ID", "FLOW_WORKSPACE"]);
+                        if layout.cache.is_some() {
+                            names.push("FLOW_CACHE_DIR");
+                        }
                         names.sort_unstable();
+                        let cache = layout.cache.as_ref().map(|c| format!(",{}", path_str(c))).unwrap_or_default();
                         let mut c = vec![
                             path_str(&cfg.shells.deno),
                             "run".into(),
                             "--no-prompt".into(),
-                            format!("--allow-read={}", path_str(&layout.ws)),
-                            format!("--allow-write={},{}", path_str(&layout.ws), path_str(&layout.output)),
+                            format!("--allow-read={}{cache}", path_str(&layout.ws)),
+                            format!("--allow-write={},{}{cache}", path_str(&layout.ws), path_str(&layout.output)),
                         ];
                         if *network {
                             c.push("--allow-net".into());
@@ -384,7 +417,10 @@ pub fn systemd_run_argv(
         "PrivateTmp=yes".to_owned(),
         "ProtectSystem=strict".into(),
         "ProtectHome=yes".into(),
-        format!("ReadWritePaths={}", path_str(&layout.run)),
+        match &layout.cache {
+            Some(c) => format!("ReadWritePaths={} {}", path_str(&layout.run), path_str(c)),
+            None => format!("ReadWritePaths={}", path_str(&layout.run)),
+        },
         "NoNewPrivileges=yes".into(),
         "PrivateDevices=yes".into(),
         format!("MemoryMax={}", cfg.memory_max),
@@ -398,6 +434,12 @@ pub fn systemd_run_argv(
         "StandardOutput=journal".into(),
         "StandardError=journal".into(),
     ];
+    if let (Some(cache), Some(root)) = (&layout.cache, &layout.cache_root) {
+        // the cache root is an empty read-only folder inside the sandbox; only this repo's folder is bound into it, so
+        // a step can neither read nor write another repo's cache
+        props.push(format!("TemporaryFileSystem={}:ro", path_str(root)));
+        props.push(format!("BindPaths={}", path_str(cache)));
+    }
     props.push(format!("EnvironmentFile={}", path_str(&layout.envfile)));
     if !plan.network {
         props.push("PrivateNetwork=yes".into());
@@ -483,6 +525,7 @@ pub struct ScriptRunner {
     pub user: User,
     pub launcher: Launcher,
     chown: Option<PathBuf>,
+    find: Option<PathBuf>,
     active: Active,
 }
 
@@ -512,7 +555,11 @@ impl ScriptRunner {
             }
             Launcher::Direct => None,
         };
-        Ok(Self { cfg: cfg.clone(), user, launcher, chown, active: Active::default() })
+        let find = first_existing(&["/usr/bin/find", "/bin/find"]);
+        if cfg.cache_root.is_some() && find.is_none() {
+            return Err(err("[scripts] cache_root needs /usr/bin/find"));
+        }
+        Ok(Self { cfg: cfg.clone(), user, launcher, chown, find, active: Active::default() })
     }
 
     /// The runs that have a step in flight (their folders are not cleaned up).
@@ -522,7 +569,31 @@ impl ScriptRunner {
 
     /// Deletes run folders idle for more than [`IDLE_MAX`]; returns their names.
     pub fn cleanup(&self) -> Vec<String> {
-        cleanup_idle(&self.cfg.work_root, SystemTime::now(), IDLE_MAX, &self.active.ids())
+        let removed = cleanup_idle(&self.cfg.work_root, SystemTime::now(), IDLE_MAX, &self.active.ids());
+        self.cleanup_caches();
+        removed
+    }
+
+    /// Deletes the files of every repo cache not written for `cache_keep_days`, then the folders left empty.
+    /// `find -delete` runs as the script user (never as root), so a symlink a step planted cannot point it elsewhere.
+    pub fn cleanup_caches(&self) {
+        let (Some(root), Some(find)) = (&self.cfg.cache_root, &self.find) else { return };
+        for dir in cache_dirs(root) {
+            let days = format!("+{}", self.cfg.cache_keep_days);
+            let files = vec![path_str(&dir), "-xdev".into(), "-type".into(), "f".into(), "-mtime".into(), days, "-delete".into()];
+            let empty = vec![path_str(&dir), "-xdev".into(), "-mindepth".into(), "1".into(), "-type".into(), "d".into(), "-empty".into(), "-delete".into()];
+            for args in [files, empty] {
+                let mut cmd = std::process::Command::new(find);
+                cmd.args(&args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+                if matches!(self.launcher, Launcher::Systemd { .. }) {
+                    std::os::unix::process::CommandExt::uid(&mut cmd, self.user.uid);
+                    std::os::unix::process::CommandExt::gid(&mut cmd, self.user.gid);
+                }
+                if !cmd.status().is_ok_and(|st| st.success()) {
+                    tracing::warn!("cache cleanup of {} failed", dir.display());
+                }
+            }
+        }
     }
 
     /// Creates the run's folders (new ones belong to the script user) and this attempt's script and output files.
@@ -542,6 +613,9 @@ impl ScriptRunner {
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(err(format!("cannot create {}: {e}", dir.display()))),
             }
+        }
+        if let (Some(cache), Some(root)) = (&layout.cache, &layout.cache_root) {
+            Self::prepare_cache(root, cache, &mut new_dirs)?;
         }
         touch(&layout.run);
         let write = |path: &Path, data: &[u8], mode: u32| -> std::io::Result<()> {
@@ -563,6 +637,22 @@ impl ScriptRunner {
         if as_root {
             new_dirs.push(layout.output.clone());
             self.chown_to_user(&new_dirs).await?;
+        }
+        Ok(())
+    }
+
+    /// Creates `<cache_root>/<owner>/<name>` on demand: the two upper folders stay the worker's (mode 0711, so a step
+    /// cannot add or swap entries there), the repo's own folder belongs to the script user (mode 0700).
+    fn prepare_cache(root: &Path, cache: &Path, new_dirs: &mut Vec<PathBuf>) -> Result<()> {
+        let owner = cache.parent().ok_or_else(|| err("the cache folder has no parent"))?;
+        if !cache.starts_with(root) {
+            return Err(err("the cache folder is outside cache_root"));
+        }
+        std::fs::DirBuilder::new().recursive(true).mode(0o711).create(owner).map_err(|e| err(format!("cannot create {}: {e}", owner.display())))?;
+        match std::fs::DirBuilder::new().mode(0o700).create(cache) {
+            Ok(()) => new_dirs.push(cache.to_path_buf()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(err(format!("cannot create {}: {e}", cache.display()))),
         }
         Ok(())
     }
@@ -618,6 +708,15 @@ impl ScriptRunner {
             },
         }
     }
+}
+
+/// The repo cache folders under `root`: `<root>/<owner>/<name>`, real directories only (a symlink is skipped).
+fn cache_dirs(root: &Path) -> Vec<PathBuf> {
+    let dirs = |p: &Path| -> Vec<PathBuf> {
+        let Ok(rd) = std::fs::read_dir(p) else { return Vec::new() };
+        rd.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| e.path()).collect()
+    };
+    dirs(root).iter().flat_map(|o| dirs(o)).collect()
 }
 
 /// Marks a run folder as used now (a file inside it that only the worker can write).
@@ -733,13 +832,14 @@ mod tests {
                 script: "x".into(),
                 network: true,
                 env: [("A".to_owned(), "1".to_owned())].into(),
-                run_id: "01RUN".into()
+                run_id: "01RUN".into(),
+                repo: String::new()
             }
         );
         assert_eq!(p.job_name(), RUN_JOB);
         // shell, network and env default to bash, no network, nothing
         let d = payload(r#"{"kind":"run","script":"echo","run_id":"r"}"#);
-        assert_eq!(d, Payload::Run { shell: Shell::Bash, script: "echo".into(), network: false, env: BTreeMap::new(), run_id: "r".into() });
+        assert_eq!(d, Payload::Run { shell: Shell::Bash, script: "echo".into(), network: false, env: BTreeMap::new(), run_id: "r".into(), repo: String::new() });
     }
 
     #[test]
@@ -898,6 +998,138 @@ mod tests {
         // the command comes last, after `--`
         let dd = argv.iter().position(|a| a == "--").unwrap();
         assert_eq!(argv[dd + 1..], plan.command[..]);
+    }
+
+    fn cached_cfg() -> ScriptsConfig {
+        let c = Config::parse(
+            "url = \"http://h:1\"\ntoken_file = \"/t\"\n[scripts]\nenabled = true\nuser = \"flowscript\"\nwork_root = \"/srv/build/flow-scripts\"\nsteps_bin = \"/opt/radiance-flow/radiance-flow\"\ncache_root = \"/srv/build/flow-scripts-cache\"\n",
+        )
+        .unwrap();
+        c.scripts.unwrap()
+    }
+
+    fn cached_layout(repo: &str) -> Layout {
+        layout().with_cache(&cached_cfg(), repo)
+    }
+
+    #[test]
+    fn the_cache_dir_is_per_repo_and_never_leaves_the_root() {
+        let cfg = cached_cfg();
+        assert_eq!(cfg.cache_dir("Radiance-Philippines/Board"), Some(PathBuf::from("/srv/build/flow-scripts-cache/radiance-philippines/board")));
+        // case does not make a second folder
+        assert_eq!(cfg.cache_dir("ACME/App"), cfg.cache_dir("acme/app"));
+        assert_ne!(cfg.cache_dir("acme/app"), cfg.cache_dir("acme/other"));
+        assert_ne!(cfg.cache_dir("acme/app"), cfg.cache_dir("other/app"));
+        for bad in ["", "acme", "acme/", "/app", "../x", "acme/..", "./app", "acme/.git", "a/b/c", "a b/c", "acme/ap p", "acme/a;b", "acme/a\nb"] {
+            assert_eq!(cfg.cache_dir(bad), None, "{bad:?}");
+        }
+        // no cache_root: no cache, whatever the repo
+        assert_eq!(cfg_no_cache().cache_dir("acme/app"), None);
+        assert_eq!(layout().with_cache(&cfg_no_cache(), "acme/app").cache, None);
+    }
+
+    fn cfg_no_cache() -> ScriptsConfig {
+        cfg()
+    }
+
+    #[test]
+    fn flow_cache_dir_is_in_the_step_env_only_with_a_cache() {
+        let run = r#"{"kind":"run","script":"x","run_id":"01RUN","repo":"Acme/App"}"#;
+        let p = payload(run);
+        assert_eq!(p.repo(), "Acme/App");
+        let get = |plan: &StepPlan, k: &str| plan.env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+        let on = p.plan(&cached_cfg(), &cached_layout(p.repo()));
+        assert_eq!(get(&on, "FLOW_CACHE_DIR").as_deref(), Some("/srv/build/flow-scripts-cache/acme/app"));
+        // without [scripts] cache_root: unchanged
+        let off = p.plan(&cfg(), &layout());
+        assert_eq!(get(&off, "FLOW_CACHE_DIR"), None);
+        // a run without a repo: none either
+        let q = payload(r#"{"kind":"run","script":"x","run_id":"01RUN"}"#);
+        assert_eq!(get(&q.plan(&cached_cfg(), &cached_layout(q.repo())), "FLOW_CACHE_DIR"), None);
+        // a step may not set it itself
+        assert!(Payload::parse(br#"{"kind":"run","script":"x","run_id":"r","env":{"FLOW_CACHE_DIR":"/etc"}}"#).unwrap_err().contains("reserved"));
+        // a `uses` step gets it too
+        let u = payload(r#"{"kind":"uses","step":"checkout","run_id":"01RUN","repo":"acme/app"}"#);
+        assert_eq!(get(&u.plan(&cached_cfg(), &cached_layout(u.repo())), "FLOW_CACHE_DIR").as_deref(), Some("/srv/build/flow-scripts-cache/acme/app"));
+    }
+
+    #[test]
+    fn deno_may_use_its_cache_folder_and_only_that() {
+        let p = payload(r#"{"kind":"run","shell":"deno","script":"x","run_id":"01RUN","repo":"acme/app"}"#);
+        let plan = p.plan(&cached_cfg(), &cached_layout("acme/app"));
+        let c = &plan.command;
+        assert!(c.contains(&"--allow-read=/srv/build/flow-scripts/01RUN/ws,/srv/build/flow-scripts-cache/acme/app".to_owned()), "{c:?}");
+        assert!(c.iter().any(|a| a.starts_with("--allow-write=") && a.ends_with(",/srv/build/flow-scripts-cache/acme/app")), "{c:?}");
+        assert!(c.contains(&"--allow-env=FLOW_CACHE_DIR,FLOW_OUTPUT,FLOW_RUN_ID,FLOW_WORKSPACE".to_owned()), "{c:?}");
+        // without a cache: the old lists
+        let plain = p.plan(&cfg(), &layout());
+        assert!(plain.command.contains(&"--allow-read=/srv/build/flow-scripts/01RUN/ws".to_owned()));
+    }
+
+    #[test]
+    fn the_sandbox_gets_its_repos_cache_and_hides_the_others() {
+        let p = payload(r#"{"kind":"run","script":"x","run_id":"01RUN","repo":"Acme/App"}"#);
+        let lay = cached_layout("Acme/App");
+        let argv = systemd_run_argv(Path::new("/usr/bin/systemd-run"), &cached_cfg(), &user(), &lay, &p.plan(&cached_cfg(), &lay), 600);
+        let pr = props(&argv);
+        assert!(pr.contains(&"ReadWritePaths=/srv/build/flow-scripts/01RUN /srv/build/flow-scripts-cache/acme/app"), "{pr:?}");
+        // the whole cache root is an empty read-only folder, and only this repo's folder is bound into it
+        assert!(pr.contains(&"TemporaryFileSystem=/srv/build/flow-scripts-cache:ro"), "{pr:?}");
+        assert!(pr.contains(&"BindPaths=/srv/build/flow-scripts-cache/acme/app"), "{pr:?}");
+        let tmpfs = pr.iter().position(|x| x.starts_with("TemporaryFileSystem=")).unwrap();
+        assert!(tmpfs < pr.iter().position(|x| x.starts_with("BindPaths=")).unwrap());
+        assert_eq!(argv.iter().filter(|a| *a == "-p").count(), 17);
+        // no repo, or no cache_root: the sandbox is exactly what it was
+        for (c, l) in [(cached_cfg(), cached_layout("")), (cfg(), layout().with_cache(&cfg(), "acme/app"))] {
+            let argv = systemd_run_argv(Path::new("/usr/bin/systemd-run"), &c, &user(), &l, &p.plan(&c, &l), 600);
+            assert!(props(&argv).contains(&"ReadWritePaths=/srv/build/flow-scripts/01RUN"));
+            assert!(!props(&argv).iter().any(|x| x.starts_with("TemporaryFileSystem") || x.starts_with("BindPaths")));
+            assert_eq!(props(&argv).len(), 15);
+        }
+    }
+
+    #[test]
+    fn prepare_creates_only_the_repos_folder_owned_by_the_script_user() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("cache");
+        let cache = root.join("acme/app");
+        let mut fresh = Vec::new();
+        ScriptRunner::prepare_cache(&root, &cache, &mut fresh).unwrap();
+        assert_eq!(fresh, [cache.clone()], "only the repo's own folder is chowned to the script user");
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!((mode(&root), mode(&root.join("acme")), mode(&cache)), (0o711, 0o711, 0o700));
+        // existing folder (and its content) is left alone
+        std::fs::write(cache.join("keep"), "1").unwrap();
+        let mut again = Vec::new();
+        ScriptRunner::prepare_cache(&root, &cache, &mut again).unwrap();
+        assert!(again.is_empty() && cache.join("keep").is_file());
+        // a folder outside the root is refused
+        assert!(ScriptRunner::prepare_cache(&root, &d.path().join("elsewhere/x"), &mut Vec::new()).is_err());
+    }
+
+    #[test]
+    fn cache_cleanup_removes_old_files_and_keeps_the_rest_and_other_folders_of_the_root() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("cache");
+        let repo = root.join("acme/app");
+        std::fs::create_dir_all(repo.join("tia/sub")).unwrap();
+        std::fs::create_dir_all(repo.join("empty")).unwrap();
+        std::fs::write(repo.join("tia/old.bin"), "o").unwrap();
+        std::fs::write(repo.join("tia/sub/old2.bin"), "o").unwrap();
+        std::fs::write(repo.join("new.bin"), "n").unwrap();
+        let old = SystemTime::now() - Duration::from_secs(40 * 86400);
+        for f in ["tia/old.bin", "tia/sub/old2.bin"] {
+            std::fs::File::options().write(true).open(repo.join(f)).unwrap().set_modified(old).unwrap();
+        }
+        let mut cfg = cached_cfg();
+        cfg.cache_root = Some(root.clone());
+        let users: HashMap<String, User> = [("flowscript".to_owned(), user())].into();
+        let me = users["flowscript"].uid;
+        let r = ScriptRunner::new(&cfg, &users, Launcher::Direct, me).unwrap();
+        r.cleanup_caches();
+        assert!(!repo.join("tia/old.bin").exists() && !repo.join("tia/sub").exists() && !repo.join("tia").exists() && !repo.join("empty").exists());
+        assert!(repo.join("new.bin").is_file(), "a recent file stays");
+        assert!(repo.is_dir(), "the repo folder itself stays");
     }
 
     #[test]

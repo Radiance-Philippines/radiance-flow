@@ -59,6 +59,11 @@ fn fake_steps_bin(dir: &Path) -> PathBuf {
 
 /// Starts a worker with `[scripts]` for `user`. `launcher`: `Some(Direct)` for the tests, `None` for real systemd.
 async fn start(user: &str, work_root: Option<PathBuf>, launcher: Option<Launcher>) -> Harness {
+    start_with(user, work_root, launcher, "").await
+}
+
+/// `extra`: more `[scripts]` lines (`cache_root = ...`); `$DIR` in it is the harness's temp folder.
+async fn start_with(user: &str, work_root: Option<PathBuf>, launcher: Option<Launcher>, extra: &str) -> Harness {
     let dir = tempfile::tempdir().unwrap();
     let work_root = work_root.unwrap_or_else(|| dir.path().join("wr"));
     let state = State::new();
@@ -68,11 +73,12 @@ async fn start(user: &str, work_root: Option<PathBuf>, launcher: Option<Launcher
     std::fs::write(&token, "frt_test_token\n").unwrap();
     let steps = fake_steps_bin(dir.path());
     let text = format!(
-        "url = \"{url}\"\ntoken_file = \"{}\"\ncapacity = 2\nstate_dir = \"{}\"\nkill_grace = 1\ndrain = 20\n[scripts]\nenabled = true\nuser = \"{user}\"\nwork_root = \"{}\"\nsteps_bin = \"{}\"\n[scripts.shells]\nbash = \"{}\"\n",
+        "url = \"{url}\"\ntoken_file = \"{}\"\ncapacity = 2\nstate_dir = \"{}\"\nkill_grace = 1\ndrain = 20\n[scripts]\nenabled = true\nuser = \"{user}\"\nwork_root = \"{}\"\nsteps_bin = \"{}\"\n{}\n[scripts.shells]\nbash = \"{}\"\n",
         token.display(),
         dir.path().join("state").display(),
         work_root.display(),
         steps.display(),
+        extra.replace("$DIR", &dir.path().display().to_string()),
         bash_path(),
     );
     let cfg = Config::parse(&text).unwrap();
@@ -154,6 +160,45 @@ async fn wait_dead(pid: u32) {
 
 fn run_payload(run_id: &str, script: &str, env: &serde_json::Value) -> String {
     serde_json::json!({"kind": "run", "shell": "bash", "script": script, "network": false, "env": env, "run_id": run_id}).to_string()
+}
+
+#[tokio::test]
+async fn each_repo_gets_its_own_persistent_cache_folder() {
+    let _g = SERIAL.lock().await;
+    let Some(user) = current_user() else { return };
+    let h = start_with(&user, None, Some(Launcher::Direct), "cache_root = \"$DIR/cache\"").await;
+    let cache = h.path("cache");
+    let payload = |run: &str, repo: &str, script: &str| {
+        let mut p = serde_json::json!({"kind": "run", "script": script, "run_id": run});
+        if !repo.is_empty() {
+            p["repo"] = repo.into();
+        }
+        p.to_string()
+    };
+    let write = r#"echo x >> "$FLOW_CACHE_DIR/log"; { echo "dir=$FLOW_CACHE_DIR"; echo "had=$(wc -l < "$FLOW_CACHE_DIR/log" | tr -d ' ')"; } >> "$FLOW_OUTPUT""#;
+    // two runs of one repo (any letter case) share the folder: the second sees the first one's file
+    assign(&h, "01JA", "flow.run", 1, &payload("R1", "Acme/App", write), 0);
+    h.state.wait("the first result", |s| !s.results().is_empty()).await;
+    let r = result_of(&h, "01JA");
+    assert!(r.ok, "{r:?}");
+    assert_eq!(r.outputs["dir"], cache.join("acme/app").display().to_string());
+    assert_eq!(r.outputs["had"], "1");
+    assign_live(&h, "01JB", "flow.run", 1, &payload("R2", "acme/app", write), 0).await;
+    h.state.wait("the second result", |s| s.results().len() >= 2).await;
+    assert_eq!(result_of(&h, "01JB").outputs["had"], "2");
+    // another repo gets another, empty folder; a run without a repo, or with a name that is no owner/name, gets none
+    assign_live(&h, "01JC", "flow.run", 1, &payload("R3", "Acme/Other", write), 0).await;
+    let none = r#"echo "v=${FLOW_CACHE_DIR-unset}" >> "$FLOW_OUTPUT""#;
+    assign_live(&h, "01JD", "flow.run", 1, &payload("R4", "", none), 0).await;
+    assign_live(&h, "01JE", "flow.run", 1, &payload("R5", "../x/..", none), 0).await;
+    h.state.wait("all results", |s| s.results().len() >= 5).await;
+    assert_eq!(result_of(&h, "01JC").outputs["dir"], cache.join("acme/other").display().to_string());
+    assert_eq!(result_of(&h, "01JC").outputs["had"], "1");
+    assert_eq!(result_of(&h, "01JD").outputs["v"], "unset");
+    assert_eq!(result_of(&h, "01JE").outputs["v"], "unset");
+    assert_eq!(std::fs::read_to_string(cache.join("acme/app/log")).unwrap(), "x\nx\n");
+    assert!(!cache.join("x").exists() && !h.path("x").exists());
+    h.finish().await;
 }
 
 #[tokio::test]
