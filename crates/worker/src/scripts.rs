@@ -860,13 +860,14 @@ mod tests {
                 network: true,
                 env: [("A".to_owned(), "1".to_owned())].into(),
                 run_id: "01RUN".into(),
-                repo: String::new()
+                repo: String::new(),
+                cache_readonly: false
             }
         );
         assert_eq!(p.job_name(), RUN_JOB);
         // shell, network and env default to bash, no network, nothing
         let d = payload(r#"{"kind":"run","script":"echo","run_id":"r"}"#);
-        assert_eq!(d, Payload::Run { shell: Shell::Bash, script: "echo".into(), network: false, env: BTreeMap::new(), run_id: "r".into(), repo: String::new() });
+        assert_eq!(d, Payload::Run { shell: Shell::Bash, script: "echo".into(), network: false, env: BTreeMap::new(), run_id: "r".into(), repo: String::new(), cache_readonly: false });
     }
 
     #[test]
