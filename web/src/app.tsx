@@ -1,17 +1,19 @@
-import { LogOut, RefreshCw, ShieldCheck, User, WifiOff, Workflow } from 'lucide-react';
+import { RefreshCw, WifiOff } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 import { BrowserRouter, Outlet, Route, Routes, useNavigate } from 'react-router';
 import { Callout, SessionExpired, useSessionGuard } from '@/components/network-ui';
-import { AppDrawer } from '@/components/app-drawer';
+import { AppSidebar } from '@/components/app-sidebar';
+import { AppSidebarHeader } from '@/components/app-sidebar-header';
+import { SidebarInset, SidebarProvider } from '@/components/ui/sidebar';
 import { SignedOut } from '@/components/signed-out';
 import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Toaster } from '@/components/ui/sonner';
 import * as loaders from '@/lib/loaders';
-import { FlowRoute, MeProvider, useMe } from '@/lib/page-data';
+import { FlowRoute, MeProvider } from '@/lib/page-data';
 import { useConnection } from '@/lib/connection';
 import { bindNavigate, router } from '@/lib/router';
-import { fetchMe, markSignedIn, nav, ping, signOut, type Me } from '@/lib/session';
+import { fetchMe, markSignedIn, ping, type Me } from '@/lib/session';
 import FlowAlerts from '@/pages/alerts';
 import FlowEvents from '@/pages/events';
 import FlowJobs from '@/pages/jobs';
@@ -28,58 +30,6 @@ import FlowRunners from '@/pages/runners';
 import FlowSchedules from '@/pages/schedules';
 import FlowSecrets from '@/pages/secrets';
 import FlowWebhooks from '@/pages/webhooks';
-
-/** The strip on top: the brand, who you are (name and role), Sign out */
-export function Header() {
-    const me = useMe();
-    const [busy, setBusy] = useState(false);
-
-    return (
-        <header className="flex items-center justify-between gap-2 border-b bg-card px-4 py-2.5 md:px-6">
-            <a href="/" className="flex shrink-0 items-center gap-2 text-sm font-semibold whitespace-nowrap">
-                <span className="grid size-8 place-items-center rounded-xl bg-[#f38a35] text-[#1b1d21]">
-                    <Workflow className="size-4" />
-                </span>
-                <span>
-                    Radiance Flow
-                    <span className="hidden text-xs font-normal text-muted-foreground sm:block">
-                        Jobs, pipelines and runners
-                    </span>
-                </span>
-            </a>
-            {me && (
-                <div className="flex min-w-0 items-center gap-2" data-test="who">
-                    <AppDrawer />
-                    <span className="flex min-w-0 items-center gap-2 text-sm">
-                        <User className="size-4 shrink-0 text-muted-foreground" />
-                        <span className="max-w-16 truncate font-medium min-[480px]:max-w-32 sm:max-w-56">{me.name}</span>
-                        <span
-                            className="inline-flex shrink-0 items-center gap-1 rounded-full border bg-muted px-2 py-0.5 text-xs font-medium text-muted-foreground"
-                            data-test="role"
-                        >
-                            <ShieldCheck className="size-3" />
-                            {me.role === 'owner' ? 'Owner' : 'Staff'}
-                        </span>
-                    </span>
-                    <Button
-                        size="sm"
-                        variant="outline"
-                        className="shrink-0"
-                        aria-label="Sign out"
-                        title="Sign out"
-                        disabled={busy}
-                        onClick={() => {
-                            setBusy(true);
-                            void signOut();
-                        }}
-                    >
-                        <LogOut className="size-4" /> <span className="hidden min-[480px]:inline">Sign out</span>
-                    </Button>
-                </div>
-            )}
-        </header>
-    );
-}
 
 const manila = (ms: number): string =>
     new Date(ms).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', timeZone: 'Asia/Manila' });
@@ -145,16 +95,24 @@ function Layout() {
     useEffect(() => bindNavigate((url, replace) => void navigate(url, { replace })), [navigate]);
 
     return (
-        <div className="min-h-svh bg-background text-foreground">
-            <Header />
-            {expired && <SessionExpired />}
-            <OfflineNotice />
-            <main>
-                <Outlet />
-            </main>
+        <SidebarProvider defaultOpen={sidebarWasOpen()}>
+            <AppSidebar />
+            <SidebarInset className="min-w-0 overflow-x-clip">
+                <AppSidebarHeader />
+                {expired && <SessionExpired />}
+                <OfflineNotice />
+                <div className="flex-1">
+                    <Outlet />
+                </div>
+            </SidebarInset>
             <Toaster />
-        </div>
+        </SidebarProvider>
     );
+}
+
+/** The sidebar opens the way it was left (the kit keeps it in the `sidebar_state` cookie) */
+export function sidebarWasOpen(): boolean {
+    return !/(?:^|;\s*)sidebar_state=false(?:;|$)/.test(document.cookie);
 }
 
 type State =

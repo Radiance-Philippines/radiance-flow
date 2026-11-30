@@ -3,7 +3,6 @@ import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AppRoutes } from '@/app';
-import { FlowNav } from '@/components/flow/flow-nav';
 import { setupOf } from '@/components/flow/github-types';
 import { kindOf, plainMessage } from '@/lib/alerts';
 import { eventName, fireOutcome } from '@/lib/words';
@@ -295,50 +294,5 @@ describe('the secrets page words', () => {
         expect(details).not.toHaveAttribute('open');
         expect(details).toHaveTextContent('${{ secrets.NAME }}');
         expect(screen.getByText(/The passwords, tokens and settings your pipelines can use/)).toBeInTheDocument();
-    });
-});
-
-describe('the Flow nav', () => {
-    afterEach(() => vi.restoreAllMocks());
-
-    it('scrolls the active tab into view and fades the edge that has more tabs', async () => {
-        const widths = vi.spyOn(HTMLElement.prototype, 'scrollWidth', 'get').mockReturnValue(1200);
-        const client = vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(300);
-        const rect = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
-            // the strip spans 0..300; the active tab sits at 900..1000
-            const active = this.getAttribute('aria-current') === 'page';
-
-            return (active ? { left: 900, width: 100, right: 1000 } : { left: 0, width: 300, right: 300 }) as DOMRect;
-        });
-
-        render(
-            <MemoryRouter initialEntries={['/alerts']}>
-                <FlowNav />
-            </MemoryRouter>,
-        );
-
-        const nav = screen.getByRole('navigation', { name: 'Flow' });
-
-        // the least that shows the tab: its right edge (1000) clears the strip's right edge (300) less the fade
-        await waitFor(() => expect(nav.scrollLeft).toBe(728));
-        // scrolled away from the start with more behind it: both edges fade once the scroll is reported
-        nav.dispatchEvent(new Event('scroll'));
-        await waitFor(() => expect(nav).toHaveAttribute('data-more-left', 'true'));
-        expect(screen.getByRole('link', { name: /alerts/i })).toHaveAttribute('aria-current', 'page');
-        widths.mockRestore();
-        client.mockRestore();
-        rect.mockRestore();
-    });
-
-    it('gives every tab an icon', () => {
-        render(
-            <MemoryRouter initialEntries={['/']}>
-                <FlowNav />
-            </MemoryRouter>,
-        );
-
-        for (const a of screen.getByRole('navigation', { name: 'Flow' }).querySelectorAll('a')) {
-            expect(a.querySelector('svg')).not.toBeNull();
-        }
     });
 });
