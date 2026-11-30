@@ -404,7 +404,7 @@ impl Worker {
             return refused("the job id is not a plain ULID");
         }
         let layout = crate::scripts::Layout::new(&runner.cfg.work_root, payload.run_id(), &format!("{job_id}-{}", ctx.fence()))
-            .with_cache(&runner.cfg, payload.repo());
+            .with_cache(&runner.cfg, payload.repo(), payload.cache_readonly());
         let plan = payload.plan(&runner.cfg, &layout);
         let _active = runner.enter(payload.run_id());
         if let Err(e) = runner.prepare(&layout, &plan).await {

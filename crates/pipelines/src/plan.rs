@@ -420,6 +420,8 @@ fn build_job(
             "env": env,
             "run_id": st.run_id,
             "repo": st.source.checked().0.repo,
+            // a pull request runs untrusted code: the worker mounts the repo's cache read-only for it
+            "cache_readonly": st.untrusted_source,
         }))
     } else if let Some(step) = &sd.uses {
         name = "flow.uses".to_owned();
@@ -436,6 +438,8 @@ fn build_job(
             "env": env,
             "run_id": st.run_id,
             "repo": st.source.checked().0.repo,
+            // a pull request runs untrusted code: the worker mounts the repo's cache read-only for it
+            "cache_readonly": st.untrusted_source,
             // where `upload-artifact` files go: <pipeline>/<run number>/ (the worker cleans the name)
             "pipeline": def.name,
             "run_number": st.number,
@@ -1137,11 +1141,23 @@ mod tests {
             job.payload,
             Some(json!({
                 "kind": "run", "shell": "deno", "script": "npm ci\n", "network": true,
-                "env": {"SITE": "radianceph", "TOK": "S3"}, "run_id": "01RUN", "repo": ""
+                "env": {"SITE": "radianceph", "TOK": "S3"}, "run_id": "01RUN", "repo": "", "cache_readonly": false
             }))
         );
         assert_eq!(job.secrets_used, ["S3"]);
         assert!(!job.tainted);
+    }
+
+    #[test]
+    fn the_payload_marks_a_pull_request_run_cache_readonly_whatever_the_yaml_says() {
+        let d = def_of("name: p\nsteps:\n  b:\n    run: echo hi\n    env: { CACHE_READONLY: 'false', FLOW_X: '0' }\n");
+        for (untrusted, want) in [(true, true), (false, false)] {
+            let mut s = st(vec![]);
+            s.untrusted_source = untrusted;
+            let acts = plan(&d, &s, &no_secrets());
+            let Action::Dispatch { job, .. } = &acts[1] else { panic!("{acts:?}") };
+            assert_eq!(job.payload.as_ref().unwrap()["cache_readonly"], json!(want));
+        }
     }
 
     #[test]
@@ -1153,7 +1169,7 @@ mod tests {
         let Action::Dispatch { job, .. } = &acts[1] else { panic!("{acts:?}") };
         assert_eq!(
             job.payload,
-            Some(json!({"kind": "run", "shell": "bash", "script": "echo hi", "network": false, "env": {}, "run_id": "R", "repo": ""}))
+            Some(json!({"kind": "run", "shell": "bash", "script": "echo hi", "network": false, "env": {}, "run_id": "R", "repo": "", "cache_readonly": false}))
         );
     }
 
@@ -1175,7 +1191,7 @@ mod tests {
             job.payload,
             Some(json!({
                 "kind": "uses", "step": "checkout", "with": {"repo": "o/r", "sha": "a".repeat(40)},
-                "network": true, "env": {"GITHUB_TOKEN": "ghp_x"}, "run_id": "01RUN", "repo": "o/r", "pipeline": "p", "run_number": s.number
+                "network": true, "env": {"GITHUB_TOKEN": "ghp_x"}, "run_id": "01RUN", "repo": "o/r", "cache_readonly": false, "pipeline": "p", "run_number": s.number
             }))
         );
         assert_eq!(job.secrets_used, ["ghp_x"]);
