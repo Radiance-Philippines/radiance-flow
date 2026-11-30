@@ -471,9 +471,9 @@ function SortControl({
 
     if (mobile) {
         return (
-            <Sheet open={open} onOpenChange={setOpen}>
+            <Sheet open={open} onOpenChange={setOpen} side="bottom">
                 <SheetTrigger asChild>{trigger}</SheetTrigger>
-                <SheetContent side="bottom" className="rounded-t-2xl pb-6">
+                <SheetContent className="rounded-t-2xl pb-6">
                     <SheetHeader>
                         <SheetTitle>Sort</SheetTitle>
                         <SheetDescription>

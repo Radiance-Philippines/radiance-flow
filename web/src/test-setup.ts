@@ -2,7 +2,7 @@ import '@testing-library/jest-dom/vitest';
 import { cleanup } from '@testing-library/react';
 import { afterEach } from 'vitest';
 
-// jsdom has no matchMedia / ResizeObserver / scrollIntoView (the table and the radix parts ask for them)
+// jsdom has no matchMedia / ResizeObserver / scrollIntoView (the table and some parts ask for them)
 if (!window.matchMedia) {
     window.matchMedia = ((query: string) => ({
         matches: false,
@@ -34,5 +34,10 @@ Element.prototype.checkVisibility = () => true;
 document.head.append(
     Object.assign(document.createElement('style'), { textContent: '[popover] { display: block !important }' }),
 );
+
+// modal dialogs and sheets lock page scroll through CSS.supports, which jsdom lacks
+const css = (globalThis as { CSS?: { supports?: (...args: string[]) => boolean } }).CSS ?? {};
+css.supports ??= () => false;
+(globalThis as { CSS?: unknown }).CSS = css;
 
 afterEach(() => cleanup());

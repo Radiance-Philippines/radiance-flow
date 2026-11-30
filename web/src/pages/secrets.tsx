@@ -148,29 +148,44 @@ export function pickerEntries(scopes: Scopes | undefined, scope: string) {
     };
 }
 
-function ScopeItem({ e, icon: Icon, label }: { e: ScopeEntry; icon: typeof Building2; label: string }) {
+function ScopeBody({ e, icon: Icon, label }: { e: ScopeEntry; icon: typeof Building2; label: string }) {
     const counts = countsText(e);
 
     return (
-        <SelectItem value={e.scope} data-test={`scope-${e.scope}`}>
-            {/* phone: the name on one line, the counts and the note on a second line (and only the name in the closed picker) */}
-            <span className="flex min-w-0 flex-col sm:flex-row sm:items-center sm:gap-2">
-                <span className="flex min-w-0 items-center gap-2">
-                    <Icon className="size-4 shrink-0" /> <span className="shrink-0">{label}</span>
-                </span>
-                {(counts !== '' || !e.exists) && (
-                    <span className="flex min-w-0 flex-wrap gap-x-2 pl-6 sm:flex-nowrap sm:pl-0 [[data-slot=select-value]_&]:max-sm:hidden">
-                        {counts !== '' && <span className="text-xs text-muted-foreground sm:truncate">{counts}</span>}
-                        {!e.exists && <span className="text-xs text-amber-700 sm:truncate dark:text-amber-400">not created yet / removed</span>}
-                    </span>
-                )}
+        /* phone: the name on one line, the counts and the note on a second line (and only the name in the closed picker) */
+        <span className="flex min-w-0 flex-col sm:flex-row sm:items-center sm:gap-2">
+            <span className="flex min-w-0 items-center gap-2">
+                <Icon className="size-4 shrink-0" /> <span className="shrink-0">{label}</span>
             </span>
+            {(counts !== '' || !e.exists) && (
+                <span className="flex min-w-0 flex-wrap gap-x-2 pl-6 sm:flex-nowrap sm:pl-0 [[data-slot=select-value]_&]:max-sm:hidden">
+                    {counts !== '' && <span className="text-xs text-muted-foreground sm:truncate">{counts}</span>}
+                    {!e.exists && <span className="text-xs text-amber-700 sm:truncate dark:text-amber-400">not created yet / removed</span>}
+                </span>
+            )}
+        </span>
+    );
+}
+
+function ScopeItem({ e, icon, label }: { e: ScopeEntry; icon: typeof Building2; label: string }) {
+    return (
+        <SelectItem value={e.scope} label={label} data-test={`scope-${e.scope}`}>
+            <ScopeBody e={e} icon={icon} label={label} />
         </SelectItem>
     );
 }
 
 function ScopePicker({ scope, scopes }: { scope: string; scopes: Scopes | undefined }) {
     const { org, repos, pipes, groups, extra } = pickerEntries(scopes, scope);
+    // the closed picker shows the chosen item's own rich content, as the Radix select did
+    const shown: [ScopeEntry, typeof Building2, string][] = [
+        [org, Building2, 'Organisation'],
+        ...repos.map((e): [ScopeEntry, typeof Building2, string] => [e, GitBranch, e.scope.slice(5)]),
+        ...pipes.map((e): [ScopeEntry, typeof Building2, string] => [e, Workflow, e.scope.slice(9)]),
+        ...groups.map((e): [ScopeEntry, typeof Building2, string] => [e, Layers, e.scope.slice(6)]),
+    ];
+    const hit = shown.find(([e]) => e.scope === scope);
+    const current = hit ? <ScopeBody e={hit[0]} icon={hit[1]} label={hit[2]} /> : scopeLabel(scope);
 
     return (
         <Field label="Scope" htmlFor="sv-scope" hint="Pipeline wins over repository, repository over its variable groups, groups over organisation.">
@@ -181,9 +196,9 @@ function ScopePicker({ scope, scopes }: { scope: string; scopes: Scopes | undefi
                 }
             >
                 <SelectTrigger id="sv-scope" className="w-full sm:w-96" data-test="scope-picker">
-                    <SelectValue />
+                    <SelectValue>{current}</SelectValue>
                 </SelectTrigger>
-                <SelectContent position="popper" align="start" className="max-w-[calc(100vw-2rem)]">
+                <SelectContent align="start" className="max-w-[calc(100vw-2rem)]">
                     <SelectGroup>
                         <SelectLabel>Everything</SelectLabel>
                         <ScopeItem e={org} icon={Building2} label="Organisation" />
