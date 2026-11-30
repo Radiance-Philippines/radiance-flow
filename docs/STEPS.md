@@ -46,6 +46,8 @@ steps_bin = "/opt/radiance-flow/radiance-flow"
 memory_max = "4G"
 cpu_quota = "200%"
 tasks_max = 1024
+# cache_root = "/srv/build/flow-scripts-cache"   # optional: a persistent folder per repo (section 12)
+# cache_keep_days = 30
 [scripts.shells]
 bash = "/usr/bin/bash"
 deno = "/usr/local/bin/deno"
@@ -59,7 +61,8 @@ lua = "/usr/bin/lua"
   ReadWritePaths=<run folder>, NoNewPrivileges=yes, PrivateDevices=yes, MemoryMax, CPUQuota, TasksMax,
   RuntimeMaxSec=<timeout>, StandardInput=null, StandardOutput=journal, StandardError=journal, and PrivateNetwork=yes
   unless `network: true`. The environment holds only the step's `env`,
-  plus FLOW_OUTPUT, FLOW_RUN_ID, FLOW_WORKSPACE, HOME=<run folder>/home and PATH.
+  plus FLOW_OUTPUT, FLOW_RUN_ID, FLOW_WORKSPACE, HOME=<run folder>/home and PATH (and FLOW_CACHE_DIR with
+  `cache_root`, section 12).
 - No `--pipe`: systemd-run would hand its stdio fds to PID 1, and from inside the hardened worker service the bus drops
   the connection when a pipe owned by the service comes along ("Connection reset by peer", #14). `--wait` makes
   systemd-run exit with the unit's status (signal and `RuntimeMaxSec` results show as 1; both retry). The step's output
@@ -78,7 +81,7 @@ Inputs from `FLOW_WITH_*`, secrets from `env`, outputs to `$FLOW_OUTPUT`, exit 0
 GitHub base URL from `FLOW_GITHUB_API` (default https://api.github.com) so tests use a local mock.
 | step | with | does | outputs |
 |---|---|---|---|
-| `checkout` | repo, sha (40 hex), path (default `.`) | shallow fetch of that commit with `GITHUB_TOKEN` (credential helper, never argv) | sha |
+| `checkout` | repo, sha (40 hex), path (default `.`); optional `base_sha` (40 hex) and `depth` (section 12) | shallow fetch of that commit with `GITHUB_TOKEN` (credential helper, never argv); with `base_sha` also the pull request's base commit | sha |
 | `tar` | dir, out (default `out.tar.gz`) | tar.gz of dir | file, sha256 |
 | `sha256` | files (space-separated globs) | sha256 of each | `<name>`=hash, and `all` (sha256sum format) |
 | `release` | repo, tag, files, notes | GitHub Release + assets with `GITHUB_TOKEN` | url |
@@ -142,7 +145,9 @@ on:
   this repo's own, else the file fails ("not a pipeline of Acme/app"). Run numbers come from the saved pipeline's counter,
   or from its earlier runs when it is not saved. One run per `(PR number, head sha, pipeline)`: a redelivery is the same run.
 - **Source:** trigger kind `pull_request`; `source.repo` = the base repo, `source.sha` = the head sha,
-  `source.ref` = `refs/pull/<n>/head` (accepted by the `source.*` check: `^refs/pull/[0-9]{1,9}/head$`).
+  `source.ref` = `refs/pull/<n>/head` (accepted by the `source.*` check: `^refs/pull/[0-9]{1,9}/head$`),
+  `source.base_sha` = the base branch commit the pull request is compared with, `source.base_ref` = the base branch
+  name (section 12).
 - **Changed paths:** only fetched when a matching pipeline has `paths` / `paths_ignore`:
   `GET /repos/{repo}/pulls/{n}/files?per_page=100`, up to 30 pages (a renamed file counts under both names). If the
   API fails or the 30 pages are all full, the list is "not complete" and the pipeline **runs**.
@@ -669,6 +674,111 @@ style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-act
 `report/evidence.yml@devops-utilities` (v1.1.0) builds `evidence.html` from the run's outputs (Playwright JUnit and
 screenshots inlined as `data:` URIs and scaled with ffmpeg, PHPUnit JUnit, Clover coverage with a per-file table; failed
 tests first) and uploads it with this step. See that repository's README.
+
+## 12. Change-aware CI: run only the tests a pull request affects (owner, 2026-11-30)
+
+Three small pieces, all optional; with none of them used, nothing changes.
+
+**The base commit.** On a `pull_request` run, two more `source.*` expressions are filled from the pull request event
+(GitHub's `pull_request.base.sha` and `pull_request.base.ref` at the time of the event; a new push to the pull request
+sends a new event and a new run). They are checked like the other `source.*` values (`base_sha`: 40 lowercase hex,
+`base_ref`: a branch name of `A-Za-z0-9._/-`; anything else renders as empty) and never taint. On a push, manual or
+scheduled run both are empty. Pass them to a step with `env:` / `with:` like any expression:
+
+```yaml
+env: { BASE_SHA: "${{ source.base_sha }}", BASE_REF: "${{ source.base_ref }}" }
+```
+
+`source.changed_files` does not exist on purpose: Flow only fetches the list when a pipeline has `paths` filters, it can
+be incomplete, and file names are written by the pull request's author. Use `git diff --name-only $BASE_SHA...HEAD` in
+the workspace instead (below).
+
+**Checkout with history.** `checkout` stays a one-commit shallow fetch by default. Two optional inputs:
+
+| input | meaning |
+|---|---|
+| `base_sha` | 40 hex. Also fetched, so `git diff <base>...HEAD`, `git merge-base` and `--only-changed=<base>` work. Empty (a push run) means "not given". The step fails with one line if the commit is not there afterwards. |
+| `depth` | commits of history to fetch for both: `1` to `10000`, or `0` for all of it. Default `1`, or `100` when `base_sha` is given. A pull request with more commits than `depth` since its branch point has no merge base: raise it. |
+
+**A persistent cache folder.** With `[scripts] cache_root` in `worker.toml` every repo gets a folder that survives
+between runs, for tools that keep a baseline (Pest `--tia`, test impact data, package caches):
+
+```toml
+[scripts]
+cache_root = "/srv/build/flow-scripts-cache"   # absolute, plain characters, apart from work_root
+cache_keep_days = 30                            # files not written for this long are deleted (1..=365)
+```
+
+- Folder: `<cache_root>/<owner>/<name>/`, lower case, made on first use (the two upper folders belong to the worker, mode
+  0711; the repo's folder to `user`, mode 0700). It is exposed to the step as `$FLOW_CACHE_DIR` (also to deno scripts: it
+  is added to `--allow-read`, `--allow-write` and `--allow-env`). A step cannot set `FLOW_CACHE_DIR` itself.
+- The repo is the run's `source.repo`: for a pull request the base repo, for a push the pushed repo. A run with no repo
+  (a pipeline saved in Flow itself) gets no `FLOW_CACHE_DIR`.
+- Isolation: the sandbox adds the repo's folder to `ReadWritePaths` and binds only that folder into an empty read-only
+  `TemporaryFileSystem` over `cache_root`, so a step cannot list, read or write another repo's cache. The folder name is
+  made from the checked `owner/name` only (`..`, hidden names and anything but `A-Za-z0-9._-` get no cache).
+- Cleanup: every hour with the run-folder sweep, `find -delete` (run as `user`, never as root) removes files not written
+  for `cache_keep_days` and the folders left empty. There is no size limit: keep what you store small.
+- Trust: a pull request's step can write to the repo's cache, and so can the next push run. Store data the tool
+  re-verifies (test impact graphs, downloaded package archives), never anything a later step executes.
+- Unset `cache_root` (the default): no folder, no `FLOW_CACHE_DIR`, the sandbox arguments are exactly as before.
+
+### Pest: `--tia` on pull requests, the full suite on main
+
+```yaml
+name: board-tests
+on:
+  pull_request: { branches: [main] }
+  push: { branches: [main] }
+steps:
+  checkout:
+    uses: checkout
+    network: true
+    with:
+      repo: "${{ source.repo }}"
+      sha: "${{ source.sha }}"
+      base_sha: "${{ source.base_sha }}"      # empty on main: shallow, as before
+    env: { GITHUB_TOKEN: "${{ secrets.github }}" }
+  test:
+    needs: [checkout]
+    run: |
+      composer install --no-interaction --prefer-dist
+      export PEST_TIA_DIR="$FLOW_CACHE_DIR/pest-tia"
+      if [ -n "$BASE_SHA" ]; then
+        # pull request: only the tests the changed files can affect, from the baseline main saved
+        vendor/bin/pest --tia
+      else
+        # main: the whole suite, and rebuild the baseline for the next pull requests
+        vendor/bin/pest --tia --fresh
+      fi
+    network: true
+    timeout: 1800
+    env: { BASE_SHA: "${{ source.base_sha }}" }
+```
+
+### Playwright: `--only-changed` on pull requests
+
+```yaml
+steps:
+  checkout:
+    uses: checkout
+    network: true
+    with: { repo: "${{ source.repo }}", sha: "${{ source.sha }}", base_sha: "${{ source.base_sha }}", depth: "200" }
+    env: { GITHUB_TOKEN: "${{ secrets.github }}" }
+  e2e:
+    needs: [checkout]
+    run: |
+      npm ci
+      if [ -n "$BASE_SHA" ]; then
+        npx playwright test --only-changed="$BASE_SHA"
+      else
+        npx playwright test
+      fi
+    network: true
+    env: { BASE_SHA: "${{ source.base_sha }}", PLAYWRIGHT_BROWSERS_PATH: "${{ vars.PLAYWRIGHT_BROWSERS_PATH }}" }
+```
+
+Keep a full run on main so a change the tool cannot map (config, lock files) is still caught before release.
 
 ## 11. The web app signs in with Radiance ID (owner, 2026-11-30)
 
