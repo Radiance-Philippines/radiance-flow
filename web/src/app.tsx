@@ -2,6 +2,7 @@ import { LogOut, RefreshCw, ShieldCheck, User, WifiOff, Workflow } from 'lucide-
 import { useCallback, useEffect, useState } from 'react';
 import { BrowserRouter, Outlet, Route, Routes, useNavigate } from 'react-router';
 import { Callout, SessionExpired, useSessionGuard } from '@/components/network-ui';
+import { AppDrawer } from '@/components/app-drawer';
 import { SignedOut } from '@/components/signed-out';
 import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
@@ -48,6 +49,7 @@ export function Header() {
             </a>
             {me && (
                 <div className="flex min-w-0 items-center gap-2" data-test="who">
+                    <AppDrawer />
                     <span className="flex min-w-0 items-center gap-2 text-sm">
                         <User className="size-4 shrink-0 text-muted-foreground" />
                         <span className="max-w-16 truncate font-medium min-[480px]:max-w-32 sm:max-w-56">{me.name}</span>
