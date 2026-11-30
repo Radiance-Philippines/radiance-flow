@@ -82,13 +82,14 @@ function SelectTrigger({
 
 function SelectContent({
     className,
-    sideOffset = 4,
+    sideOffset = 8,
     ...props
 }: WithClass<React.ComponentProps<typeof SdkSelectContent>>) {
     return (
         <SdkSelectContent
             data-slot="select-content"
             side="bottom"
+            align="center"
             sideOffset={sideOffset}
             alignItemWithTrigger={false}
             className={cn(
@@ -126,7 +127,7 @@ function SelectItem({
             )}
             {...props}
         >
-            <SelectItemText>{children}</SelectItemText>
+            {typeof children === 'string' ? <SelectItemText>{children}</SelectItemText> : children}
             <SelectItemIndicator
                 data-slot="select-item-indicator"
                 className="absolute right-2 flex size-3.5 items-center justify-center before:content-none"

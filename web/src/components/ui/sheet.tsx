@@ -58,7 +58,10 @@ function SheetContent({
 
     return (
         <>
-            <DrawerBackdrop data-slot="sheet-overlay" className="bg-black/80" />
+            <DrawerBackdrop
+                data-slot="sheet-overlay"
+                className="fixed inset-0 z-50 bg-black/80 transition-opacity duration-300 data-ending-style:opacity-0 data-starting-style:opacity-0 motion-reduce:transition-none"
+            />
             <DrawerContent
                 data-slot="sheet-content"
                 className={cn('flex flex-col gap-4 bg-background shadow-lg', sideClass[side], className)}
