@@ -304,7 +304,21 @@ pub async fn serve_on(l: tokio::net::TcpListener, root: PathBuf, secret: String)
 /// Binds `cfg.listen` and serves (the caller spawns this).
 pub async fn serve(cfg: ArtifactsConfig, secret: String) -> Result<(), String> {
     let Some(addr) = cfg.listen.clone() else { return Ok(()) };
-    let l = tokio::net::TcpListener::bind(&addr).await.map_err(|e| format!("[artifacts] cannot listen on {addr}: {e}"))?;
+    // At boot the mesh address may not exist yet (tailscaled still coming up): keep trying instead of giving up
+    // for the life of the process (2026-11-29: one failed bind left every artifact unreachable for a day).
+    let mut wait = Duration::from_secs(2);
+    let l = loop {
+        match tokio::net::TcpListener::bind(&addr).await {
+            Ok(l) => break l,
+            // a malformed address never gets better
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => return Err(format!("[artifacts] cannot listen on {addr}: {e}")),
+            Err(e) => {
+                tracing::warn!(%addr, error = %e, retry_in = ?wait, "[artifacts] cannot listen yet; retrying");
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(Duration::from_secs(30));
+            }
+        }
+    };
     tracing::info!(%addr, root = %cfg.root.display(), "artifact listener");
     serve_on(l, cfg.root, secret).await;
     Ok(())
