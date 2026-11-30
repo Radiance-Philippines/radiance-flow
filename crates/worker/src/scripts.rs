@@ -74,6 +74,10 @@ pub enum Payload {
         /// `owner/name` of the run's repo: whose cache folder `$FLOW_CACHE_DIR` is. Empty for a pipeline without one.
         #[serde(default)]
         repo: String,
+        /// Set by the server for a run whose source is untrusted (a pull request): the repo's cache is mounted
+        /// read-only. Only the server's payload carries it; a step's `env` / `with` cannot reach it.
+        #[serde(default)]
+        cache_readonly: bool,
     },
     Uses {
         step: String,
@@ -91,6 +95,8 @@ pub enum Payload {
         run_number: i64,
         #[serde(default)]
         repo: String,
+        #[serde(default)]
+        cache_readonly: bool,
     },
 }
 
@@ -180,6 +186,13 @@ impl Payload {
         }
     }
 
+    /// The server marked this run's source untrusted (a pull request): its cache is read-only.
+    pub fn cache_readonly(&self) -> bool {
+        match self {
+            Self::Run { cache_readonly, .. } | Self::Uses { cache_readonly, .. } => *cache_readonly,
+        }
+    }
+
     /// `owner/name` of the run's repo (empty when it has none).
     pub fn repo(&self) -> &str {
         match self {
@@ -227,6 +240,8 @@ pub struct Layout {
     pub cache: Option<PathBuf>,
     /// `[scripts] cache_root`: hidden from the step except for its own repo's folder.
     pub cache_root: Option<PathBuf>,
+    /// The cache is mounted read-only and `FLOW_CACHE_READONLY=1` is set (a pull request's untrusted code).
+    pub cache_readonly: bool,
 }
 
 /// Where the steps' environment files live: tmpfs, root-only (0700). Not the run folder: on Fedora (systemd 259,
@@ -247,12 +262,14 @@ impl Layout {
             tag: tag.to_owned(),
             cache: None,
             cache_root: None,
+            cache_readonly: false,
         }
     }
 
     /// The layout with the cache folder of `repo` (when `cfg` has a cache and `repo` is a proper `owner/name`).
     #[must_use]
-    pub fn with_cache(mut self, cfg: &ScriptsConfig, repo: &str) -> Self {
+    pub fn with_cache(mut self, cfg: &ScriptsConfig, repo: &str, readonly: bool) -> Self {
+        self.cache_readonly = readonly;
         self.cache = cfg.cache_dir(repo);
         self.cache_root = self.cache.as_ref().and(cfg.cache_root.clone());
         self
@@ -302,6 +319,9 @@ impl Payload {
         env.push(("FLOW_WORKSPACE".into(), path_str(&layout.ws)));
         if let Some(c) = &layout.cache {
             env.push(("FLOW_CACHE_DIR".into(), path_str(c)));
+            if layout.cache_readonly {
+                env.push(("FLOW_CACHE_READONLY".into(), "1".into()));
+            }
         }
         match self {
             Self::Run { shell, script, network, env: step_env, .. } => {
@@ -323,15 +343,20 @@ impl Payload {
                         names.extend(["FLOW_OUTPUT", "FLOW_RUN_ID", "FLOW_WORKSPACE"]);
                         if layout.cache.is_some() {
                             names.push("FLOW_CACHE_DIR");
+                            if layout.cache_readonly {
+                                names.push("FLOW_CACHE_READONLY");
+                            }
                         }
                         names.sort_unstable();
                         let cache = layout.cache.as_ref().map(|c| format!(",{}", path_str(c))).unwrap_or_default();
+                        // a read-only cache is readable from deno but never writable
+                        let cache_w = if layout.cache_readonly { String::new() } else { cache.clone() };
                         let mut c = vec![
                             path_str(&cfg.shells.deno),
                             "run".into(),
                             "--no-prompt".into(),
                             format!("--allow-read={}{cache}", path_str(&layout.ws)),
-                            format!("--allow-write={},{}{cache}", path_str(&layout.ws), path_str(&layout.output)),
+                            format!("--allow-write={},{}{cache_w}", path_str(&layout.ws), path_str(&layout.output)),
                         ];
                         if *network {
                             c.push("--allow-net".into());
@@ -418,8 +443,8 @@ pub fn systemd_run_argv(
         "ProtectSystem=strict".into(),
         "ProtectHome=yes".into(),
         match &layout.cache {
-            Some(c) => format!("ReadWritePaths={} {}", path_str(&layout.run), path_str(c)),
-            None => format!("ReadWritePaths={}", path_str(&layout.run)),
+            Some(c) if !layout.cache_readonly => format!("ReadWritePaths={} {}", path_str(&layout.run), path_str(c)),
+            _ => format!("ReadWritePaths={}", path_str(&layout.run)),
         },
         "NoNewPrivileges=yes".into(),
         "PrivateDevices=yes".into(),
@@ -438,7 +463,9 @@ pub fn systemd_run_argv(
         // the cache root is an empty read-only folder inside the sandbox; only this repo's folder is bound into it, so
         // a step can neither read nor write another repo's cache
         props.push(format!("TemporaryFileSystem={}:ro", path_str(root)));
-        props.push(format!("BindPaths={}", path_str(cache)));
+        // a pull request's untrusted code only reads the cache: it cannot poison what later runs trust
+        let bind = if layout.cache_readonly { "BindReadOnlyPaths" } else { "BindPaths" };
+        props.push(format!("{bind}={}", path_str(cache)));
     }
     props.push(format!("EnvironmentFile={}", path_str(&layout.envfile)));
     if !plan.network {
@@ -833,13 +860,14 @@ mod tests {
                 network: true,
                 env: [("A".to_owned(), "1".to_owned())].into(),
                 run_id: "01RUN".into(),
-                repo: String::new()
+                repo: String::new(),
+                cache_readonly: false
             }
         );
         assert_eq!(p.job_name(), RUN_JOB);
         // shell, network and env default to bash, no network, nothing
         let d = payload(r#"{"kind":"run","script":"echo","run_id":"r"}"#);
-        assert_eq!(d, Payload::Run { shell: Shell::Bash, script: "echo".into(), network: false, env: BTreeMap::new(), run_id: "r".into(), repo: String::new() });
+        assert_eq!(d, Payload::Run { shell: Shell::Bash, script: "echo".into(), network: false, env: BTreeMap::new(), run_id: "r".into(), repo: String::new(), cache_readonly: false });
     }
 
     #[test]
@@ -1009,7 +1037,7 @@ mod tests {
     }
 
     fn cached_layout(repo: &str) -> Layout {
-        layout().with_cache(&cached_cfg(), repo)
+        layout().with_cache(&cached_cfg(), repo, false)
     }
 
     #[test]
@@ -1025,7 +1053,7 @@ mod tests {
         }
         // no cache_root: no cache, whatever the repo
         assert_eq!(cfg_no_cache().cache_dir("acme/app"), None);
-        assert_eq!(layout().with_cache(&cfg_no_cache(), "acme/app").cache, None);
+        assert_eq!(layout().with_cache(&cfg_no_cache(), "acme/app", false).cache, None);
     }
 
     fn cfg_no_cache() -> ScriptsConfig {
@@ -1080,12 +1108,65 @@ mod tests {
         assert!(tmpfs < pr.iter().position(|x| x.starts_with("BindPaths=")).unwrap());
         assert_eq!(argv.iter().filter(|a| *a == "-p").count(), 17);
         // no repo, or no cache_root: the sandbox is exactly what it was
-        for (c, l) in [(cached_cfg(), cached_layout("")), (cfg(), layout().with_cache(&cfg(), "acme/app"))] {
+        for (c, l) in [(cached_cfg(), cached_layout("")), (cfg(), layout().with_cache(&cfg(), "acme/app", false))] {
             let argv = systemd_run_argv(Path::new("/usr/bin/systemd-run"), &c, &user(), &l, &p.plan(&c, &l), 600);
             assert!(props(&argv).contains(&"ReadWritePaths=/srv/build/flow-scripts/01RUN"));
             assert!(!props(&argv).iter().any(|x| x.starts_with("TemporaryFileSystem") || x.starts_with("BindPaths")));
             assert_eq!(props(&argv).len(), 15);
         }
+    }
+
+    #[test]
+    fn a_pull_request_run_gets_its_repos_cache_read_only() {
+        let push = payload(r#"{"kind":"run","script":"x","run_id":"01RUN","repo":"Acme/App","cache_readonly":false}"#);
+        let pr = payload(r#"{"kind":"run","script":"x","run_id":"01RUN","repo":"Acme/App","cache_readonly":true}"#);
+        let uses = payload(r#"{"kind":"uses","step":"tar","run_id":"01RUN","repo":"Acme/App","cache_readonly":true}"#);
+        let absent = payload(r#"{"kind":"run","script":"x","run_id":"01RUN","repo":"Acme/App"}"#);
+        assert!(!push.cache_readonly() && !absent.cache_readonly() && pr.cache_readonly() && uses.cache_readonly());
+        let argv_of = |p: &Payload| {
+            let lay = layout().with_cache(&cached_cfg(), p.repo(), p.cache_readonly());
+            let a = systemd_run_argv(Path::new("/usr/bin/systemd-run"), &cached_cfg(), &user(), &lay, &p.plan(&cached_cfg(), &lay), 600);
+            (props(&a).iter().map(|x| (*x).to_owned()).collect::<Vec<_>>(), p.plan(&cached_cfg(), &lay))
+        };
+        let (pp, ppl) = argv_of(&pr);
+        assert!(pp.contains(&"ReadWritePaths=/srv/build/flow-scripts/01RUN".to_owned()), "{pp:?}");
+        assert!(pp.contains(&"BindReadOnlyPaths=/srv/build/flow-scripts-cache/acme/app".to_owned()), "{pp:?}");
+        assert!(pp.contains(&"TemporaryFileSystem=/srv/build/flow-scripts-cache:ro".to_owned()), "{pp:?}");
+        assert!(!pp.iter().any(|x| x.starts_with("BindPaths=") || x.contains("flow-scripts-cache/acme/app") && x.starts_with("ReadWritePaths")), "{pp:?}");
+        assert!(ppl.env.contains(&("FLOW_CACHE_READONLY".to_owned(), "1".to_owned())));
+        assert!(ppl.env.contains(&("FLOW_CACHE_DIR".to_owned(), "/srv/build/flow-scripts-cache/acme/app".to_owned())));
+        // push / manual / schedule: read-write, and no FLOW_CACHE_READONLY
+        for p in [&push, &absent] {
+            let (a, plan) = argv_of(p);
+            assert!(a.contains(&"ReadWritePaths=/srv/build/flow-scripts/01RUN /srv/build/flow-scripts-cache/acme/app".to_owned()), "{a:?}");
+            assert!(a.contains(&"BindPaths=/srv/build/flow-scripts-cache/acme/app".to_owned()), "{a:?}");
+            assert!(!a.iter().any(|x| x.starts_with("BindReadOnlyPaths=")));
+            assert!(!plan.env.iter().any(|(k, _)| k == "FLOW_CACHE_READONLY"));
+        }
+        // no cache at all: nothing changes, even for a pull request
+        let lay = layout().with_cache(&cfg(), "acme/app", true);
+        let a = systemd_run_argv(Path::new("/usr/bin/systemd-run"), &cfg(), &user(), &lay, &pr.plan(&cfg(), &lay), 600);
+        assert_eq!(props(&a).len(), 15);
+        assert!(!pr.plan(&cfg(), &lay).env.iter().any(|(k, _)| k.starts_with("FLOW_CACHE")));
+        // deno: the pull request may read the cache folder, never write it
+        let d = payload(r#"{"kind":"run","shell":"deno","script":"x","run_id":"01RUN","repo":"Acme/App","cache_readonly":true}"#);
+        let lay = layout().with_cache(&cached_cfg(), d.repo(), true);
+        let c = d.plan(&cached_cfg(), &lay).command;
+        assert!(c.iter().any(|a| a.starts_with("--allow-read=") && a.ends_with(",/srv/build/flow-scripts-cache/acme/app")), "{c:?}");
+        assert!(c.iter().any(|a| a.starts_with("--allow-write=") && !a.contains("flow-scripts-cache")), "{c:?}");
+        assert!(c.iter().any(|a| a.starts_with("--allow-env=") && a.contains("FLOW_CACHE_READONLY")), "{c:?}");
+    }
+
+    #[test]
+    fn a_step_cannot_choose_the_cache_trust_level() {
+        // the env name is reserved, and `with` keys only become FLOW_WITH_*: neither reaches the payload field
+        assert!(Payload::parse(br#"{"kind":"run","script":"x","run_id":"r","env":{"FLOW_CACHE_READONLY":"0"}}"#).unwrap_err().contains("reserved"));
+        let u = payload(r#"{"kind":"uses","step":"tar","run_id":"r","repo":"Acme/App","cache_readonly":true,"with":{"cache_readonly":"false"}}"#);
+        assert!(u.cache_readonly());
+        let lay = layout().with_cache(&cached_cfg(), u.repo(), u.cache_readonly());
+        let plan = u.plan(&cached_cfg(), &lay);
+        assert_eq!(plan.env.iter().filter(|(k, _)| k == "FLOW_CACHE_READONLY").count(), 1);
+        assert!(plan.env.contains(&("FLOW_WITH_CACHE_READONLY".to_owned(), "false".to_owned())));
     }
 
     #[test]

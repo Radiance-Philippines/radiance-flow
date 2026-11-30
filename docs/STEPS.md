@@ -717,10 +717,17 @@ cache_keep_days = 30                            # files not written for this lon
 - Isolation: the sandbox adds the repo's folder to `ReadWritePaths` and binds only that folder into an empty read-only
   `TemporaryFileSystem` over `cache_root`, so a step cannot list, read or write another repo's cache. The folder name is
   made from the checked `owner/name` only (`..`, hidden names and anything but `A-Za-z0-9._-` get no cache).
+- Read-only for pull requests: a run whose trigger is `pull_request` (the same test as `source.base_sha`, the
+  server's `untrusted_source`) executes code from the PR, so its cache is bound with `BindReadOnlyPaths` and is not in
+  `ReadWritePaths` (deno gets it in `--allow-read` only), and the step env has `FLOW_CACHE_READONLY=1`. Push, manual and
+  schedule runs get it read-write and no `FLOW_CACHE_READONLY`. The server puts this in the step payload
+  (`cache_readonly`); a pipeline's `env` / `with` cannot set it (`FLOW_*` env names are reserved, `with` keys only become
+  `FLOW_WITH_*`). A pull request reads what the last push run saved and writes to its own `$HOME` or workspace.
 - Cleanup: every hour with the run-folder sweep, `find -delete` (run as `user`, never as root) removes files not written
   for `cache_keep_days` and the folders left empty. There is no size limit: keep what you store small.
-- Trust: a pull request's step can write to the repo's cache, and so can the next push run. Store data the tool
-  re-verifies (test impact graphs, downloaded package archives), never anything a later step executes.
+- Trust: only push, manual and schedule runs write the cache (code on the repo's own branches); a pull request, which
+  may come from anyone who can open one, reads it and cannot poison it. Still keep to data the tool re-verifies (test
+  impact graphs, downloaded package archives), never anything a later step executes: a push run trusts what it merged.
 - Unset `cache_root` (the default): no folder, no `FLOW_CACHE_DIR`, the sandbox arguments are exactly as before.
 
 ### Pest: `--tia` on pull requests, the full suite on main
@@ -743,12 +750,15 @@ steps:
     needs: [checkout]
     run: |
       composer install --no-interaction --prefer-dist
-      export PEST_TIA_DIR="$FLOW_CACHE_DIR/pest-tia"
       if [ -n "$BASE_SHA" ]; then
-        # pull request: only the tests the changed files can affect, from the baseline main saved
+        # pull request: the cache is read-only, so copy the baseline main saved into $HOME and run there
+        export PEST_TIA_DIR="$HOME/pest-tia"
+        mkdir -p "$PEST_TIA_DIR" && cp -a "$FLOW_CACHE_DIR/pest-tia/." "$PEST_TIA_DIR/" 2>/dev/null || true
+        # only the tests the changed files can affect
         vendor/bin/pest --tia
       else
-        # main: the whole suite, and rebuild the baseline for the next pull requests
+        # main: the only run that writes the cache: the whole suite, and rebuild the baseline for the pull requests
+        export PEST_TIA_DIR="$FLOW_CACHE_DIR/pest-tia"
         vendor/bin/pest --tia --fresh
       fi
     network: true

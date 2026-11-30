@@ -151,6 +151,8 @@ async fn a_pull_request_run_sees_its_base_commit_and_branch_and_a_manual_run_see
     assert_eq!(payload["env"]["BREF"], "main");
     // the worker is told whose cache folder this is
     assert_eq!(payload["repo"], "Acme/app");
+    // a pull request's untrusted code gets the repo cache read-only (set by the server, not by the YAML)
+    assert_eq!(payload["cache_readonly"], true);
 
     // a malformed base in the event is dropped, not rendered
     let bad = serde_json::json!({"pull_request": {"base": {"sha": "$(id)", "ref": "a b"}}});
