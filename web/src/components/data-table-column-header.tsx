@@ -57,7 +57,7 @@ export function DataTableColumnHeader<TData, TValue>({
                     variant="ghost"
                     size="sm"
                     className={cn(
-                        '-ml-2 h-7 gap-1 px-2 text-xs font-medium data-[state=open]:bg-accent',
+                        '-ml-2 h-7 gap-1 px-2 text-xs font-medium data-open:bg-accent',
                         (sorted !== false || filtered) && 'text-foreground',
                     )}
                     data-testid={`datatable-header-${column.id}`}

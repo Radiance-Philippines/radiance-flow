@@ -531,14 +531,13 @@ function Editor({
         <div className="flex flex-col gap-3" data-test="canvas-editor">
             <div className="flex flex-wrap items-center gap-2">
                 {!readOnly && !wide && (
-                    <Sheet open={sheet} onOpenChange={setSheet}>
+                    <Sheet open={sheet} onOpenChange={setSheet} side={narrow ? 'bottom' : 'left'}>
                         <SheetTrigger asChild>
                             <Button variant="outline" data-test="add-step">
                                 <Plus className="size-4" /> Add step
                             </Button>
                         </SheetTrigger>
                         <SheetContent
-                            side={narrow ? 'bottom' : 'left'}
                             className={
                                 narrow
                                     ? 'scroll-thin max-h-[85vh] overflow-y-auto rounded-t-2xl'
