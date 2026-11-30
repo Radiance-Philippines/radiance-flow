@@ -123,15 +123,15 @@ fn web_of(app: &App) -> Option<Arc<crate::web::WebCtx>> {
     app.web.clone()
 }
 
-async fn web_handoff(State(app): State<App>, headers: HeaderMap, Peer(peer): Peer, uri: Uri) -> Response {
+async fn web_callback(State(app): State<App>, headers: HeaderMap, Peer(peer): Peer, uri: Uri) -> Response {
     let Some(w) = web_of(&app) else { return StatusCode::NOT_FOUND.into_response() };
     let ip = peer.map_or_else(|| "local".to_string(), |p| p.ip().to_string());
-    w.handoff(&headers, uri.query(), &ip).await
+    w.callback(&headers, uri.query(), &ip).await
 }
 
 async fn web_signin(State(app): State<App>, headers: HeaderMap) -> Response {
     match web_of(&app) {
-        Some(w) => w.signin(&headers),
+        Some(w) => w.signin(&headers).await,
         None => StatusCode::NOT_FOUND.into_response(),
     }
 }
@@ -230,7 +230,7 @@ pub fn web_router(app: App) -> Router {
         .route("/github/app/connect", get(github_connect))
         .route("/github/app/created", get(github_created))
         .route("/hooks/{id}", post(hook_route).get(web_file))
-        .route("/auth/handoff", get(web_handoff))
+        .route("/auth/callback", get(web_callback))
         .route("/auth/signin", get(web_signin))
         .route("/auth/me", get(web_me))
         .route("/auth/logout", post(web_logout))

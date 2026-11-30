@@ -54,8 +54,18 @@ async fn fx(with_source: bool) -> Fx {
         engine: engine.clone(),
         hosts: vec!["flow.test".into()],
         dir: dir.path().into(),
-        secret: String::new(),
-        admin_url: String::new(),
+        oidc: radiance_flow_server::oidc::OidcCtx::new(
+            &radiance_flow_server::config::OidcToml {
+                issuer: "http://127.0.0.1:1".into(),
+                client_id: "c".into(),
+                client_secret_file: "/none".into(),
+                redirect_uri: "http://flow.test/auth/callback".into(),
+                owners: vec![],
+                staff: vec![],
+            },
+            "secret".into(),
+        )
+        .unwrap(),
         session_hours: 24,
         loopback_only: false,
         artifacts: with_source.then(|| ArtifactSource::new(&format!("http://{addr}/"), "s3cret".into()).unwrap()),

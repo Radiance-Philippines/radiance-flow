@@ -26,7 +26,7 @@ fn plain(status: StatusCode, text: &str, headers: &HeaderMap) -> Response {
 async fn owner(app: &App, headers: &HeaderMap) -> Result<(), Response> {
     let Some(web) = app.web.as_ref() else { return Err(StatusCode::NOT_FOUND.into_response()) };
     match web.session(headers).await {
-        None => Err(web.signin(headers)),
+        None => Err(web.signin(headers).await),
         Some(s) if !s.is_owner() => Err(plain(StatusCode::FORBIDDEN, "Only the owner can connect GitHub.", headers)),
         Some(_) => Ok(()),
     }
