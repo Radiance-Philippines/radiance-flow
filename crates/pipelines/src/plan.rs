@@ -1150,7 +1150,7 @@ mod tests {
 
     #[test]
     fn the_payload_marks_a_pull_request_run_cache_readonly_whatever_the_yaml_says() {
-        let d = def_of("name: p\nsteps:\n  b:\n    run: echo hi\n    env: { CACHE_READONLY: 'false', FLOW_X: '0' }\n");
+        let d = def_of("name: p\nsteps:\n  b:\n    run: echo hi\n    env: { CACHE_READONLY: 'false' }\n");
         for (untrusted, want) in [(true, true), (false, false)] {
             let mut s = st(vec![]);
             s.untrusted_source = untrusted;
