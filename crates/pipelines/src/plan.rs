@@ -51,6 +51,12 @@ pub struct Source {
     pub repo: String,
     pub git_ref: String,
     pub sha: String,
+    /// A pull request run only: the base branch's commit the pull request is compared with (`source.base_sha`).
+    #[serde(default)]
+    pub base_sha: String,
+    /// A pull request run only: the base branch's name, `main` (`source.base_ref`).
+    #[serde(default)]
+    pub base_ref: String,
 }
 
 fn is_name(s: &str, extra: &[char]) -> bool {
@@ -87,6 +93,10 @@ impl Source {
             .is_some_and(|n| (1..=9).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit()));
         let ref_ok = branch_ok || pull_ok;
         keep("ref", &self.git_ref, ref_ok, &mut out.git_ref);
+        let base_sha_ok = self.base_sha.len() == 40 && self.base_sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        keep("base_sha", &self.base_sha, base_sha_ok, &mut out.base_sha);
+        let base_ref_ok = (1..=200).contains(&self.base_ref.len()) && is_name(&self.base_ref, &['.', '_', '/', '-']);
+        keep("base_ref", &self.base_ref, base_ref_ok, &mut out.base_ref);
         let repo_ok = self.repo.split_once('/').is_some_and(|(o, n)| {
             !o.is_empty() && !n.is_empty() && self.repo.len() <= 200 && is_name(o, &['.', '_', '-']) && is_name(n, &['.', '_', '-'])
         });
@@ -409,6 +419,7 @@ fn build_job(
             "network": sd.network.unwrap_or(false),
             "env": env,
             "run_id": st.run_id,
+            "repo": st.source.checked().0.repo,
         }))
     } else if let Some(step) = &sd.uses {
         name = "flow.uses".to_owned();
@@ -424,6 +435,7 @@ fn build_job(
             "network": sd.network.unwrap_or(false),
             "env": env,
             "run_id": st.run_id,
+            "repo": st.source.checked().0.repo,
             // where `upload-artifact` files go: <pipeline>/<run number>/ (the worker cleans the name)
             "pipeline": def.name,
             "run_number": st.number,
@@ -1125,7 +1137,7 @@ mod tests {
             job.payload,
             Some(json!({
                 "kind": "run", "shell": "deno", "script": "npm ci\n", "network": true,
-                "env": {"SITE": "radianceph", "TOK": "S3"}, "run_id": "01RUN"
+                "env": {"SITE": "radianceph", "TOK": "S3"}, "run_id": "01RUN", "repo": ""
             }))
         );
         assert_eq!(job.secrets_used, ["S3"]);
@@ -1141,7 +1153,7 @@ mod tests {
         let Action::Dispatch { job, .. } = &acts[1] else { panic!("{acts:?}") };
         assert_eq!(
             job.payload,
-            Some(json!({"kind": "run", "shell": "bash", "script": "echo hi", "network": false, "env": {}, "run_id": "R"}))
+            Some(json!({"kind": "run", "shell": "bash", "script": "echo hi", "network": false, "env": {}, "run_id": "R", "repo": ""}))
         );
     }
 
@@ -1152,7 +1164,7 @@ mod tests {
         );
         let mut s = st(vec![]);
         s.run_id = "01RUN".into();
-        s.source = Source { repo: "o/r".into(), git_ref: "refs/heads/main".into(), sha: "a".repeat(40) };
+        s.source = Source { repo: "o/r".into(), git_ref: "refs/heads/main".into(), sha: "a".repeat(40), ..Source::default() };
         let secrets: BTreeMap<String, String> = [("github".to_owned(), "ghp_x".to_owned())].into();
         let acts = plan(&d, &s, &secrets);
         let Action::Dispatch { job, .. } = &acts[1] else { panic!("{acts:?}") };
@@ -1163,7 +1175,7 @@ mod tests {
             job.payload,
             Some(json!({
                 "kind": "uses", "step": "checkout", "with": {"repo": "o/r", "sha": "a".repeat(40)},
-                "network": true, "env": {"GITHUB_TOKEN": "ghp_x"}, "run_id": "01RUN", "pipeline": "p", "run_number": s.number
+                "network": true, "env": {"GITHUB_TOKEN": "ghp_x"}, "run_id": "01RUN", "repo": "o/r", "pipeline": "p", "run_number": s.number
             }))
         );
         assert_eq!(job.secrets_used, ["ghp_x"]);
@@ -1212,7 +1224,7 @@ mod tests {
         let mut s = st(vec![]);
         s.run_id = "01RUN".into();
         s.untrusted_source = true;
-        s.source = Source { repo: "o/r".into(), git_ref: "refs/pull/7/head".into(), sha: "b".repeat(40) };
+        s.source = Source { repo: "o/r".into(), git_ref: "refs/pull/7/head".into(), sha: "b".repeat(40), ..Source::default() };
         s
     }
 
@@ -1224,7 +1236,7 @@ mod tests {
 
     #[test]
     fn pull_request_source_ref_is_accepted() {
-        let ok = Source { repo: "o/r".into(), git_ref: "refs/pull/123456789/head".into(), sha: "a".repeat(40) };
+        let ok = Source { repo: "o/r".into(), git_ref: "refs/pull/123456789/head".into(), sha: "a".repeat(40), ..Source::default() };
         let (c, bad) = ok.checked();
         assert!(bad.is_empty(), "{bad:?}");
         assert_eq!(c.git_ref, "refs/pull/123456789/head");
@@ -1245,7 +1257,7 @@ mod tests {
     fn main_state(git_ref: &str) -> RunState {
         let mut s = st(vec![]);
         s.run_id = "01RUN".into();
-        s.source = Source { repo: "o/r".into(), git_ref: git_ref.into(), sha: "a".repeat(40) };
+        s.source = Source { repo: "o/r".into(), git_ref: git_ref.into(), sha: "a".repeat(40), ..Source::default() };
         s.default_branch = "main".into();
         s
     }
