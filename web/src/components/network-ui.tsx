@@ -212,10 +212,10 @@ export function SessionExpired() {
             title="Your session ended"
             className="fixed inset-x-3 top-3 z-50 mx-auto max-w-lg bg-amber-50 shadow-lg dark:bg-neutral-900"
         >
-            <p>Your session ended, sign in again through the admin.</p>
+            <p>Your session ended, sign in again with Radiance ID.</p>
             <Button asChild size="sm" className="mt-2 self-start">
                 <a href={signInUrl()}>
-                    <LogIn className="size-4" /> Sign in again
+                    <LogIn className="size-4" /> Sign in with Radiance ID
                 </a>
             </Button>
         </Callout>

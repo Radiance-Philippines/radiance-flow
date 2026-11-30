@@ -2,6 +2,7 @@ import { LogOut, RefreshCw, ShieldCheck, User, WifiOff, Workflow } from 'lucide-
 import { useCallback, useEffect, useState } from 'react';
 import { BrowserRouter, Outlet, Route, Routes, useNavigate } from 'react-router';
 import { Callout, SessionExpired, useSessionGuard } from '@/components/network-ui';
+import { SignedOut } from '@/components/signed-out';
 import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Toaster } from '@/components/ui/sonner';
@@ -157,9 +158,10 @@ function Layout() {
 type State =
     | { at: 'loading' }
     | { at: 'in'; me: Me }
+    | { at: 'out' }
     | { at: 'unreachable' };
 
-/** Asks who you are before anything else: a 401 sends you to sign in (through the admin) */
+/** Asks who you are before anything else: a 401 shows the "Sign in with Radiance ID" screen */
 export function Gate({ children }: { children: (me: Me) => React.ReactNode }) {
     const [state, setState] = useState<State>({ at: 'loading' });
     const [attempt, setAttempt] = useState(0);
@@ -169,7 +171,7 @@ export function Gate({ children }: { children: (me: Me) => React.ReactNode }) {
         fetchMe().then(
             (me) => {
                 if (me === null) {
-                    nav.assign('/auth/signin');
+                    setState({ at: 'out' });
 
                     return;
                 }
@@ -187,6 +189,10 @@ export function Gate({ children }: { children: (me: Me) => React.ReactNode }) {
 
     if (state.at === 'in') {
         return <>{children(state.me)}</>;
+    }
+
+    if (state.at === 'out') {
+        return <SignedOut />;
     }
 
     return (

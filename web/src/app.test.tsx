@@ -125,7 +125,7 @@ describe('the app', () => {
         flow({ 'Jobs/List': json({ code: 'unauthenticated', message: '' }, 401) });
         open('/jobs', { name: 'Dran', role: 'owner' });
 
-        expect(await screen.findByText(/sign in again through the admin/i)).toBeInTheDocument();
+        expect(await screen.findByText(/sign in again with Radiance ID/i)).toBeInTheDocument();
     });
 });
 
@@ -137,11 +137,15 @@ describe('the gate', () => {
 
     afterEach(() => vi.restoreAllMocks());
 
-    it('sends you to sign in on 401', async () => {
+    it('shows the Sign in with Radiance ID screen on 401', async () => {
         vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('{}', { status: 401 }));
         render(<Gate>{() => <p>in</p>}</Gate>);
 
-        await waitFor(() => expect(nav.assign).toHaveBeenCalledWith('/auth/signin'));
+        const link = await screen.findByRole('link', { name: /sign in with radiance id/i });
+
+        expect(link).toHaveAttribute('href', '/auth/signin');
+        expect(link.querySelector('svg')).not.toBeNull();
+        expect(screen.queryByText('in')).not.toBeInTheDocument();
     });
 
     it('shows who you are, and Sign out posts /auth/logout with the CSRF header', async () => {
@@ -177,8 +181,10 @@ describe('the header', () => {
 
     afterEach(() => vi.restoreAllMocks());
 
-    it('Sign out posts /auth/logout with X-Flow-CSRF, then goes to /auth/signin', async () => {
-        const spy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('', { status: 200 }));
+    it('Sign out goes to Radiance ID’s end-session address when there is one', async () => {
+        vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+            new Response(JSON.stringify({ end_session_url: 'https://id.example/logout?x=1' }), { status: 200 }),
+        );
 
         render(
             <MeProvider value={{ name: 'Dran', role: 'owner' }}>
@@ -187,7 +193,22 @@ describe('the header', () => {
         );
         await userEvent.click(screen.getByRole('button', { name: /sign out/i }));
 
-        await waitFor(() => expect(nav.assign).toHaveBeenCalledWith('/auth/signin'));
+        await waitFor(() => expect(nav.assign).toHaveBeenCalledWith('https://id.example/logout?x=1'));
+    });
+
+    it('Sign out posts /auth/logout with X-Flow-CSRF, then goes to the signed-out screen', async () => {
+        const spy = vi
+            .spyOn(globalThis, 'fetch')
+            .mockResolvedValue(new Response(JSON.stringify({ end_session_url: null }), { status: 200 }));
+
+        render(
+            <MeProvider value={{ name: 'Dran', role: 'owner' }}>
+                <Header />
+            </MeProvider>,
+        );
+        await userEvent.click(screen.getByRole('button', { name: /sign out/i }));
+
+        await waitFor(() => expect(nav.assign).toHaveBeenCalledWith('/signed-out'));
         const [url, init] = spy.mock.calls[0];
 
         expect(url).toBe('/auth/logout');
