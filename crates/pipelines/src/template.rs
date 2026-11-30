@@ -26,6 +26,8 @@ pub(crate) enum SourceKey {
     Repo,
     Ref,
     Sha,
+    BaseSha,
+    BaseRef,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,6 +97,8 @@ fn parse_expr(e: &str) -> Result<Expr, String> {
         ["source", "repo"] => Ok(Expr::Source(SourceKey::Repo)),
         ["source", "ref"] => Ok(Expr::Source(SourceKey::Ref)),
         ["source", "sha"] => Ok(Expr::Source(SourceKey::Sha)),
+        ["source", "base_sha"] => Ok(Expr::Source(SourceKey::BaseSha)),
+        ["source", "base_ref"] => Ok(Expr::Source(SourceKey::BaseRef)),
         ["trigger", path @ ..] if !path.is_empty() && path.iter().all(|s| !s.is_empty()) => {
             Ok(Expr::Trigger(path.iter().map(|s| (*s).to_owned()).collect()))
         }
@@ -193,6 +197,8 @@ impl Ctx<'_> {
                     SourceKey::Repo => s.repo,
                     SourceKey::Ref => s.git_ref,
                     SourceKey::Sha => s.sha,
+                    SourceKey::BaseSha => s.base_sha,
+                    SourceKey::BaseRef => s.base_ref,
                 })
             }
             Expr::Trigger(path) => {
@@ -326,7 +332,7 @@ mod tests {
         let sha = "0123456789abcdef0123456789abcdef01234567";
         let d = def();
         let mut st = state();
-        st.source = crate::plan::Source { repo: "Acme/app".into(), git_ref: "refs/heads/main".into(), sha: sha.into() };
+        st.source = crate::plan::Source { repo: "Acme/app".into(), git_ref: "refs/heads/main".into(), sha: sha.into(), ..Default::default() };
         let (secrets, matrix, mt) = (BTreeMap::new(), BTreeMap::new(), BTreeSet::new());
         let ctx = Ctx { def: &d, state: &st, secrets: &secrets, matrix: &matrix, matrix_tainted: &mt };
         let mut acc = Acc::default();
@@ -340,8 +346,29 @@ mod tests {
     }
 
     #[test]
+    fn source_base_renders_for_a_pull_request_and_is_empty_otherwise() {
+        let base = "fedcba9876543210fedcba9876543210fedcba98";
+        let d = def();
+        let (secrets, matrix, mt) = (BTreeMap::new(), BTreeMap::new(), BTreeSet::new());
+        let mut st = state();
+        st.source = crate::plan::Source { repo: "Acme/app".into(), base_sha: base.into(), base_ref: "release/1.x".into(), ..Default::default() };
+        let ctx = Ctx { def: &d, state: &st, secrets: &secrets, matrix: &matrix, matrix_tainted: &mt };
+        let mut acc = Acc::default();
+        assert_eq!(ctx.render("${{ source.base_sha }}|${{ source.base_ref }}", &mut acc).unwrap(), format!("{base}|release/1.x"));
+        assert!(!acc.tainted);
+        // push / manual: empty
+        assert_eq!(render("[${{ source.base_sha }}${{ source.base_ref }}]", &[]).0.unwrap(), "[]");
+        // malformed values are dropped, never rendered
+        for (sha, r) in [("$(id)", "a b"), (&base.to_uppercase()[..], "x;y"), ("abc", "")] {
+            st.source = crate::plan::Source { base_sha: sha.into(), base_ref: r.into(), ..Default::default() };
+            let ctx = Ctx { def: &d, state: &st, secrets: &secrets, matrix: &matrix, matrix_tainted: &mt };
+            assert_eq!(ctx.render("[${{ source.base_sha }}${{ source.base_ref }}]", &mut Acc::default()).unwrap(), "[]");
+        }
+    }
+
+    #[test]
     fn source_rejects_unknown_keys_and_drops_malformed_values() {
-        for bad in ["${{ source }}", "${{ source.x }}", "${{ source.sha.y }}", "${{ source.url }}"] {
+        for bad in ["${{ source }}", "${{ source.x }}", "${{ source.sha.y }}", "${{ source.url }}", "${{ source.base }}", "${{ source.changed_files }}"] {
             assert!(render(bad, &[]).0.is_err(), "{bad}");
         }
         let d = def();
@@ -353,7 +380,7 @@ mod tests {
             ("refs/heads/a b;rm", "0123456789abcdef0123456789abcdef012345678"),
             ("main", "$(id)"),
         ] {
-            st.source = crate::plan::Source { repo: "x y".into(), git_ref: git_ref.into(), sha: sha.into() };
+            st.source = crate::plan::Source { repo: "x y".into(), git_ref: git_ref.into(), sha: sha.into(), ..Default::default() };
             let ctx = Ctx { def: &d, state: &st, secrets: &secrets, matrix: &matrix, matrix_tainted: &mt };
             let r = ctx.render("[${{ source.repo }}${{ source.ref }}${{ source.sha }}]", &mut Acc::default()).unwrap();
             assert_eq!(r, "[]", "{git_ref} {sha}");

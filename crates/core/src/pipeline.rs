@@ -214,6 +214,16 @@ pub(crate) fn changed_files(body: &serde_json::Value) -> Option<Vec<String>> {
     Some(out)
 }
 
+/// The base commit and base branch a pull request run compares with (`source.base_sha`, `source.base_ref`), read from
+/// the stored event body. Both empty for any other trigger or a body without them; `Source::checked` validates them.
+pub(crate) fn pr_base(trigger: &str, body: &serde_json::Value) -> (String, String) {
+    if trigger != PR_TRIGGER {
+        return (String::new(), String::new());
+    }
+    let text = |p: &str| body.pointer(p).and_then(serde_json::Value::as_str).unwrap_or_default().to_owned();
+    (text("/pull_request/base/sha"), text("/pull_request/base/ref"))
+}
+
 impl Engine {
     /// Expands the templates, parses and validates. Returns the plain definition and what the expansion made
     /// (its YAML is what a run keeps, so a run never fetches a template again).
@@ -795,7 +805,8 @@ impl Engine {
         }
         // 2. plan
         let trigger_body: serde_json::Value = serde_json::from_str(&row.trigger_body).unwrap_or(serde_json::Value::Null);
-        let (source, bad) = pl::Source { repo: row.src_repo.clone(), git_ref: row.src_ref.clone(), sha: row.sha.clone() }.checked();
+        let (base_sha, base_ref) = pr_base(&row.trigger, &trigger_body);
+        let (source, bad) = pl::Source { repo: row.src_repo.clone(), git_ref: row.src_ref.clone(), sha: row.sha.clone(), base_sha, base_ref }.checked();
         for b in bad {
             tracing::warn!("pipeline run {run}: {b}");
         }

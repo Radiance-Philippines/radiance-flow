@@ -97,6 +97,9 @@ fn default_cpu_quota() -> String {
 fn default_tasks_max() -> u32 {
     1024
 }
+fn default_cache_keep_days() -> i64 {
+    30
+}
 fn default_bash() -> PathBuf {
     PathBuf::from("/usr/bin/bash")
 }
@@ -130,6 +133,13 @@ pub struct ScriptsConfig {
     pub tasks_max: u32,
     #[serde(default)]
     pub shells: ShellsConfig,
+    /// A persistent cache for steps (docs/STEPS.md section 2.4): each repo gets `<cache_root>/<owner>/<name>/`, writable
+    /// by its own steps only and exposed as `$FLOW_CACHE_DIR`. Unset: no cache and no `FLOW_CACHE_DIR`.
+    #[serde(default)]
+    pub cache_root: Option<PathBuf>,
+    /// Files in a repo's cache not written for this many days are deleted (1..=365).
+    #[serde(default = "default_cache_keep_days")]
+    pub cache_keep_days: i64,
 }
 
 /// Absolute paths of the interpreters.
@@ -160,7 +170,24 @@ fn plain_path(p: &Path) -> bool {
         })
 }
 
+/// `owner/name` of a GitHub repo as one cache folder pair `owner/name` (lower case: GitHub names are not case
+/// sensitive). `None` for anything else, `.`, `..` and hidden names included: the path never leaves the cache root.
+pub fn cache_slug(repo: &str) -> Option<(String, String)> {
+    let (o, n) = repo.split_once('/')?;
+    let ok = |p: &str| {
+        (1..=100).contains(&p.len()) && !p.starts_with('.') && p.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    };
+    (ok(o) && ok(n)).then(|| (o.to_ascii_lowercase(), n.to_ascii_lowercase()))
+}
+
 impl ScriptsConfig {
+    /// The cache folder of `repo`, when a cache is configured and the repo name is a proper `owner/name`.
+    pub fn cache_dir(&self, repo: &str) -> Option<PathBuf> {
+        let root = self.cache_root.as_ref()?;
+        let (o, n) = cache_slug(repo)?;
+        Some(root.join(o).join(n))
+    }
+
     fn validate(&self) -> Result<()> {
         if !self.enabled {
             return Ok(());
@@ -176,6 +203,17 @@ impl ScriptsConfig {
         }
         if !self.steps_bin.is_absolute() {
             return Err(err("[scripts] steps_bin must be an absolute path"));
+        }
+        if let Some(c) = &self.cache_root {
+            if !plain_path(c) || c == Path::new("/") {
+                return Err(err("[scripts] cache_root must be an absolute path of letters, digits and / . _ - (not /)"));
+            }
+            if c.starts_with(&self.work_root) || self.work_root.starts_with(c) {
+                return Err(err("[scripts] cache_root and work_root must be separate folders (neither inside the other)"));
+            }
+            if !(1..=365).contains(&self.cache_keep_days) {
+                return Err(err("[scripts] cache_keep_days must be 1..=365"));
+            }
         }
         for (name, p) in [("bash", &self.shells.bash), ("deno", &self.shells.deno), ("lua", &self.shells.lua)] {
             if !p.is_absolute() {
@@ -744,6 +782,27 @@ user = "radmin"
     }
 
     /// deploy/ribs02/worker.scripts.toml is appended to ribs02's worker.toml as is: it must stay valid.
+    #[test]
+    fn cache_root_is_checked_and_off_by_default() {
+        assert!(Config::parse(&scripts("")).unwrap().scripts.unwrap().cache_root.is_none());
+        let on = Config::parse(&scripts("cache_root = \"/srv/build/flow-scripts-cache\"\ncache_keep_days = 7")).unwrap().scripts.unwrap();
+        assert_eq!((on.cache_root.as_deref(), on.cache_keep_days), (Some(Path::new("/srv/build/flow-scripts-cache")), 7));
+        assert_eq!(Config::parse(&scripts("cache_root = \"/srv/c\"")).unwrap().scripts.unwrap().cache_keep_days, 30);
+        for (line, want) in [
+            ("cache_root = \"relative\"", "cache_root must be an absolute"),
+            ("cache_root = \"/\"", "cache_root must be an absolute"),
+            ("cache_root = \"/srv/a b\"", "cache_root must be an absolute"),
+            ("cache_root = \"/srv/../etc\"", "cache_root must be an absolute"),
+            ("cache_root = \"/srv/build/flow-scripts\"", "separate folders"),
+            ("cache_root = \"/srv/build/flow-scripts/cache\"", "separate folders"),
+            ("cache_root = \"/srv/build\"", "separate folders"),
+            ("cache_root = \"/srv/c\"\ncache_keep_days = 0", "cache_keep_days"),
+            ("cache_root = \"/srv/c\"\ncache_keep_days = 366", "cache_keep_days"),
+        ] {
+            assert!(scripts_err(&scripts(line)).contains(want), "{line}");
+        }
+    }
+
     #[test]
     fn the_ribs02_scripts_example_parses() {
         let text = format!("{URL}{}", include_str!("../../../deploy/ribs02/worker.scripts.toml"));

@@ -135,6 +135,44 @@ async fn a_pull_request_run_uses_the_head_yaml_and_leaves_the_saved_pipeline_alo
 }
 
 #[tokio::test]
+async fn a_pull_request_run_sees_its_base_commit_and_branch_and_a_manual_run_sees_none() {
+    let y = "name: base-ci\non: { pull_request: { branches: [main] } }\nsteps:\n  t:\n    run: echo\n    retries: 0\n    env: { BASE: \"${{ source.base_sha }}\", BREF: \"${{ source.base_ref }}\", REPO: \"${{ source.repo }}\" }\n";
+    let dir = tempfile::tempdir().unwrap();
+    let c = clock();
+    let e = open(dir.path(), &c);
+    let mut line = runner(&e, "t", &["default"], 4).await;
+    let body = serde_json::json!({"action": "opened", "pull_request": {"base": {"sha": HEAD2, "ref": "main"}}});
+    let mut out = e.sync_pull_request(&pr(HEAD), files(y), None, body).await.unwrap();
+    started(out.remove(0).1);
+    e.pump_now().await;
+    let a = line.assignments();
+    let payload: serde_json::Value = serde_json::from_slice(&a[0].job.as_ref().unwrap().spec.as_ref().unwrap().payload).unwrap();
+    assert_eq!(payload["env"]["BASE"], HEAD2);
+    assert_eq!(payload["env"]["BREF"], "main");
+    // the worker is told whose cache folder this is
+    assert_eq!(payload["repo"], "Acme/app");
+
+    // a malformed base in the event is dropped, not rendered
+    let bad = serde_json::json!({"pull_request": {"base": {"sha": "$(id)", "ref": "a b"}}});
+    let mut out = e.sync_pull_request(&pr(&"d".repeat(40)), files(y), None, bad).await.unwrap();
+    started(out.remove(0).1);
+    e.pump_now().await;
+    let a = line.assignments();
+    let payload: serde_json::Value = serde_json::from_slice(&a[0].job.as_ref().unwrap().spec.as_ref().unwrap().payload).unwrap();
+    assert_eq!((payload["env"]["BASE"].as_str(), payload["env"]["BREF"].as_str()), (Some(""), Some("")));
+
+    // a push or manual run: empty even when its body carries a pull_request object
+    let saved = pb::PutPipelineRequest { yaml: y.into(), source: pb::PipelineSource::Repo as i32, repo: "Acme/app".into(), path: ".flow/b.yml".into(), sha: HEAD.into(), r#ref: "refs/heads/main".into(), ..Default::default() };
+    e.put_pipeline(saved, "github").await.unwrap();
+    let body = serde_json::json!({"pull_request": {"base": {"sha": HEAD2, "ref": "main"}}});
+    e.start_run("base-ci", Default::default(), "manual", body, "owner", None).await.unwrap();
+    e.pump_now().await;
+    let a = line.assignments();
+    let payload: serde_json::Value = serde_json::from_slice(&a[0].job.as_ref().unwrap().spec.as_ref().unwrap().payload).unwrap();
+    assert_eq!((payload["env"]["BASE"].as_str(), payload["env"]["BREF"].as_str()), (Some(""), Some("")));
+}
+
+#[tokio::test]
 async fn a_pull_request_never_runs_under_another_repos_pipeline_name() {
     let dir = tempfile::tempdir().unwrap();
     let c = clock();

@@ -147,6 +147,74 @@ async fn checkout_local_bare_repo() {
     assert!(!err.contains("sekret") && !err.contains('\n'));
 }
 
+#[tokio::test]
+async fn checkout_depth_and_base_sha_for_change_aware_ci() {
+    let d = tempfile::tempdir().unwrap();
+    let base = d.path().join("remote");
+    let bare = base.join("acme/widget.git");
+    std::fs::create_dir_all(&bare).unwrap();
+    git(&bare, &["init", "-q", "--bare"]);
+    let work = d.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    git(&work, &["init", "-q"]);
+    let mut shas = Vec::new();
+    for (i, f) in ["a.txt", "b.txt", "c.txt", "d.txt"].iter().enumerate() {
+        std::fs::write(work.join(f), i.to_string()).unwrap();
+        git(&work, &["add", "."]);
+        git(&work, &["commit", "-q", "-m", f]);
+        shas.push(git(&work, &["rev-parse", "HEAD"]));
+    }
+    // a pull request branched at commit 2 (index 1), with two commits of its own; main moved on to commit 4
+    git(&work, &["push", "-q", bare.to_str().unwrap(), "HEAD:refs/heads/main"]);
+    git(&work, &["checkout", "-q", "-b", "pr", &shas[1]]);
+    for f in ["p1.txt", "p2.txt"] {
+        std::fs::write(work.join(f), f).unwrap();
+        git(&work, &["add", "."]);
+        git(&work, &["commit", "-q", "-m", f]);
+    }
+    let head = git(&work, &["rev-parse", "HEAD"]);
+    git(&work, &["push", "-q", bare.to_str().unwrap(), "HEAD:refs/heads/pr"]);
+    let url = format!("file://{}", base.display());
+    let count = |dir: &std::path::Path| git(dir, &["rev-list", "--count", "HEAD"]);
+
+    // default: one commit, no base
+    let cwd = tempfile::tempdir().unwrap();
+    run(&ctx(cwd.path(), &[("FLOW_GITHUB_GIT", &url), ("FLOW_WITH_REPO", "acme/widget"), ("FLOW_WITH_SHA", &head)]), "checkout").await.unwrap();
+    assert_eq!(count(cwd.path()), "1");
+    // an empty base_sha (a push run) changes nothing
+    let cwd = tempfile::tempdir().unwrap();
+    run(&ctx(cwd.path(), &[("FLOW_GITHUB_GIT", &url), ("FLOW_WITH_REPO", "acme/widget"), ("FLOW_WITH_SHA", &head), ("FLOW_WITH_BASE_SHA", "")]), "checkout").await.unwrap();
+    assert_eq!(count(cwd.path()), "1");
+
+    // base_sha: the base commit is fetched with enough history for a merge base and a three-dot diff
+    let base_sha = &shas[3];
+    let cwd = tempfile::tempdir().unwrap();
+    let c = ctx(cwd.path(), &[("FLOW_GITHUB_GIT", &url), ("FLOW_WITH_REPO", "acme/widget"), ("FLOW_WITH_SHA", &head), ("FLOW_WITH_BASE_SHA", base_sha)]);
+    run(&c, "checkout").await.unwrap();
+    assert_eq!(git(cwd.path(), &["rev-parse", "HEAD"]), head);
+    assert_eq!(git(cwd.path(), &["merge-base", base_sha, "HEAD"]), shas[1]);
+    let changed = git(cwd.path(), &["diff", "--name-only", &format!("{base_sha}...HEAD")]);
+    assert_eq!(changed.lines().collect::<Vec<_>>(), ["p1.txt", "p2.txt"]);
+
+    // an explicit depth is honoured; 0 is the whole history
+    let cwd = tempfile::tempdir().unwrap();
+    run(&ctx(cwd.path(), &[("FLOW_GITHUB_GIT", &url), ("FLOW_WITH_REPO", "acme/widget"), ("FLOW_WITH_SHA", &head), ("FLOW_WITH_DEPTH", "2")]), "checkout").await.unwrap();
+    assert_eq!(count(cwd.path()), "2");
+    let cwd = tempfile::tempdir().unwrap();
+    run(&ctx(cwd.path(), &[("FLOW_GITHUB_GIT", &url), ("FLOW_WITH_REPO", "acme/widget"), ("FLOW_WITH_SHA", &head), ("FLOW_WITH_DEPTH", "0")]), "checkout").await.unwrap();
+    assert_eq!(count(cwd.path()), "4");
+
+    // bad values fail in one line before any git runs
+    let cwd = tempfile::tempdir().unwrap();
+    for (k, v, want) in [("FLOW_WITH_DEPTH", "-1", "depth"), ("FLOW_WITH_DEPTH", "abc", "depth"), ("FLOW_WITH_DEPTH", "10001", "depth"), ("FLOW_WITH_BASE_SHA", "main", "base_sha")] {
+        let err = run(&ctx(cwd.path(), &[("FLOW_GITHUB_GIT", &url), ("FLOW_WITH_REPO", "acme/widget"), ("FLOW_WITH_SHA", &head), (k, v)]), "checkout").await.unwrap_err();
+        assert!(err.contains(want) && !err.contains('\n'), "{k}={v}: {err}");
+    }
+    // a base commit the remote does not have fails the fetch
+    let err = run(&ctx(cwd.path(), &[("FLOW_GITHUB_GIT", &url), ("FLOW_WITH_REPO", "acme/widget"), ("FLOW_WITH_SHA", &head), ("FLOW_WITH_BASE_SHA", &"b2".repeat(20))]), "checkout").await.unwrap_err();
+    assert!(err.contains("git fetch failed"), "{err}");
+}
+
 // ---- tar and sha256 ----
 
 #[tokio::test]
