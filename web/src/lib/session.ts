@@ -1,7 +1,7 @@
 /*
  * Who is signed in, and what happens when the session ends. There is no sign-in form here: `/auth/signin` is a
- * server route that sends people to the admin, which vouches for them with a one-time signed link
- * (`/auth/handoff?t=…`) that starts the session cookie.
+ * server route that sends people to Radiance ID (OIDC, authorization code + PKCE); `/auth/callback` starts the
+ * session cookie. The signed-out screen has the "Sign in with Radiance ID" button.
  */
 
 import { reportDown, reportOk } from '@/lib/connection';
@@ -101,15 +101,26 @@ export async function ping(): Promise<void> {
     }
 }
 
-/** POST /auth/logout, then to the sign-in route */
+export const SIGNED_OUT_PATH = '/signed-out';
+
+/** POST /auth/logout, then to Radiance ID's end-session address when it has one, else to the signed-out screen */
 export async function signOut(): Promise<void> {
+    let next = SIGNED_OUT_PATH;
+
     try {
-        await fetch('/auth/logout', {
+        const response = await fetch('/auth/logout', {
             method: 'POST',
             credentials: 'same-origin',
             headers: { 'X-Flow-CSRF': '1' },
         });
+        const body = (await response.json()) as { end_session_url?: string | null };
+
+        if (typeof body.end_session_url === 'string' && body.end_session_url !== '') {
+            next = body.end_session_url;
+        }
+    } catch {
+        // the answer had no body: the signed-out screen is the next stop anyway
     } finally {
-        nav.assign(SIGN_IN_PATH);
+        nav.assign(next);
     }
 }

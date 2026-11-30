@@ -64,11 +64,6 @@ enum Cmd {
         /// checkout | tar | sha256 | release | http | wait-http | test-report | coverage | scan-secrets | scan-deps | sast | upload-artifact
         name: String,
     },
-    /// Flow's own web app (flow.radianceph.com).
-    Web {
-        #[command(subcommand)]
-        cmd: WebCmd,
-    },
     /// The key that encrypts the secrets saved in the web app.
     SecretsKey {
         #[command(subcommand)]
@@ -120,22 +115,6 @@ enum WorkerCmd {
         name: String,
         #[arg(long, default_value = "/etc/radiance-flow")]
         dir: PathBuf,
-    },
-}
-
-#[derive(Subcommand)]
-enum WebCmd {
-    /// A one-time sign-in link, signed like the admin's (tests, screenshots, break-glass on store-vps).
-    Handoff {
-        #[arg(long, default_value = "/etc/radiance-flow/flow.toml")]
-        config: PathBuf,
-        #[arg(long)]
-        name: String,
-        /// owner or staff
-        #[arg(long, default_value = "staff")]
-        role: String,
-        #[arg(long, default_value = "cli")]
-        user: String,
     },
 }
 
@@ -250,7 +229,6 @@ fn main() -> ExitCode {
             Cmd::Export { config, out } => ops::export(&config, &out),
             Cmd::Pipeline { cmd: PipelineCmd::Expand { file, templates } } => ops::pipeline_expand(&file, &templates),
             Cmd::Import { config, dir } => ops::import(&config, &dir),
-            Cmd::Web { cmd: WebCmd::Handoff { config, name, role, user } } => ops::web_handoff(&config, &name, &role, &user),
         }
     });
     match out {

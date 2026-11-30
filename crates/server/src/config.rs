@@ -102,17 +102,43 @@ pub struct WebToml {
     pub dir: PathBuf,
     /// Host names that get the app (and cookie sign-in); every other name is served as before.
     pub hosts: Vec<String>,
-    /// The secret the admin signs its sign-in links with.
-    pub handoff_secret_file: PathBuf,
-    /// Where "Sign in" sends you: <admin_url>/flow/open mints a fresh link.
-    #[serde(default = "d_admin_url")]
-    pub admin_url: String,
+    /// Sign-in with Radiance ID (OIDC, authorization code + PKCE). Required: without it nobody could sign in.
+    #[serde(default)]
+    pub oidc: Option<OidcToml>,
+    /// Removed (owner, 2026-11-30: Radiance ID replaces the admin handoff). Still parsed so an old flow.toml starts;
+    /// Flow warns that it is ignored.
+    #[serde(default)]
+    pub handoff_secret_file: Option<PathBuf>,
+    /// Removed with the handoff; parsed and ignored.
+    #[serde(default)]
+    pub admin_url: Option<String>,
     #[serde(default = "d_session_hours")]
     pub session_hours: i64,
     /// Answer the app only on connections Radiance Store passes through from :443 (they arrive from this machine);
     /// owner, 2026-11-16: "Wait for 443", so flow.radianceph.com:8443 straight from outside gets nothing.
     #[serde(default = "d_true")]
     pub loopback_only: bool,
+}
+
+/// `[web.oidc]`: Flow's web app signs people in with Radiance ID (https://id.radianceph.com). Radiance ID issues no role
+/// claim (only sub, name, email, email_verified), so who is `owner` and who is `staff` comes from these email lists;
+/// anyone else gets a 403 page and no session.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OidcToml {
+    /// The issuer, e.g. `https://id.radianceph.com`; discovery is read from `<issuer>/.well-known/openid-configuration`.
+    pub issuer: String,
+    pub client_id: String,
+    /// A file holding the client secret (one line).
+    pub client_secret_file: PathBuf,
+    /// Registered with the client: `https://flow.radianceph.com/auth/callback`.
+    pub redirect_uri: String,
+    /// Emails (case-insensitive) that sign in as `owner`: may change things.
+    #[serde(default)]
+    pub owners: Vec<String>,
+    /// Emails that sign in as `staff`: may look.
+    #[serde(default)]
+    pub staff: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -258,9 +284,6 @@ fn d_ws_buffer() -> usize {
 }
 fn d_hold() -> u64 {
     10
-}
-fn d_admin_url() -> String {
-    "https://admin.radianceph.com".into()
 }
 fn d_session_hours() -> i64 {
     8

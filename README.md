@@ -10,8 +10,7 @@ One small Rust service, on store-vps, that every Radiance app uses for:
 - **WebSocket live lines** for browsers.
 
 **Building an app that needs a queue, cron, events, live updates (chat, notifications), webhooks or CI/CD? Start
-with [docs/APPS.md](docs/APPS.md).** The web app is https://flow.radianceph.com (sign in through admin.radianceph.com →
-Open Flow).
+with [docs/APPS.md](docs/APPS.md).** The web app is https://flow.radianceph.com (sign in with Radiance ID).
 
 Owner's request and rulings: issue #1 (2026-11-16).
 

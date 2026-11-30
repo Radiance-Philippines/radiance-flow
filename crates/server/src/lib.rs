@@ -8,6 +8,7 @@ pub mod connect;
 pub mod ghapp;
 pub mod ghhook;
 pub mod ghweb;
+pub mod oidc;
 pub mod github;
 pub mod githubapi;
 pub mod quality_api;
@@ -112,19 +113,25 @@ pub async fn build(flow: FlowToml, apps: &AppsToml, engine: Arc<Engine>) -> Resu
     });
     let hooks = Arc::new(hooks::Hooks::new(Arc::clone(&engine), github));
     let web = match &flow.web {
-        Some(w) => Some(Arc::new(web::WebCtx {
+        Some(w) => {
+            if w.handoff_secret_file.is_some() || w.admin_url.is_some() {
+                tracing::warn!("[web] handoff_secret_file and admin_url are ignored: the web app signs in with Radiance ID ([web.oidc])");
+            }
+            let o = w.oidc.as_ref().ok_or("[web] needs a [web.oidc] section (Radiance ID sign-in); the admin handoff is gone")?;
+            let oidc = oidc::OidcCtx::new(o, read_secret(&o.client_secret_file).map_err(|e| format!("{}: {e}", o.client_secret_file.display()))?)?;
+            Some(Arc::new(web::WebCtx {
             engine: Arc::clone(&engine),
             hosts: w.hosts.iter().map(|h| h.to_ascii_lowercase()).collect(),
             dir: w.dir.clone(),
-            secret: read_secret(&w.handoff_secret_file).map_err(|e| format!("{}: {e}", w.handoff_secret_file.display()))?,
-            admin_url: w.admin_url.clone(),
+            oidc,
             session_hours: w.session_hours,
             loopback_only: w.loopback_only,
             artifacts: match &flow.artifacts {
                 Some(a) => Some(artifacts_web::ArtifactSource::new(&a.url, read_secret(&a.secret_file).map_err(|e| format!("{}: {e}", a.secret_file.display()))?)?),
                 None => None,
             },
-        })),
+            }))
+        }
         None => None,
     };
     let app = serve::App { api, auth, hooks, ws, engine: Arc::clone(&engine), web };

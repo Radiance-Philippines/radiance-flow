@@ -669,3 +669,46 @@ style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-act
 `report/evidence.yml@devops-utilities` (v1.1.0) builds `evidence.html` from the run's outputs (Playwright JUnit and
 screenshots inlined as `data:` URIs and scaled with ffmpeg, PHPUnit JUnit, Clover coverage with a per-file table; failed
 tests first) and uploads it with this step. See that repository's README.
+
+## 11. The web app signs in with Radiance ID (owner, 2026-11-30)
+
+Flow web (https://flow.radianceph.com) signs people in with Radiance ID (https://id.radianceph.com, OpenID Connect,
+authorization code flow with PKCE S256). It replaces the admin handoff (`/auth/handoff`, `handoff_secret_file`, the
+admin's **Open Flow**): there is no fallback, and `radiance-flow web handoff` is gone.
+
+- **Flow:** an unauthenticated page goes to `/auth/signin`, which redirects to Radiance ID with a fresh state, nonce and
+  PKCE verifier (kept ten minutes, usable once, and tied to the browser by a short-lived `__Host-flow_oidc` cookie).
+  `/auth/callback` swaps the code for an ID token (client secret from a file), checks the RS256 signature against the
+  issuer's JWKS (cached; fetched again for an unknown `kid`, at most every 30 s), `iss`, `aud`/`azp`, `exp`, `iat`, `nonce`,
+  then sets the same session cookie as before. `/signed-out` is the screen with the **Sign in with Radiance ID** button.
+- **Roles:** Radiance ID issues no role claim (only `sub`, `name`, `email`, `email_verified`), so the role comes from
+  `[web.oidc] owners` (admin scope) and `staff` (monitor scope), matched on a **verified** email, case-insensitive;
+  owners win. Anyone else, an unverified email, or an account with no email gets a 403 page and no session.
+- **Sign out** ends Flow's session and goes to the issuer's `end_session_endpoint` when discovery lists one (Radiance ID
+  has none today), else to `/signed-out`. The Radiance ID session itself stays, so signing in again is one click.
+- **Old config:** `handoff_secret_file` and `admin_url` under `[web]` still parse and only log a warning. `[web]` with no
+  `[web.oidc]` refuses to start.
+
+### For whoever deploys
+
+1. Radiance ID's clients are fixed in the admin repo (`config/iam.php` `oidc.clients`, each with a fixed UUID id and its one
+   return address) and made on the host with `php artisan iam:oidc-client make <name>`. Add a client `flow` there (name
+   `Radiance Flow`, a new UUID, redirect URI exactly `https://flow.radianceph.com/auth/callback`; the admin repo needs
+   this change and a deploy), then on the admin host run `php artisan iam:oidc-client make flow`: it prints the secret
+   once. Scopes `openid email profile`; PKCE S256; no role claim exists, which is why `owners`/`staff` are in flow.toml.
+2. Put the printed client secret in Flow Secrets and write it to the file named in `client_secret_file` on store-vps
+   (owner-only, one line).
+3. Add to `/etc/radiance-flow/flow.toml` (the old `handoff_secret_file` / `admin_url` lines can go):
+
+```toml
+[web.oidc]
+issuer = "https://id.radianceph.com"
+client_id = "<the flow client id (UUID) from admin config/iam.php>"
+client_secret_file = "/etc/radiance-flow/oidc-client-secret"
+redirect_uri = "https://flow.radianceph.com/auth/callback"
+owners = ["<owner email>"]
+staff = ["<staff email>", "..."]
+```
+
+4. Deploy the new binary and `web/dist`, restart Flow, open https://flow.radianceph.com: it should land on Radiance ID.
+   Check an owner, a staff and an unlisted account (403). Retire `FLOW_HANDOFF_SECRET` and the admin's `/flow/open`.

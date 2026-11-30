@@ -33,10 +33,17 @@ origins = ["https://posv3.radianceph.com", "https://admin.radianceph.com"]
 [web]                        # Flow's own web app (flow.radianceph.com); leave the section out to switch it off
 dir = "/opt/radiance-flow/web"                       # web/dist, unpacked
 hosts = ["flow.radianceph.com"]                      # only these Host names get the app and cookie sign-in
-handoff_secret_file = "/etc/radiance-flow/web-handoff-secret"   # = the admin's FLOW_HANDOFF_SECRET (64 hex)
-admin_url = "https://admin.radianceph.com"           # "Sign in" goes to <admin_url>/flow/open
 # session_hours = 8
 # loopback_only = true       # only connections Radiance Store passes through from :443
+# handoff_secret_file / admin_url: removed (2026-11-30). An old line still parses and is ignored with a warning.
+
+[web.oidc]                   # sign in with Radiance ID; required when [web] is on (STEPS.md section 11)
+issuer = "https://id.radianceph.com"
+client_id = "<the flow client id (UUID) from admin config/iam.php>"
+client_secret_file = "/etc/radiance-flow/oidc-client-secret"   # the client's secret from Radiance ID, one line
+redirect_uri = "https://flow.radianceph.com/auth/callback"     # registered with the client, exactly
+owners = ["owner@example.com"]       # verified Radiance ID emails that may change things
+staff = ["staff@example.com"]        # verified Radiance ID emails that may look; anyone else: 403
 
 [engine]
 # lease_ttl_ms = 30000

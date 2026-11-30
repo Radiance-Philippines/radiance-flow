@@ -23,7 +23,7 @@ The full contract is `proto/radiance/flow/v1/*.proto`; the wire details are in [
 | Anything on the internet (PHP on Hostinger, a browser, a server elsewhere) | Connect JSON (`POST /radiance.flow.v1.<Service>/<Method>`), WebSocket `/ws`, webhooks `/hooks/<id>` | `https://live.radianceph.com:8443` |
 | Our machines on the tailnet | gRPC (binary protobuf, HTTP/2) | `100.115.18.3:50052` |
 | An app on store-vps itself | gRPC over a unix socket | `/run/radiance-flow/grpc.sock` |
-| People | the web app (jobs, schedules, runners, events, pipelines) | `https://flow.radianceph.com`, signed in through admin.radianceph.com → **Open Flow** |
+| People | the web app (jobs, schedules, runners, events, pipelines) | `https://flow.radianceph.com`, signed in with Radiance ID (id.radianceph.com), see [STEPS.md §11](STEPS.md) |
 
 ## What you need from the owner first
 
