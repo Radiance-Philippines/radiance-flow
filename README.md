@@ -1,5 +1,9 @@
 # Radiance Flow
 
+[![Quality Gate](https://sonarcloud.io/api/project_badges/measure?project=Radiance-Philippines_radiance-flow&metric=alert_status)](https://sonarcloud.io/summary/new_code?id=Radiance-Philippines_radiance-flow)
+[![Security Rating](https://sonarcloud.io/api/project_badges/measure?project=Radiance-Philippines_radiance-flow&metric=security_rating)](https://sonarcloud.io/summary/new_code?id=Radiance-Philippines_radiance-flow)
+[![Scanned by Aikido](https://img.shields.io/badge/security-scanned%20by%20Aikido-6551F5)](https://www.aikido.dev)
+
 One small Rust service, on store-vps, that every Radiance app uses for:
 
 - **jobs**, with leases, retries, checkpoints and a Failed list;
